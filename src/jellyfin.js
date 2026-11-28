@@ -419,4 +419,165 @@ export class JellyfinClient {
     }
     return null;
   }
+
+  #clientAuthHeader({ appName = 'Jellyfin App', deviceName = 'Mobile', deviceId = 'sebitv-paired-app', appVersion = '1.0.0', token = null } = {}) {
+    const clean = (s) => String(s || '').replace(/["\r\n]/g, '').trim() || 'Jellyfin';
+    const base = `MediaBrowser Client="${clean(appName)}", Device="${clean(deviceName)}", DeviceId="${clean(deviceId)}", Version="${clean(appVersion)}"`;
+    return token ? `${base}, Token="${clean(token)}"` : base;
+  }
+
+  async getPublicServerInfo() {
+    const cfg = this.getConfig();
+    const res = await fetch(`${cfg.jellyfinUrl}/System/Info/Public`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) throw new Error(`Jellyfin /System/Info/Public devolvió HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async verifyUserToken(accessToken, userIdHint = '') {
+    if (!accessToken) return { ok: false };
+    try {
+      const cfg = this.getConfig();
+      const headers = {
+        Accept: 'application/json',
+        Authorization: this.#authHeader(accessToken),
+        'X-Emby-Authorization': this.#authHeader(accessToken),
+        'X-Emby-Token': accessToken,
+      };
+      const [pubRes, meRes] = await Promise.all([
+        fetch(`${cfg.jellyfinUrl}/System/Info/Public`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }),
+        fetch(`${cfg.jellyfinUrl}/Users/Me`, { headers, signal: AbortSignal.timeout(6000) }),
+      ]);
+      const pubInfo = pubRes.ok ? await pubRes.json().catch(() => ({})) : {};
+      let userObj = meRes.ok ? await meRes.json().catch(() => null) : null;
+      if (!userObj && userIdHint) {
+        const uRes = await fetch(`${cfg.jellyfinUrl}/Users/${encodeURIComponent(userIdHint)}`, {
+          headers,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (uRes.ok) userObj = await uRes.json().catch(() => null);
+      }
+      if (!userObj?.Id || userObj?.Policy?.IsDisabled) {
+        return { ok: false };
+      }
+      return {
+        ok: true,
+        userId: userObj.Id,
+        userName: userObj.Name || 'Usuario',
+        isAdmin: Boolean(userObj?.Policy?.IsAdministrator),
+        serverId: pubInfo?.Id || '',
+        serverName: pubInfo?.ServerName || 'SebiTV',
+      };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  async isUserActive(jfUserId) {
+    if (!jfUserId) return false;
+    try {
+      const token = await this.getToken();
+      if (!token) return true;
+      const cfg = this.getConfig();
+      const res = await fetch(`${cfg.jellyfinUrl}/Users/${encodeURIComponent(jfUserId)}`, {
+        headers: {
+          Accept: 'application/json',
+          Authorization: this.#authHeader(token),
+          'X-Emby-Authorization': this.#authHeader(token),
+          'X-Emby-Token': token,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.status === 404) return false;
+      if (!res.ok) return true;
+      const userObj = await res.json().catch(() => null);
+      return Boolean(userObj?.Id && !userObj?.Policy?.IsDisabled);
+    } catch {
+      return true;
+    }
+  }
+
+  async authorizeQuickConnectForDevice({ seedToken, appName, deviceName, deviceId, appVersion }) {
+    const cfg = this.getConfig();
+    const clientHdr = this.#clientAuthHeader({ appName, deviceName, deviceId, appVersion });
+
+    // Asegurar que QuickConnect esté habilitado en el servidor si tenemos token admin
+    const enabledRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Enabled`, {
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => null);
+    if (enabledRes?.ok) {
+      const isEnabled = (await enabledRes.text().catch(() => '')).trim().toLowerCase() === 'true';
+      if (!isEnabled) {
+        try {
+          const sysCfg = await this.#request('/System/Configuration');
+          if (sysCfg && !sysCfg.QuickConnectAvailable) {
+            await this.#request('/System/Configuration', {
+              method: 'POST',
+              json: { ...sysCfg, QuickConnectAvailable: true },
+            });
+          }
+        } catch {
+          // Continuar si el token maestro no estaba disponible
+        }
+      }
+    }
+
+    const initRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Initiate`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: clientHdr,
+        'X-Emby-Authorization': clientHdr,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!initRes.ok) {
+      throw new Error(`QuickConnect/Initiate devolvió HTTP ${initRes.status}`);
+    }
+    const initData = await initRes.json();
+    const secret = initData?.Secret;
+    const code = initData?.Code;
+    if (!secret || !code) {
+      throw new Error('Jellyfin no devolvió código QuickConnect válido.');
+    }
+
+    const userHdr = this.#authHeader(seedToken);
+    const authRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Authorize?code=${encodeURIComponent(code)}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: userHdr,
+        'X-Emby-Authorization': userHdr,
+        'X-Emby-Token': seedToken,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!authRes.ok) {
+      throw new Error(`No se pudo autorizar QuickConnect para la cuenta activa (HTTP ${authRes.status}).`);
+    }
+
+    return { ok: true, secret, code };
+  }
+
+  async exchangeQuickConnectSecret({ secret, appName, deviceName, deviceId, appVersion }) {
+    const cfg = this.getConfig();
+    const clientHdr = this.#clientAuthHeader({ appName, deviceName, deviceId, appVersion });
+    const res = await fetch(`${cfg.jellyfinUrl}/Users/AuthenticateWithQuickConnect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: clientHdr,
+        'X-Emby-Authorization': clientHdr,
+      },
+      body: JSON.stringify({ Secret: secret }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      throw new Error(`AuthenticateWithQuickConnect devolvió HTTP ${res.status}`);
+    }
+    return res.json();
+  }
 }

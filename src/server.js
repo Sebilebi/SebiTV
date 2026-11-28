@@ -48,7 +48,30 @@ export function createSebiApp() {
   const qbit = new QbitClient(getConfig);
   const jellyfin = new JellyfinClient(getConfig, db);
   const engine = new SebiEngine({ getConfig, db, catalog, indexers, qbit, jellyfin });
-  const remoteGate = new RemoteAuthGate(db, getConfig);
+  const remoteGate = new RemoteAuthGate(db, getConfig, jellyfin);
+
+  const resolveRecommendedPublicHost = (req) => {
+    const cfg = getConfig();
+    if (cfg.publicUrl) return cfg.publicUrl.replace(/\/+$/, '');
+    if (isExternalDomainRequest(req)) {
+      const proto =
+        String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
+        (req.headers['cf-ray'] ? 'https' : 'http');
+      return `${proto}://${req.headers.host}`;
+    }
+    if (cfg.authentikAuthorizeUrl) {
+      try {
+        const akHost = new URL(cfg.authentikAuthorizeUrl).hostname; // ej. auth.sebilebi.dev
+        const parts = akHost.split('.');
+        if (parts.length >= 3) {
+          return `https://sebitv.${parts.slice(1).join('.')}`;
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    return `http://${req.headers.host || '192.168.1.164:8096'}`;
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -615,6 +638,156 @@ export function createSebiApp() {
         return;
       }
 
+      // 11b. Vinculación de App Oficial de Jellyfin (Móvil Android/iOS y Desktop) ligada a la cuenta activa
+      if (req.method === 'GET' && pathname === '/api/app-pair/devices') {
+        const token = String(req.headers['x-jellyfin-token'] || url.searchParams.get('token') || '').trim();
+        const userHint = url.searchParams.get('userId') || '';
+        const verified = await jellyfin.verifyUserToken(token, userHint);
+        if (!verified.ok) {
+          sendJson(res, 200, {
+            ok: true,
+            authenticated: false,
+            recommendedHost: resolveRecommendedPublicHost(req),
+            devices: [],
+          });
+          return;
+        }
+        const rows = verified.isAdmin ? db.listPairedApps(null) : db.listPairedApps(verified.userId);
+        sendJson(res, 200, {
+          ok: true,
+          authenticated: true,
+          userId: verified.userId,
+          userName: verified.userName,
+          isAdmin: verified.isAdmin,
+          recommendedHost: resolveRecommendedPublicHost(req),
+          devices: rows.map((r) => ({
+            id: r.id,
+            deviceId: r.device_id,
+            deviceName: r.device_name,
+            appName: r.app_name,
+            jfUserId: r.jf_user_id,
+            jfUserName: r.jf_user_name,
+            authentikUsername: r.authentik_username,
+            createdAt: r.created_at,
+            lastSeenAt: r.last_seen_at,
+          })),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/app-pair/start') {
+        const { accessToken, userId } = await readJsonBody(req);
+        const verified = await jellyfin.verifyUserToken(accessToken, userId);
+        if (!verified.ok) {
+          sendJson(res, 401, { error: 'Debes haber iniciado sesión en Jellyfin para vincular la aplicación.' });
+          return;
+        }
+        const started = remoteGate.startAppPairing(req, {
+          jfUserId: verified.userId,
+          jfUserName: verified.userName,
+          jfServerId: verified.serverId,
+          jfSeedToken: accessToken,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          ...started,
+          recommendedHost: resolveRecommendedPublicHost(req),
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/app-pair/status') {
+        const id = url.searchParams.get('id') || '';
+        sendJson(res, 200, { ok: true, ...remoteGate.getAppPairingStatus(id) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/app-pair/cancel') {
+        const { pairingId } = await readJsonBody(req);
+        remoteGate.cancelAppPairing(pairingId);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/app-pair/probe') {
+        sendJson(res, 200, { ok: true, ...remoteGate.probeAppPairing(req) });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/app-pair/claim') {
+        try {
+          const body = await readJsonBody(req);
+          const claimed = await remoteGate.claimAppPairing(req, body);
+          let fallbackAuth = null;
+          if (body.completeOnServer) {
+            const ex = await jellyfin.exchangeQuickConnectSecret({
+              secret: claimed.quickConnectSecret,
+              appName: body.appName,
+              deviceName: body.deviceName,
+              deviceId: body.deviceId,
+              appVersion: body.appVersion,
+            });
+            if (ex?.AccessToken) {
+              remoteGate.confirmPairedAppToken({
+                pairId: claimed.pairId,
+                finalizeToken: claimed.finalizeToken,
+                jfAccessToken: ex.AccessToken,
+                deviceId: body.deviceId,
+              });
+              fallbackAuth = {
+                accessToken: ex.AccessToken,
+                userId: ex.User?.Id || claimed.userId,
+                serverId: ex.ServerId || claimed.serverId,
+              };
+            }
+          }
+          const payloadStr = JSON.stringify({
+            ok: true,
+            pairId: claimed.pairId,
+            finalizeToken: claimed.finalizeToken,
+            quickConnectSecret: claimed.quickConnectSecret,
+            fallbackAuth,
+            serverId: claimed.serverId,
+            userId: claimed.userId,
+            userName: claimed.userName,
+          });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Set-Cookie': [claimed.cookieHeader],
+            'Cache-Control': 'no-store',
+          });
+          res.end(payloadStr);
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, { error: err.message || 'No se pudo vincular la app.' });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/app-pair/confirm-token') {
+        const body = await readJsonBody(req);
+        const out = remoteGate.confirmPairedAppToken(body);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith('/api/app-pair/devices/')) {
+        const pairId = decodeURIComponent(pathname.split('/').pop() || '');
+        const token = String(req.headers['x-jellyfin-token'] || url.searchParams.get('token') || '').trim();
+        const userHint = url.searchParams.get('userId') || '';
+        const verified = await jellyfin.verifyUserToken(token, userHint);
+        if (!verified.ok) {
+          sendJson(res, 401, { error: 'No autorizado.' });
+          return;
+        }
+        const removed = db.deletePairedApp(pairId, verified.isAdmin ? null : verified.userId);
+        logger.user('app_pair.revoked', `Dispositivo App desvinculado (${pairId}) por ${verified.userName}`, {
+          pairId,
+          byUser: verified.userName,
+        });
+        sendJson(res, 200, { ok: true, removed });
+        return;
+      }
+
       // 12. Registro de clics/errores de interfaz y consulta completa de logs
       if (req.method === 'POST' && pathname === '/api/logs/ui') {
         const body = await readJsonBody(req);
@@ -660,6 +833,17 @@ export function createSebiApp() {
       // Si la petición autorizada viene por dominio/proxy unificado y no es /api/* ni /ui/*, enrutar en streaming a Jellyfin (:8096)
       if (!pathname.startsWith('/api/') && !pathname.startsWith('/ui/')) {
         if (isExternal) {
+          if (req.method === 'GET' && pathname === '/System/Info/Public') {
+            const pubInfo = await jellyfin.getPublicServerInfo();
+            const proto =
+              String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
+              (req.headers['cf-ray'] ? 'https' : 'http');
+            sendJson(res, 200, {
+              ...pubInfo,
+              LocalAddress: `${proto}://${req.headers.host}`,
+            });
+            return;
+          }
           proxyHttpToJellyfin(req, res, getConfig().jellyfinUrl);
           return;
         }

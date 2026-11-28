@@ -1439,10 +1439,67 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
 
   // 1. Mock Jellyfin interno (:8096) y Mock Authentik (:9000)
   let mockIdpState = { loggedIn: false, groups: [] };
+  let lastAuthorizedQcUserToken = null;
   const mockJellyfin = httpMod.createServer((req, res) => {
     if (req.url === '/System/Info/Public') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ServerName: 'SebiTV-Mock', Version: '12.4.0' }));
+      res.end(
+        JSON.stringify({
+          LocalAddress: 'http://172.19.0.2:8096',
+          ServerName: 'SebiTV-Mock',
+          Version: '12.4.0',
+          Id: 'srv-mock-1234',
+        })
+      );
+      return;
+    }
+    if (req.url === '/QuickConnect/Enabled') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('true');
+      return;
+    }
+    if (req.url === '/QuickConnect/Initiate' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Secret: 'qc-secret-xyz', Code: '778899' }));
+      return;
+    }
+    if (req.url?.startsWith('/QuickConnect/Authorize') && req.method === 'POST') {
+      lastAuthorizedQcUserToken = req.headers['x-emby-token'] || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('true');
+      return;
+    }
+    if (req.url === '/Users/AuthenticateWithQuickConnect' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          AccessToken: 'jf-paired-mobile-token-999',
+          ServerId: 'srv-mock-1234',
+          User: { Id: 'jf-user-pedro', Name: 'Pedro' },
+        })
+      );
+      return;
+    }
+    if (req.url === '/Users/Me' || req.url === '/Users/jf-user-pedro') {
+      const tok = req.headers['x-emby-token'] || '';
+      if (tok === 'jf-browser-token-pedro' || tok === 'jf-paired-mobile-token-999' || tok) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            Id: 'jf-user-pedro',
+            Name: 'Pedro',
+            Policy: { IsAdministrator: false, IsDisabled: false },
+          })
+        );
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.url?.startsWith('/Videos/')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('VIDEO_STREAM_OK');
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1497,10 +1554,15 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
   const sebiPort = app.server.address().port;
 
-  const rawReq = (urlPath, headers = {}) =>
+  const rawReq = (urlPath, headers = {}, { method = 'GET', body = null } = {}) =>
     new Promise((resolve, reject) => {
+      const reqHeaders = { ...headers };
+      if (body !== null) {
+        reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json';
+        reqHeaders['Content-Length'] = Buffer.byteLength(body);
+      }
       const req = httpMod.request(
-        { hostname: '127.0.0.1', port: sebiPort, path: urlPath, method: 'GET', headers },
+        { hostname: '127.0.0.1', port: sebiPort, path: urlPath, method, headers: reqHeaders },
         (res) => {
           const chunks = [];
           res.on('data', (c) => chunks.push(c));
@@ -1514,6 +1576,7 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
         }
       );
       req.on('error', reject);
+      if (body !== null) req.write(body);
       req.end();
     });
 
@@ -1620,7 +1683,142 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
     });
     assert.equal(extApiHealth.status, 200);
 
-    // F. Si Sebilebi le quita el permiso "sebitv" en Authentik (o asta_device pasa a vacío) -> 404 vacío al instante
+    // F. Vinculación de App Oficial de Jellyfin (Móvil / Desktop):
+    // F.1 Sin pulsar "Vincular App", la App móvil recibe 404 vacío en /System/Info/Public
+    const appBlockedBefore = await rawReq('/System/Info/Public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '88.1.2.3',
+      'User-Agent': 'Jellyfin Android/2.6.2',
+      Accept: 'application/json',
+    });
+    assert.equal(appBlockedBefore.status, 404);
+    assert.equal(appBlockedBefore.body, '');
+
+    // F.2 El usuario autorizado (Pedro) pulsa "Vincular App de Jellyfin" en su sesión web
+    const startPair = await rawReq(
+      '/api/app-pair/start',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '88.1.2.3',
+        'X-Forwarded-Proto': 'https',
+        Cookie: sessCookie,
+      },
+      {
+        method: 'POST',
+        body: JSON.stringify({ accessToken: 'jf-browser-token-pedro', userId: 'jf-user-pedro' }),
+      }
+    );
+    assert.equal(startPair.status, 200);
+    const pairInfo = JSON.parse(startPair.body);
+    assert.equal(pairInfo.ok, true);
+    assert.equal(pairInfo.userName, 'Pedro');
+    assert.equal(pairInfo.recommendedHost, 'https://sebitv.sebilebi.dev');
+
+    // F.3 Durante los 3 min: /System/Info/Public responde 200 con LocalAddress reescrita al dominio HTTPS público,
+    //     mientras que rutas privadas como /Items siguen devolviendo 404 fantasma
+    const pubDuringPair = await rawReq('/System/Info/Public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '88.1.2.3',
+      'X-Forwarded-Proto': 'https',
+      'User-Agent': 'Jellyfin Android/2.6.2',
+      Accept: 'application/json',
+    });
+    assert.equal(pubDuringPair.status, 200);
+    assert.equal(JSON.parse(pubDuringPair.body).LocalAddress, 'https://sebitv.sebilebi.dev');
+
+    const itemsBlockedDuringPair = await rawReq('/Items', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '88.1.2.3',
+      Accept: 'application/json',
+    });
+    assert.equal(itemsBlockedDuringPair.status, 404);
+
+    // F.4 En la misma IP móvil, probe no exige PIN; desde otra IP distinta sí exige PIN
+    const probeSameIp = JSON.parse(
+      (
+        await rawReq('/api/app-pair/probe', {
+          Host: 'sebitv.sebilebi.dev',
+          'CF-Connecting-IP': '88.1.2.3',
+        })
+      ).body
+    );
+    assert.equal(probeSameIp.pending, true);
+    assert.equal(probeSameIp.requirePin, false);
+    assert.equal(probeSameIp.userName, 'Pedro');
+
+    const probeOtherIp = JSON.parse(
+      (
+        await rawReq('/api/app-pair/probe', {
+          Host: 'sebitv.sebilebi.dev',
+          'CF-Connecting-IP': '95.99.88.77',
+        })
+      ).body
+    );
+    assert.equal(probeOtherIp.pending, true);
+    assert.equal(probeOtherIp.requirePin, true);
+
+    // F.5 Reclamar vinculación desde la App móvil (autoriza QuickConnect con el token de Pedro y cierra la ventana al instante)
+    const claimRes = await rawReq(
+      '/api/app-pair/claim',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '88.1.2.3',
+        'X-Forwarded-Proto': 'https',
+      },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          pairingId: pairInfo.pairingId,
+          deviceId: 'pixel-9-pro-devid',
+          deviceName: 'Pixel 9 Pro',
+          appName: 'Jellyfin Android',
+          appVersion: '2.6.2',
+          completeOnServer: true,
+        }),
+      }
+    );
+    assert.equal(claimRes.status, 200);
+    const claimJson = JSON.parse(claimRes.body);
+    assert.equal(claimJson.ok, true);
+    assert.equal(claimJson.userName, 'Pedro');
+    assert.equal(lastAuthorizedQcUserToken, 'jf-browser-token-pedro');
+    assert.equal(claimJson.fallbackAuth.accessToken, 'jf-paired-mobile-token-999');
+
+    const finalizeNav = await rawReq(`/_sebitv_app/finalize?t=${encodeURIComponent(claimJson.finalizeToken)}`, {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '88.1.2.3',
+      'X-Forwarded-Proto': 'https',
+    });
+    assert.equal(finalizeNav.status, 302);
+    assert.equal(finalizeNav.headers.location, '/web/index.html#/home');
+    const appCookie = finalizeNav.headers['set-cookie'].find((c) => c.startsWith('__sebitv_app=')).split(';')[0];
+
+    // F.6 Un tercero sin cookie ni token ya recibe 404 al instante (la ventana se cerró nada más reclamar),
+    //     mientras que la App de Pedro sigue funcionando incluso cambiando de IP móvil 5G (109.55.44.33)
+    //     tanto en WebView (__sebitv_app) como en ExoPlayer nativo (?api_key= sin cookies)
+    const strangerAfterClaim = await rawReq('/web/index.html', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '77.11.22.33',
+    });
+    assert.equal(strangerAfterClaim.status, 404);
+
+    const appWebViewOnNew5gIp = await rawReq('/', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '109.55.44.33',
+      Cookie: appCookie,
+    });
+    assert.equal(appWebViewOnNew5gIp.status, 200);
+    assert.match(appWebViewOnNew5gIp.body, /JELLYFIN_HOME_OK/);
+
+    const exoPlayerStreamNoCookie = await rawReq('/Videos/ep1/stream.mkv?api_key=jf-paired-mobile-token-999', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '109.55.44.33',
+      'User-Agent': 'ExoPlayerLib/2.19.1',
+    });
+    assert.equal(exoPlayerStreamNoCookie.status, 200);
+    assert.equal(exoPlayerStreamNoCookie.body, 'VIDEO_STREAM_OK');
+
+    // G. Si Sebilebi le quita el permiso "sebitv" en Authentik (o asta_device pasa a vacío) -> 404 vacío al instante TANTO en navegador COMO en la App móvil vinculada
     mockIdpState = { loggedIn: true, groups: ['SebiTV'], astaDevice: '' };
     const afterRevoke = await rawReq('/', {
       Host: 'sebitv.sebilebi.dev',
@@ -1629,6 +1827,14 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
     });
     assert.equal(afterRevoke.status, 404);
     assert.equal(afterRevoke.body, '');
+
+    const appAfterAkRevoke = await rawReq('/', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '109.55.44.33',
+      Cookie: appCookie,
+    });
+    assert.equal(appAfterAkRevoke.status, 404);
+    assert.equal(appAfterAkRevoke.body, '');
   } finally {
     app.server.close();
     app.db.close();

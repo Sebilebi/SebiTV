@@ -48,6 +48,8 @@
     file: 'M6 2c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6H6zm7 7V3.5L18.5 9H13z',
     add: 'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z',
     open: 'M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z',
+    devices: 'M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6zm19 2h-6c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h6c.55 0 1-.45 1-1V9c0-.55-.45-1-1-1zm-1 9h-4v-7h4v7z',
+    copy: 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z',
   };
 
   function ico(name, extraCls = '') {
@@ -331,6 +333,9 @@
             <button class="sebitv-nav-tab" id="sebitv-nav-prefs" data-nav="preferences">
               ${ico('tune', 'sm')}<span>Preferencias</span>
             </button>
+            <button class="sebitv-nav-tab" id="sebitv-nav-pair" data-nav="pair">
+              ${ico('devices', 'sm')}<span>Vincular App</span>
+            </button>
             ${
               state.isJellyfinAdmin !== false
                 ? `
@@ -362,6 +367,7 @@
     document.getElementById('sebitv-nav-home').onclick = () => renderDiscoverInModal();
     document.getElementById('sebitv-nav-dl').onclick = () => renderDownloadsInModal();
     document.getElementById('sebitv-nav-prefs').onclick = () => renderPreferencesInModal();
+    document.getElementById('sebitv-nav-pair').onclick = () => renderPairAppInModal();
     const navLogs = document.getElementById('sebitv-nav-logs');
     if (navLogs) navLogs.onclick = () => renderLogsInModal();
     const navCfg = document.getElementById('sebitv-nav-cfg');
@@ -392,6 +398,7 @@
       await renderItemDetailInModal(state.detailKey.mediaType, state.detailKey.tmdbId, state.detailKey.selectedSeason);
     } else if (view === 'downloads') await renderDownloadsInModal();
     else if (view === 'preferences') await renderPreferencesInModal();
+    else if (view === 'pair') await renderPairAppInModal();
     else if (view === 'logs') await renderLogsInModal();
     else if (view === 'settings') await renderSettingsInModal();
   }
@@ -519,11 +526,11 @@
     }
   }
 
-  async function syncBrowserJellyfinToken() {
-    try {
-      let token = window.ApiClient?.accessToken?.() || window.ApiClient?._serverInfo?.AccessToken || null;
-      let userId = window.ApiClient?.getCurrentUserId?.() || window.ApiClient?._serverInfo?.UserId || '';
-      if (!token) {
+  function getCurrentJellyfinCredentials() {
+    let token = window.ApiClient?.accessToken?.() || window.ApiClient?._serverInfo?.AccessToken || null;
+    let userId = window.ApiClient?.getCurrentUserId?.() || window.ApiClient?._serverInfo?.UserId || '';
+    if (!token) {
+      try {
         const raw = localStorage.getItem('jellyfin_credentials');
         if (raw) {
           const parsed = JSON.parse(raw);
@@ -533,7 +540,16 @@
             userId = srv.UserId || '';
           }
         }
+      } catch {
+        // ignore
       }
+    }
+    return { token, userId };
+  }
+
+  async function syncBrowserJellyfinToken() {
+    try {
+      const { token, userId } = getCurrentJellyfinCredentials();
       if (token && state.syncedTokenValue !== token) {
         const res = await api('/api/jellyfin-auth', {
           method: 'POST',
@@ -1678,6 +1694,407 @@
     }
   }
 
+  let pairStatusInterval = null;
+  function clearPairInterval() {
+    if (pairStatusInterval) {
+      clearInterval(pairStatusInterval);
+      pairStatusInterval = null;
+    }
+  }
+
+  async function renderPairAppInModal() {
+    state.currentView = 'pair';
+    updateActiveNavTab('pair');
+    clearPairInterval();
+    const body = document.getElementById('sebitv-modal-body');
+    if (!body) return;
+
+    const creds = getCurrentJellyfinCredentials();
+    try {
+      const data = await api(
+        `/api/app-pair/devices?userId=${encodeURIComponent(creds.userId || '')}`,
+        {
+          headers: creds.token ? { 'X-Jellyfin-Token': creds.token } : {},
+        }
+      );
+
+      const hostUrl = data.recommendedHost || window.location.origin;
+      const devices = data.devices || [];
+
+      body.innerHTML = `
+        <div class="sebitv-section-title" style="margin-top:4px;">${ico('devices')}<span>Vincular App Oficial de Jellyfin (Móvil o PC)</span></div>
+        <p style="color:var(--sebi-muted);font-size:13px;margin-top:-4px;margin-bottom:16px;">
+          Autoriza la aplicación oficial de Jellyfin (Android, iOS o Escritorio) e inicia sesión automáticamente con tu cuenta actual <strong>${esc(
+            data.userName || 'activa'
+          )}</strong> manteniendo el servidor oculto para el resto de Internet.
+        </p>
+
+        <div class="sebitv-pref-card" style="margin-bottom:18px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px;">
+            <div>
+              <div style="font-size:12px;color:var(--sebi-muted);margin-bottom:4px;">1. Dirección para el campo <strong>Host</strong> de la App de Jellyfin</div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <code id="sebitv-pair-host-code" style="font-size:14px;padding:6px 12px;background:#0d0d10;border:1px solid var(--sebi-border);border-radius:6px;color:var(--sebi-accent);user-select:all;">${esc(
+                  hostUrl
+                )}</code>
+                <button class="sebitv-pill-btn secondary" id="sebitv-copy-host" style="height:32px;padding:0 12px;font-size:12px;">
+                  ${ico('copy', 'sm')}<span>Copiar Host</span>
+                </button>
+              </div>
+            </div>
+            <div>
+              <span class="sebitv-status-chip"><span class="sebitv-dot ok"></span><span>Cuenta a vincular: <strong>${esc(
+                data.userName || 'Usuario'
+              )}</strong></span></span>
+            </div>
+          </div>
+
+          <div style="font-size:12px;color:var(--sebi-muted);margin-bottom:12px;">
+            2. Pulsa el botón inferior y, antes de que pasen 3 minutos, abre la App de Jellyfin, pega la dirección en <strong>Host</strong> y pulsa <strong>Conectar</strong>. Si estás en el mismo dispositivo o red entrará sola sin pedir contraseña; si estás en otra red te pedirá el PIN de 4 dígitos.
+          </div>
+
+          <div id="sebitv-pair-action-slot">
+            <button class="sebitv-pill-btn" id="sebitv-start-pair-btn">
+              ${ico('devices', 'sm')}<span>Vincular App de Jellyfin (3 min)</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="sebitv-section-title">${ico('check')}<span>Aplicaciones Vinculadas (${devices.length})</span></div>
+        ${
+          devices.length === 0
+            ? `<div style="color:var(--sebi-muted);font-size:13px;padding:18px;background:var(--sebi-surface);border:1px solid var(--sebi-border);border-radius:var(--sebi-radius);">Todavía no has vinculado ninguna aplicación de Jellyfin.</div>`
+            : devices
+                .map(
+                  (d) => `
+                <div class="sebitv-episode-row" style="justify-content:space-between;">
+                  <div class="sebitv-ep-info">
+                    <div class="sebitv-ep-title">
+                      ${ico('devices', 'sm')}
+                      <span>${esc(d.appName)} — ${esc(d.deviceName)}</span>
+                      <span class="sebitv-rule-pill">Cuenta: ${esc(d.jfUserName)}</span>
+                    </div>
+                    <div class="sebitv-ep-desc" style="margin-top:4px;color:var(--sebi-muted);font-size:12px;">
+                      Vinculada: ${esc((d.createdAt || '').slice(0, 16))} • Último acceso: ${esc(
+                        (d.lastSeenAt || '').slice(0, 16)
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <button class="sebitv-pill-btn danger" data-unlink-app="${esc(d.id)}" style="height:32px;padding:0 12px;font-size:12px;">
+                      ${ico('trash', 'sm')}<span>Desvincular</span>
+                    </button>
+                  </div>
+                </div>
+              `
+                )
+                .join('')
+        }
+      `;
+
+      const copyBtn = document.getElementById('sebitv-copy-host');
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(hostUrl);
+            copyBtn.innerHTML = `${ico('check', 'sm')}<span>Copiado</span>`;
+            setTimeout(() => {
+              if (copyBtn.isConnected) copyBtn.innerHTML = `${ico('copy', 'sm')}<span>Copiar Host</span>`;
+            }, 2000);
+          } catch {
+            // ignore
+          }
+        };
+      }
+
+      body.querySelectorAll('[data-unlink-app]').forEach((btn) => {
+        btn.onclick = async () => {
+          const id = btn.getAttribute('data-unlink-app');
+          btn.disabled = true;
+          await api(`/api/app-pair/devices/${encodeURIComponent(id)}?userId=${encodeURIComponent(creds.userId || '')}`, {
+            method: 'DELETE',
+            headers: creds.token ? { 'X-Jellyfin-Token': creds.token } : {},
+          });
+          await renderPairAppInModal();
+        };
+      });
+
+      const startBtn = document.getElementById('sebitv-start-pair-btn');
+      if (startBtn) {
+        startBtn.onclick = async () => {
+          startBtn.disabled = true;
+          startBtn.innerHTML = `${ico('spinner', 'sm sebitv-spin')}<span>Activando ventana de vinculación...</span>`;
+          try {
+            const started = await api('/api/app-pair/start', {
+              method: 'POST',
+              body: JSON.stringify({ accessToken: creds.token, userId: creds.userId }),
+            });
+            const slot = document.getElementById('sebitv-pair-action-slot');
+            let rem = started.expiresInSec || 180;
+            const fmtTime = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+            slot.innerHTML = `
+              <div class="sebitv-pair-active-box">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  ${ico('spinner', 'sm sebitv-spin')}
+                  <span><strong>Esperando conexión en la App de Jellyfin...</strong> (<span id="sebitv-pair-timer">${fmtTime(rem)}</span>)</span>
+                </div>
+                <div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+                  <div style="font-size:12.5px;color:var(--sebi-muted);">
+                    PIN de seguridad (solo si la App está en otra red distinta):
+                    <strong style="font-size:17px;letter-spacing:3px;color:#fff;background:#0d0d10;padding:3px 10px;border-radius:5px;margin-left:6px;border:1px solid var(--sebi-border);">${esc(
+                      started.pin
+                    )}</strong>
+                  </div>
+                  <button class="sebitv-pill-btn secondary" id="sebitv-cancel-pair-btn" style="height:30px;padding:0 12px;font-size:12px;">
+                    ${ico('close', 'sm')}<span>Cancelar</span>
+                  </button>
+                </div>
+              </div>
+            `;
+
+            document.getElementById('sebitv-cancel-pair-btn').onclick = async () => {
+              clearPairInterval();
+              await api('/api/app-pair/cancel', {
+                method: 'POST',
+                body: JSON.stringify({ pairingId: started.pairingId }),
+              }).catch(() => {});
+              await renderPairAppInModal();
+            };
+
+            pairStatusInterval = setInterval(async () => {
+              if (!state.overlayOpen || state.currentView !== 'pair') {
+                clearPairInterval();
+                return;
+              }
+              try {
+                const st = await api(`/api/app-pair/status?id=${encodeURIComponent(started.pairingId)}`);
+                if (st.claimed) {
+                  clearPairInterval();
+                  const sl = document.getElementById('sebitv-pair-action-slot');
+                  if (sl) {
+                    sl.innerHTML = `
+                      <div class="sebitv-pair-active-box" style="border-color:rgba(56,193,114,0.45);background:rgba(56,193,114,0.1);">
+                        <div style="color:var(--sebi-green);font-weight:600;display:flex;align-items:center;gap:8px;">
+                          ${ico('check', 'sm')}
+                          <span>Aplicación vinculada e iniciada correctamente (${esc(st.claimedDeviceName || 'Jellyfin App')}).</span>
+                        </div>
+                      </div>
+                    `;
+                  }
+                  setTimeout(() => {
+                    if (state.overlayOpen && state.currentView === 'pair') renderPairAppInModal();
+                  }, 1800);
+                  return;
+                }
+                if (!st.active || st.remainingSec <= 0) {
+                  clearPairInterval();
+                  await renderPairAppInModal();
+                  return;
+                }
+                const tEl = document.getElementById('sebitv-pair-timer');
+                if (tEl) tEl.textContent = fmtTime(st.remainingSec);
+              } catch {
+                // ignore transient network blip
+              }
+            }, 1500);
+          } catch (err) {
+            startBtn.disabled = false;
+            startBtn.innerHTML = `${ico('devices', 'sm')}<span>Vincular App de Jellyfin (3 min)</span>`;
+            alert(err.message || 'No se pudo iniciar la vinculación.');
+          }
+        };
+      }
+    } catch (err) {
+      body.innerHTML = `<p style="color:var(--sebi-red)">${esc(err.message)}</p>`;
+    }
+  }
+
+  /* Auto-reclamación e inicio de sesión automático al abrir la App Oficial de Jellyfin durante la ventana de vinculación */
+  async function tryAutoClaimPairedApp() {
+    if (state.pairClaimChecked) return;
+    const creds = getCurrentJellyfinCredentials();
+    if (creds.token) return;
+    state.pairClaimChecked = true;
+
+    let probe;
+    try {
+      const res = await fetch(`${API_BASE}/api/app-pair/probe`, { cache: 'no-store' });
+      if (!res.ok) return;
+      probe = await res.json();
+    } catch {
+      return;
+    }
+    if (!probe?.pending) return;
+
+    const waitForApiClient = async (maxMs = 9000) => {
+      const start = Date.now();
+      while (Date.now() - start < maxMs) {
+        if (window.ApiClient) return window.ApiClient;
+        await new Promise((r) => setTimeout(r, 220));
+      }
+      return window.ApiClient || null;
+    };
+
+    const getAppDeviceMetadata = () => {
+      const nh = window.NativeShell?.AppHost;
+      const ac = window.ApiClient;
+      let fallbackDevId = localStorage.getItem('_deviceId2') || localStorage.getItem('sebitv_device_id');
+      if (!fallbackDevId) {
+        fallbackDevId = `sebitv-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+        localStorage.setItem('sebitv_device_id', fallbackDevId);
+      }
+      return {
+        deviceId: nh?.deviceId?.() || ac?.deviceId?.() || fallbackDevId,
+        deviceName: nh?.deviceName?.() || ac?.deviceName?.() || navigator.platform || 'Móvil',
+        appName: nh?.appName?.() || ac?.appName?.() || 'Jellyfin App',
+        appVersion: nh?.appVersion?.() || ac?.appVersion?.() || '1.0.0',
+      };
+    };
+
+    const executeClaim = async (pinValue = '') => {
+      const apiClient = await waitForApiClient(9000);
+      const canClientQuickConnect = typeof apiClient?.quickConnect === 'function';
+      const meta = getAppDeviceMetadata();
+
+      const claimRes = await fetch(`${API_BASE}/api/app-pair/claim`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          pairingId: probe.pairingId,
+          pin: pinValue,
+          completeOnServer: !canClientQuickConnect,
+          ...meta,
+        }),
+      });
+      const claimData = await claimRes.json().catch(() => ({}));
+      if (!claimRes.ok || !claimData.ok) {
+        throw new Error(claimData.error || 'No se pudo completar la vinculación.');
+      }
+
+      let finalAccessToken = claimData.fallbackAuth?.accessToken || '';
+      let finalUserId = claimData.fallbackAuth?.userId || claimData.userId || '';
+      const finalServerId = claimData.fallbackAuth?.serverId || claimData.serverId || '';
+
+      if (canClientQuickConnect && claimData.quickConnectSecret) {
+        try {
+          const authResult = await apiClient.quickConnect(claimData.quickConnectSecret);
+          finalAccessToken = authResult?.AccessToken || apiClient.accessToken?.() || finalAccessToken;
+          finalUserId = authResult?.User?.Id || apiClient.getCurrentUserId?.() || finalUserId;
+        } catch {
+          // Si fallase quickConnect en cliente, usar intercambio directo contra Jellyfin
+          const exRes = await fetch(`${window.location.origin}/Users/AuthenticateWithQuickConnect`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ Secret: claimData.quickConnectSecret }),
+          });
+          const exData = await exRes.json().catch(() => ({}));
+          finalAccessToken = exData?.AccessToken || finalAccessToken;
+          finalUserId = exData?.User?.Id || finalUserId;
+        }
+      }
+
+      if (finalAccessToken && finalUserId) {
+        try {
+          const rawCreds = localStorage.getItem('jellyfin_credentials');
+          const parsed = rawCreds ? JSON.parse(rawCreds) : { Servers: [] };
+          if (!Array.isArray(parsed.Servers)) parsed.Servers = [];
+          let srv = parsed.Servers.find((s) => (finalServerId && s.Id === finalServerId) || s.ManualAddress === window.location.origin);
+          if (!srv) {
+            srv = { Id: finalServerId, ManualAddress: window.location.origin };
+            parsed.Servers.push(srv);
+          }
+          srv.ManualAddress = window.location.origin;
+          if (finalServerId) srv.Id = finalServerId;
+          srv.UserId = finalUserId;
+          srv.AccessToken = finalAccessToken;
+          srv.DateLastAccessed = Date.now();
+          localStorage.setItem('jellyfin_credentials', JSON.stringify(parsed));
+          apiClient?.setAuthenticationInfo?.(finalAccessToken, finalUserId);
+        } catch {
+          // ignore storage error
+        }
+
+        await fetch(`${API_BASE}/api/app-pair/confirm-token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({
+            pairId: claimData.pairId,
+            finalizeToken: claimData.finalizeToken,
+            jfAccessToken: finalAccessToken,
+            deviceId: meta.deviceId,
+          }),
+        }).catch(() => {});
+      }
+
+      window.location.replace(`${API_BASE}/_sebitv_app/finalize?t=${encodeURIComponent(claimData.finalizeToken)}`);
+    };
+
+    const card = document.createElement('div');
+    card.id = 'sebitv-app-pair-prompt';
+    card.className = 'sebitv-app-pair-overlay';
+    document.body.appendChild(card);
+
+    if (!probe.requirePin) {
+      card.innerHTML = `
+        <div class="sebitv-app-pair-dialog">
+          <div style="display:flex;align-items:center;gap:10px;font-size:15px;font-weight:600;">
+            ${ico('spinner', 'sebitv-spin')}
+            <span>Vinculando App con la cuenta ${esc(probe.userName || '')}...</span>
+          </div>
+        </div>
+      `;
+      try {
+        await executeClaim('');
+      } catch (err) {
+        card.remove();
+      }
+      return;
+    }
+
+    card.innerHTML = `
+      <div class="sebitv-app-pair-dialog">
+        <div style="display:flex;align-items:center;gap:8px;font-size:16px;font-weight:600;margin-bottom:6px;">
+          ${ico('devices')}
+          <span>Vincular App con SebiTV</span>
+        </div>
+        <p style="font-size:13px;color:var(--sebi-muted);margin:0 0 14px;">
+          Introduce el PIN de 4 dígitos que aparece en la pestaña <strong>Vincular App</strong> para iniciar sesión automáticamente en tu cuenta:
+        </p>
+        <input type="text" inputmode="numeric" maxlength="4" id="sebitv-pair-pin-input" placeholder="0000" style="width:100%;text-align:center;font-size:22px;letter-spacing:8px;font-weight:700;padding:10px;border-radius:6px;border:1px solid var(--sebi-border);background:#0d0d10;color:#fff;margin-bottom:10px;">
+        <div id="sebitv-pair-pin-err" style="color:var(--sebi-red);font-size:12px;min-height:18px;margin-bottom:8px;"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="sebitv-pill-btn secondary" id="sebitv-pair-pin-cancel">Cancelar</button>
+          <button class="sebitv-pill-btn" id="sebitv-pair-pin-submit">${ico('check', 'sm')}<span>Vincular e Iniciar Sesión</span></button>
+        </div>
+      </div>
+    `;
+
+    const pinInput = document.getElementById('sebitv-pair-pin-input');
+    const pinBtn = document.getElementById('sebitv-pair-pin-submit');
+    const errEl = document.getElementById('sebitv-pair-pin-err');
+    document.getElementById('sebitv-pair-pin-cancel').onclick = () => card.remove();
+    const submitPin = async () => {
+      const val = pinInput.value.trim();
+      if (val.length < 4) return;
+      pinBtn.disabled = true;
+      errEl.textContent = '';
+      try {
+        await executeClaim(val);
+      } catch (err) {
+        pinBtn.disabled = false;
+        errEl.textContent = err.message || 'PIN incorrecto';
+      }
+    };
+    pinBtn.onclick = submitPin;
+    pinInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submitPin();
+    });
+    setTimeout(() => pinInput.focus(), 100);
+  }
+
   async function renderLogsInModal(filterLevel = '') {
     state.currentView = 'logs';
     updateActiveNavTab('logs');
@@ -2217,6 +2634,7 @@
 
   function boot() {
     injectProfileMenuOption();
+    tryAutoClaimPairedApp();
     syncBrowserJellyfinToken();
     setTimeout(onRouteOrDomChange, 800);
     observer.observe(document.body, { childList: true, subtree: true });

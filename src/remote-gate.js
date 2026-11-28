@@ -118,10 +118,400 @@ function httpJsonRequest(targetUrl, { method = 'GET', headers = {}, body = null,
 }
 
 export class RemoteAuthGate {
-  constructor(db, getConfig) {
+  constructor(db, getConfig, jellyfin = null) {
     this.db = db;
     this.getConfig = getConfig;
+    this.jellyfin = jellyfin;
     this.reverifyCache = new Map(); // jti -> timestamp ms
+    this.jfUserActiveCache = new Map(); // jfUserId -> timestamp ms
+    this.activePairings = new Map(); // pairingId -> pairing object
+    this.finalizeTokens = new Map(); // oneTimeToken -> { pairId, cookieHeader, expiresAt }
+  }
+
+  static sha256Hex(val = '') {
+    return crypto.createHash('sha256').update(String(val)).digest('hex');
+  }
+
+  static extractClientIp(req) {
+    const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+    if (cfIp) return cfIp;
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xff) return xff;
+    const xri = String(req.headers['x-real-ip'] || '').trim();
+    if (xri) return xri;
+    return String(req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  }
+
+  static ipv6Prefix64(ip = '') {
+    const clean = String(ip || '').trim().toLowerCase();
+    if (!clean.includes(':')) return null;
+    const parts = clean.split(':');
+    if (parts.length < 4) return null;
+    return parts.slice(0, 4).join(':');
+  }
+
+  isSameClientNetwork(req, pairing) {
+    const reqIp = RemoteAuthGate.extractClientIp(req);
+    if (!reqIp || !pairing?.clientIp) return false;
+    if (reqIp === pairing.clientIp) return true;
+    const p1 = RemoteAuthGate.ipv6Prefix64(reqIp);
+    const p2 = RemoteAuthGate.ipv6Prefix64(pairing.clientIp);
+    if (p1 && p2 && p1 === p2) return true;
+    return false;
+  }
+
+  static extractJellyfinAuth(req, url) {
+    const authHdr = `${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`;
+    const tokenMatch = authHdr.match(/Token="([^"]+)"/i);
+    const devMatch = authHdr.match(/DeviceId="([^"]+)"/i);
+    const token =
+      (tokenMatch && tokenMatch[1]) ||
+      String(req.headers['x-emby-token'] || req.headers['x-mediabrowser-token'] || '').trim() ||
+      url.searchParams.get('api_key') ||
+      url.searchParams.get('ApiKey') ||
+      '';
+    const deviceId =
+      (devMatch && devMatch[1]) ||
+      url.searchParams.get('deviceId') ||
+      url.searchParams.get('DeviceId') ||
+      '';
+    const ua = String(req.headers['user-agent'] || '');
+    const isNativeJellyfinUa =
+      /\b(Jellyfin|Finamp|Swiftfin|Findroid|Streamyfin|okhttp|CFNetwork|Dalvik|QtWebEngine|mpv|ExoPlayer| Lavf)\b/i.test(ua) ||
+      /MediaBrowser/i.test(authHdr);
+    return { token: token.trim(), deviceId: deviceId.trim(), isNativeJellyfinUa };
+  }
+
+  #pruneExpiredPairings() {
+    const now = Date.now();
+    for (const [k, p] of this.activePairings.entries()) {
+      const maxEnd = Math.max(p.expiresAt || 0, p.graceUntil || 0);
+      if (now > maxEnd) this.activePairings.delete(k);
+    }
+    for (const [k, f] of this.finalizeTokens.entries()) {
+      if (now > f.expiresAt) this.finalizeTokens.delete(k);
+    }
+  }
+
+  getBrowserAuthentikSession(req) {
+    const cookies = parseCookies(req.headers.cookie);
+    return verifySignedPayload(cookies.__sebitv_sess, this.#getSecret());
+  }
+
+  startAppPairing(req, { jfUserId, jfUserName, jfServerId, jfSeedToken }) {
+    this.#pruneExpiredPairings();
+    for (const [k, p] of this.activePairings.entries()) {
+      if (p.jfUserId === jfUserId && !p.claimed) this.activePairings.delete(k);
+    }
+    const sess = this.getBrowserAuthentikSession(req);
+    const id = crypto.randomBytes(12).toString('hex');
+    const pin = String(crypto.randomInt(1000, 10000));
+    const now = Date.now();
+    const expiresAt = now + 180_000; // 3 minutos
+    const clientIp = RemoteAuthGate.extractClientIp(req);
+    const pairing = {
+      id,
+      pin,
+      jfUserId,
+      jfUserName,
+      jfServerId,
+      jfSeedToken,
+      authentikSub: sess?.sub || null,
+      authentikUsername: sess?.username || jfUserName,
+      clientIp,
+      createdAt: now,
+      expiresAt,
+      attempts: 0,
+      claimed: false,
+      claimedDeviceName: null,
+      claimedDeviceId: null,
+      graceUntil: 0,
+    };
+    this.activePairings.set(id, pairing);
+    logger.info('AUTH', 'app_pair.start', `Ventana de vinculación de App abierta para "${jfUserName}" (3 min)`, {
+      jfUserName,
+      authentikUsername: pairing.authentikUsername,
+      clientIp,
+    });
+    return {
+      pairingId: id,
+      pin,
+      expiresInSec: 180,
+      expiresAt,
+      userName: jfUserName,
+    };
+  }
+
+  getAppPairingStatus(pairingId) {
+    this.#pruneExpiredPairings();
+    const p = this.activePairings.get(pairingId);
+    if (!p) return { active: false, claimed: false, remainingSec: 0 };
+    const remainingSec = Math.max(0, Math.ceil((p.expiresAt - Date.now()) / 1000));
+    return {
+      active: !p.claimed && remainingSec > 0,
+      claimed: Boolean(p.claimed),
+      claimedDeviceName: p.claimedDeviceName || null,
+      userName: p.jfUserName,
+      remainingSec,
+    };
+  }
+
+  cancelAppPairing(pairingId, jfUserId = null) {
+    const p = this.activePairings.get(pairingId);
+    if (!p) return false;
+    if (jfUserId && p.jfUserId !== jfUserId) return false;
+    this.activePairings.delete(pairingId);
+    return true;
+  }
+
+  probeAppPairing(req) {
+    this.#pruneExpiredPairings();
+    const now = Date.now();
+    const activeList = [...this.activePairings.values()]
+      .filter((p) => !p.claimed && now < p.expiresAt)
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    if (activeList.length === 0) {
+      return { pending: false };
+    }
+
+    const sameNet = activeList.find((p) => this.isSameClientNetwork(req, p));
+    if (sameNet) {
+      return {
+        pending: true,
+        pairingId: sameNet.id,
+        requirePin: false,
+        userName: sameNet.jfUserName,
+      };
+    }
+
+    return {
+      pending: true,
+      pairingId: activeList[0].id,
+      requirePin: true,
+    };
+  }
+
+  async claimAppPairing(req, { pairingId, pin = '', deviceId, deviceName, appName, appVersion }) {
+    this.#pruneExpiredPairings();
+    const now = Date.now();
+    let pairing = pairingId ? this.activePairings.get(pairingId) : null;
+    if (!pairing) {
+      pairing = [...this.activePairings.values()]
+        .filter((p) => !p.claimed && now < p.expiresAt)
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+    }
+    if (!pairing || pairing.claimed || now >= pairing.expiresAt) {
+      throw new Error('La ventana de vinculación ha caducado o ya fue utilizada. Pulsa «Vincular App» de nuevo.');
+    }
+
+    const sameNet = this.isSameClientNetwork(req, pairing);
+    if (!sameNet) {
+      pairing.attempts = (pairing.attempts || 0) + 1;
+      if (String(pin || '').trim() !== pairing.pin) {
+        if (pairing.attempts >= 5) {
+          this.activePairings.delete(pairing.id);
+          throw new Error('Demasiados intentos incorrectos. Inicia una nueva vinculación desde SebiTV.');
+        }
+        const err = new Error('Código PIN incorrecto.');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
+    if (!this.jellyfin) {
+      throw new Error('Cliente Jellyfin no inicializado.');
+    }
+
+    const safeDeviceId = String(deviceId || '').trim() || `sebitv-app-${crypto.randomBytes(8).toString('hex')}`;
+    const safeDeviceName = String(deviceName || 'Dispositivo Móvil').trim().slice(0, 80);
+    const safeAppName = String(appName || 'Jellyfin App').trim().slice(0, 60);
+    const safeAppVersion = String(appVersion || '1.0.0').trim().slice(0, 30);
+
+    const qc = await this.jellyfin.authorizeQuickConnectForDevice({
+      seedToken: pairing.jfSeedToken,
+      appName: safeAppName,
+      deviceName: safeDeviceName,
+      deviceId: safeDeviceId,
+      appVersion: safeAppVersion,
+    });
+
+    const pairRowId = crypto.randomBytes(12).toString('hex');
+    const savedRow = this.db.upsertPairedApp({
+      id: pairRowId,
+      deviceId: safeDeviceId,
+      deviceName: safeDeviceName,
+      appName: safeAppName,
+      jfUserId: pairing.jfUserId,
+      jfUserName: pairing.jfUserName,
+      authentikSub: pairing.authentikSub,
+      authentikUsername: pairing.authentikUsername,
+    });
+
+    const secret = this.#getSecret();
+    const appCookieToken = signPayload(
+      {
+        pairId: savedRow.id,
+        deviceId: safeDeviceId,
+        jfUserId: pairing.jfUserId,
+        authentikSub: pairing.authentikSub,
+        exp: now + 365 * 86400 * 1000,
+      },
+      secret
+    );
+    const cookieHeader = `__sebitv_app=${appCookieToken}; ${this.#cookieFlags(req, 365 * 86400)}`;
+
+    const finalizeToken = crypto.randomBytes(18).toString('base64url');
+    this.finalizeTokens.set(finalizeToken, {
+      pairId: savedRow.id,
+      cookieHeader,
+      expiresAt: now + 90_000,
+    });
+
+    pairing.claimed = true;
+    pairing.claimedDeviceName = `${safeAppName} (${safeDeviceName})`;
+    pairing.claimedDeviceId = safeDeviceId;
+    pairing.graceUntil = now + 60_000;
+
+    logger.success(
+      'AUTH',
+      'app_pair.claimed',
+      `App vinculada correctamente: "${safeAppName} (${safeDeviceName})" -> cuenta "${pairing.jfUserName}"`,
+      {
+        pairId: savedRow.id,
+        jfUserName: pairing.jfUserName,
+        authentikUsername: pairing.authentikUsername,
+        deviceId: safeDeviceId,
+        sameNet,
+      }
+    );
+
+    return {
+      ok: true,
+      pairId: savedRow.id,
+      finalizeToken,
+      quickConnectSecret: qc.secret,
+      serverId: pairing.jfServerId,
+      userId: pairing.jfUserId,
+      userName: pairing.jfUserName,
+      cookieHeader,
+    };
+  }
+
+  confirmPairedAppToken({ pairId, finalizeToken, jfAccessToken, deviceId }) {
+    this.#pruneExpiredPairings();
+    const fin = this.finalizeTokens.get(finalizeToken);
+    if (!fin || fin.pairId !== pairId) {
+      throw new Error('Token de confirmación inválido o expirado.');
+    }
+    if (jfAccessToken) {
+      this.db.updatePairedAppToken(pairId, {
+        tokenHash: RemoteAuthGate.sha256Hex(jfAccessToken),
+        deviceId: deviceId ? String(deviceId).trim() : null,
+      });
+    }
+    return { ok: true };
+  }
+
+  async #isJellyfinUserStillActive(jfUserId) {
+    if (!jfUserId || !this.jellyfin) return true;
+    const now = Date.now();
+    const last = this.jfUserActiveCache.get(jfUserId) || 0;
+    if (now - last < 30_000) return true;
+    const active = await this.jellyfin.isUserActive(jfUserId);
+    if (active) {
+      this.jfUserActiveCache.set(jfUserId, now);
+    } else {
+      this.jfUserActiveCache.delete(jfUserId);
+    }
+    return active;
+  }
+
+  async #checkPairedAppAccess(req, res, url) {
+    const secret = this.#getSecret();
+    const cookies = parseCookies(req.headers.cookie);
+
+    // 1. Cookie firmada de largo plazo en el WebView de la App oficial (__sebitv_app)
+    const appCookie = verifySignedPayload(cookies.__sebitv_app, secret);
+    if (appCookie?.pairId) {
+      const row = this.db.getPairedAppById(appCookie.pairId);
+      if (!row) {
+        sendGhost404(res, [`__sebitv_app=; ${this.#cookieFlags(req, 0)}`]);
+        return 'denied';
+      }
+      if (!(await this.#isJellyfinUserStillActive(row.jf_user_id))) {
+        this.db.deletePairedApp(row.id);
+        sendGhost404(res, [`__sebitv_app=; ${this.#cookieFlags(req, 0)}`]);
+        return 'denied';
+      }
+      return 'allowed';
+    }
+
+    // 2. Peticiones nativas del reproductor/SDK (OkHttp, ExoPlayer, AVPlayer, libmpv) con Token o DeviceId
+    const jfAuth = RemoteAuthGate.extractJellyfinAuth(req, url);
+    if (jfAuth.token) {
+      const tokHash = RemoteAuthGate.sha256Hex(jfAuth.token);
+      let row = this.db.findPairedAppByTokenHash(tokHash);
+      if (!row && jfAuth.deviceId && this.jellyfin) {
+        const byDev = this.db.findPairedAppByDeviceId(jfAuth.deviceId);
+        if (byDev) {
+          const verified = await this.jellyfin.verifyUserToken(jfAuth.token, byDev.jf_user_id);
+          if (verified.ok && verified.userId === byDev.jf_user_id) {
+            this.db.updatePairedAppToken(byDev.id, { tokenHash: tokHash });
+            row = byDev;
+          }
+        }
+      }
+      if (row) {
+        if (!(await this.#isJellyfinUserStillActive(row.jf_user_id))) {
+          this.db.deletePairedApp(row.id);
+          return 'none';
+        }
+        return 'allowed';
+      }
+    }
+
+    // 3. Sonda inicial en frío de la App ya vinculada (/System/Info/Public) antes de adjuntar el Token
+    const isPublicHandshakePath =
+      url.pathname === '/System/Info/Public' ||
+      url.pathname === '/Branding/Configuration' ||
+      url.pathname === '/QuickConnect/Enabled';
+    if (isPublicHandshakePath && req.method === 'GET') {
+      if (jfAuth.deviceId && this.db.findPairedAppByDeviceId(jfAuth.deviceId)) {
+        return 'allowed';
+      }
+      if (url.pathname === '/System/Info/Public' && jfAuth.isNativeJellyfinUa && this.db.countPairedApps() > 0) {
+        return 'allowed';
+      }
+    }
+
+    // 4. Ventana temporal de 3 minutos tras pulsar "Vincular App" (solo rutas de arranque/login, se cierra al reclamar)
+    this.#pruneExpiredPairings();
+    const nowTs = Date.now();
+    const hasUnclaimedPairing = [...this.activePairings.values()].some((p) => !p.claimed && nowTs < p.expiresAt);
+    if (hasUnclaimedPairing) {
+      const pName = url.pathname;
+      const isBootstrapAllowedPath =
+        pName === '/' ||
+        pName === '/index.html' ||
+        pName === '/web' ||
+        pName.startsWith('/web/') ||
+        pName === '/System/Info/Public' ||
+        pName.startsWith('/Branding/') ||
+        pName.startsWith('/QuickConnect/') ||
+        pName === '/Users/Public' ||
+        pName === '/Users/AuthenticateWithQuickConnect' ||
+        pName.startsWith('/Localization/') ||
+        pName === '/ui/sebitv-ui.js' ||
+        pName === '/ui/sebitv-ui.css' ||
+        pName.startsWith('/api/app-pair/') ||
+        pName === '/api/logs/ui';
+      if (isBootstrapAllowedPath) {
+        return 'allowed';
+      }
+    }
+
+    return 'none';
   }
 
   #getSecret() {
@@ -259,6 +649,9 @@ export class RemoteAuthGate {
 
       const userinfo = await this.#fetchUserinfo(endpoints, accessToken);
       if (!userinfo || !this.#matchesRequiredGroup(userinfo.groups, cfg.authentikRequiredGroup)) {
+        if (userinfo?.sub) {
+          this.db.deletePairedAppsByAuthentikSub(userinfo.sub);
+        }
         logger.warn('AUTH', 'remote.denied_group', 'Usuario autenticado en Authentik pero sin permiso/grupo SebiTV', {
           username: userinfo?.preferred_username || userinfo?.sub || 'unknown',
           groups: userinfo?.groups || [],
@@ -303,6 +696,24 @@ export class RemoteAuthGate {
       return false;
     }
 
+    if (url.pathname === '/_sebitv_app/finalize' && req.method === 'GET') {
+      this.#pruneExpiredPairings();
+      const tok = url.searchParams.get('t') || '';
+      const fin = this.finalizeTokens.get(tok);
+      if (!fin) {
+        sendGhost404(res);
+        return false;
+      }
+      this.finalizeTokens.delete(tok);
+      res.writeHead(302, {
+        Location: '/web/index.html#/home',
+        'Set-Cookie': [fin.cookieHeader],
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return false;
+    }
+
     const cfg = this.getConfig();
     const endpoints = this.#resolveAuthentikEndpoints(cfg);
     if (!endpoints) {
@@ -322,6 +733,9 @@ export class RemoteAuthGate {
           const userinfo = await this.#fetchUserinfo(endpoints, sess.accessToken);
           if (!userinfo || !this.#matchesRequiredGroup(userinfo.groups, cfg.authentikRequiredGroup)) {
             this.reverifyCache.delete(sess.jti);
+            if (sess.sub) {
+              this.db.deletePairedAppsByAuthentikSub(sess.sub);
+            }
             logger.warn('AUTH', 'remote.revoked', `Acceso remoto revocado en Authentik para ${sess.username || sess.sub}`);
             sendGhost404(res, [`__sebitv_sess=; ${this.#cookieFlags(req, 0)}`]);
             return false;
@@ -337,6 +751,11 @@ export class RemoteAuthGate {
       }
       return true;
     }
+
+    // Verificar si es una App oficial de Jellyfin vinculada (o en proceso de vinculación activa de 3 min)
+    const pairedCheck = await this.#checkPairedAppAccess(req, res, url);
+    if (pairedCheck === 'allowed') return true;
+    if (pairedCheck === 'denied') return false;
 
     // Sin sesión: solo iniciar comprobación silenciosa OIDC (prompt=none) en navegación HTML de navegador real
     const accept = String(req.headers.accept || '');
@@ -384,9 +803,22 @@ export class RemoteAuthGate {
     if (!isExternalDomainRequest(req)) return true;
     const cfg = this.getConfig();
     if (!this.#resolveAuthentikEndpoints(cfg)) return false;
+    const secret = this.#getSecret();
     const cookies = parseCookies(req.headers.cookie);
-    const sess = verifySignedPayload(cookies.__sebitv_sess, this.#getSecret());
-    return Boolean(sess?.accessToken);
+    const sess = verifySignedPayload(cookies.__sebitv_sess, secret);
+    if (sess?.accessToken) return true;
+
+    const appCookie = verifySignedPayload(cookies.__sebitv_app, secret);
+    if (appCookie?.pairId && this.db.getPairedAppById(appCookie.pairId)) {
+      return true;
+    }
+
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const jfAuth = RemoteAuthGate.extractJellyfinAuth(req, url);
+    if (jfAuth.token && this.db.findPairedAppByTokenHash(RemoteAuthGate.sha256Hex(jfAuth.token))) {
+      return true;
+    }
+    return false;
   }
 }
 

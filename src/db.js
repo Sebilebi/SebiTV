@@ -107,6 +107,25 @@ export class SebiDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_event_logs_level ON event_logs(level, id DESC);
       CREATE INDEX IF NOT EXISTS idx_event_logs_source ON event_logs(source, id DESC);
+
+      CREATE TABLE IF NOT EXISTS paired_apps (
+        id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        app_name TEXT NOT NULL,
+        jf_user_id TEXT NOT NULL,
+        jf_user_name TEXT NOT NULL,
+        token_hash TEXT,
+        authentik_sub TEXT,
+        authentik_username TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_paired_apps_device ON paired_apps(device_id);
+      CREATE INDEX IF NOT EXISTS idx_paired_apps_token ON paired_apps(token_hash);
+      CREATE INDEX IF NOT EXISTS idx_paired_apps_user ON paired_apps(jf_user_id);
+      CREATE INDEX IF NOT EXISTS idx_paired_apps_ak ON paired_apps(authentik_sub);
     `);
 
     // Migraciones suaves para bases de datos existentes
@@ -448,6 +467,118 @@ export class SebiDatabase {
            AND status IN ('downloading', 'processing', 'available')`
       )
       .get(torrentHash, excludeEpisodeId);
+    return row?.cnt || 0;
+  }
+
+  upsertPairedApp({
+    id,
+    deviceId,
+    deviceName,
+    appName,
+    jfUserId,
+    jfUserName,
+    tokenHash = null,
+    authentikSub = null,
+    authentikUsername = null,
+  }) {
+    const existing = this.db
+      .prepare('SELECT id FROM paired_apps WHERE device_id = ? AND jf_user_id = ?')
+      .get(deviceId, jfUserId);
+    const finalId = existing?.id || id;
+    this.db
+      .prepare(
+        `INSERT INTO paired_apps (
+          id, device_id, device_name, app_name, jf_user_id, jf_user_name,
+          token_hash, authentik_sub, authentik_username, created_at, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          device_id = excluded.device_id,
+          device_name = excluded.device_name,
+          app_name = excluded.app_name,
+          jf_user_id = excluded.jf_user_id,
+          jf_user_name = excluded.jf_user_name,
+          token_hash = COALESCE(excluded.token_hash, paired_apps.token_hash),
+          authentik_sub = COALESCE(excluded.authentik_sub, paired_apps.authentik_sub),
+          authentik_username = COALESCE(excluded.authentik_username, paired_apps.authentik_username),
+          last_seen_at = datetime('now')`
+      )
+      .run(
+        finalId,
+        deviceId,
+        deviceName,
+        appName,
+        jfUserId,
+        jfUserName,
+        tokenHash,
+        authentikSub,
+        authentikUsername
+      );
+    return this.getPairedAppById(finalId);
+  }
+
+  updatePairedAppToken(id, { tokenHash, deviceId = null }) {
+    if (deviceId) {
+      this.db
+        .prepare("UPDATE paired_apps SET token_hash = ?, device_id = ?, last_seen_at = datetime('now') WHERE id = ?")
+        .run(tokenHash, deviceId, id);
+    } else {
+      this.db
+        .prepare("UPDATE paired_apps SET token_hash = ?, last_seen_at = datetime('now') WHERE id = ?")
+        .run(tokenHash, id);
+    }
+  }
+
+  touchPairedApp(id) {
+    this.db.prepare("UPDATE paired_apps SET last_seen_at = datetime('now') WHERE id = ?").run(id);
+  }
+
+  getPairedAppById(id) {
+    if (!id) return null;
+    return this.db.prepare('SELECT * FROM paired_apps WHERE id = ?').get(id) || null;
+  }
+
+  findPairedAppByTokenHash(tokenHash) {
+    if (!tokenHash) return null;
+    return this.db.prepare('SELECT * FROM paired_apps WHERE token_hash = ?').get(tokenHash) || null;
+  }
+
+  findPairedAppByDeviceId(deviceId) {
+    if (!deviceId) return null;
+    return (
+      this.db
+        .prepare('SELECT * FROM paired_apps WHERE device_id = ? ORDER BY last_seen_at DESC LIMIT 1')
+        .get(deviceId) || null
+    );
+  }
+
+  listPairedApps(jfUserId = null) {
+    if (jfUserId) {
+      return this.db
+        .prepare('SELECT * FROM paired_apps WHERE jf_user_id = ? ORDER BY last_seen_at DESC')
+        .all(jfUserId);
+    }
+    return this.db.prepare('SELECT * FROM paired_apps ORDER BY last_seen_at DESC').all();
+  }
+
+  deletePairedApp(id, restrictJfUserId = null) {
+    if (restrictJfUserId) {
+      const res = this.db
+        .prepare('DELETE FROM paired_apps WHERE id = ? AND jf_user_id = ?')
+        .run(id, restrictJfUserId);
+      return (res?.changes || 0) > 0;
+    }
+    const res = this.db.prepare('DELETE FROM paired_apps WHERE id = ?').run(id);
+    return (res?.changes || 0) > 0;
+  }
+
+  deletePairedAppsByAuthentikSub(authentikSub) {
+    if (!authentikSub) return 0;
+    const res = this.db.prepare('DELETE FROM paired_apps WHERE authentik_sub = ?').run(authentikSub);
+    return res?.changes || 0;
+  }
+
+  countPairedApps() {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM paired_apps').get();
     return row?.cnt || 0;
   }
 
