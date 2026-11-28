@@ -586,7 +586,11 @@
             <button class="sebitv-pill-btn ${item.pinned ? 'pinned' : 'secondary'}" id="sebitv-pin-movie">
               ${ico('pin', 'sm')}<span>${item.pinned ? 'Fijada (No borrar)' : 'Fijar película'}</span>
             </button>
-            <button class="sebitv-pill-btn danger" id="sebitv-del-movie">${ico('trash', 'sm')}<span>Desinstalar vídeo</span></button>
+            ${
+              state.isJellyfinAdmin !== false
+                ? `<button class="sebitv-pill-btn danger" id="sebitv-del-movie">${ico('trash', 'sm')}<span>Desinstalar vídeo</span></button>`
+                : ''
+            }
           `;
         } else if (item.status === 'downloading' || item.status === 'searching' || item.status === 'processing') {
           heroButtonsHtml = `
@@ -698,7 +702,11 @@
                     <button class="sebitv-pill-btn icon-only ${ep.pinned ? 'pinned' : 'secondary'}" data-ep-pin="${ep.id}" data-pinned="${
                       ep.ownPinned ? '1' : '0'
                     }" title="Fijar para no borrar automáticamente">${ico('pin', 'sm')}</button>
-                    <button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="Desinstalar archivo del disco">${ico('trash', 'sm')}</button>
+                    ${
+                      state.isJellyfinAdmin !== false
+                        ? `<button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="Desinstalar archivo del disco">${ico('trash', 'sm')}</button>`
+                        : ''
+                    }
                   `;
                 } else if (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing') {
                   actionHtml = `
@@ -1990,7 +1998,11 @@
             <div><strong>SebiTV:</strong> Capítulo descargado y disponible (${esc(cleanRule)}).</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">${ico('tv', 'sm')}<span>Gestionar capítulos</span></button>
-              <button class="sebitv-pill-btn danger" id="sebitv-nat-del-ep">${ico('trash', 'sm')}<span>Desinstalar capítulo</span></button>
+              ${
+                state.isJellyfinAdmin !== false
+                  ? `<button class="sebitv-pill-btn danger" id="sebitv-nat-del-ep">${ico('trash', 'sm')}<span>Desinstalar capítulo</span></button>`
+                  : ''
+              }
             </div>
           `;
         } else if (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing') {
@@ -2070,7 +2082,11 @@
             <button class="sebitv-pill-btn ${item.pinned ? 'pinned' : 'secondary'}" id="sebitv-nat-pin-mov">
               ${ico('pin', 'sm')}<span>${item.pinned ? 'Película Fijada' : 'Fijar Película'}</span>
             </button>
-            <button class="sebitv-pill-btn danger" id="sebitv-nat-del-mov">${ico('trash', 'sm')}<span>Desinstalar Película</span></button>
+            ${
+              state.isJellyfinAdmin !== false
+                ? `<button class="sebitv-pill-btn danger" id="sebitv-nat-del-mov">${ico('trash', 'sm')}<span>Desinstalar Película</span></button>`
+                : ''
+            }
           </div>
         `;
         detailContainer.prepend(banner);
