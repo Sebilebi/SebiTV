@@ -727,11 +727,7 @@
                     <button class="sebitv-pill-btn" data-ep-dl="1" data-epid="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}">
                       ${ico('download', 'sm')}<span>Descargar</span>
                     </button>
-                    ${
-                      ep.id
-                        ? `<button class="sebitv-pill-btn icon-only secondary" data-ep-pick="${ep.id}" title="Explorar versiones e idiomas">${ico('search', 'sm')}</button>`
-                        : ''
-                    }
+                    <button class="sebitv-pill-btn icon-only secondary" data-ep-pick="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}" title="Explorar versiones e idiomas">${ico('search', 'sm')}</button>
                   `;
                 }
 
@@ -972,19 +968,31 @@
               episodeId,
             }
           );
-          await api('/api/download/episode', {
-            method: 'POST',
-            body: JSON.stringify({ episodeId, tmdbId, seasonNumber, episodeNumber }),
-          });
+          try {
+            await api('/api/download/episode', {
+              method: 'POST',
+              body: JSON.stringify({ episodeId, tmdbId, seasonNumber, episodeNumber }),
+            });
+          } catch {
+            // El estado del episodio o log ya refleja cualquier error
+          }
           await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
         };
       });
 
       body.querySelectorAll('[data-ep-pick]').forEach((btn) => {
         btn.onclick = () => {
-          const epId = Number(btn.getAttribute('data-ep-pick'));
-          uiLog('ui.open_picker_episode', `Abrió selector manual de torrent en "${item.title}"`, { tmdbId, episodeId: epId });
-          showCandidatePicker('episode', tmdbId, epId);
+          const rawEpId = btn.getAttribute('data-ep-pick');
+          const epId = rawEpId ? Number(rawEpId) : null;
+          const sNum = Number(btn.getAttribute('data-s'));
+          const eNum = Number(btn.getAttribute('data-e'));
+          uiLog('ui.open_picker_episode', `Abrió selector manual de torrent en "${item.title}"`, {
+            tmdbId,
+            episodeId: epId,
+            seasonNumber: sNum,
+            episodeNumber: eNum,
+          });
+          showCandidatePicker('episode', tmdbId, epId, sNum, eNum);
         };
       });
 
@@ -1078,7 +1086,7 @@
     return String(source || 'DHT').replace(/^imdb:/i, '').replace(/^knaben:/i, 'Knaben · ');
   }
 
-  async function showCandidatePicker(kind, tmdbId, episodeId) {
+  async function showCandidatePicker(kind, tmdbId, episodeId, seasonNumber = null, episodeNumber = null) {
     const slot = document.getElementById('sebitv-candidate-picker-slot');
     if (!slot) return;
     slot.innerHTML = `
@@ -1096,8 +1104,12 @@
       const endpoint =
         kind === 'movie'
           ? `/api/candidates/movie/${tmdbId}?allLanguages=1`
-          : `/api/candidates/episode/${episodeId}?allLanguages=1`;
-      const { candidates } = await api(endpoint);
+          : episodeId
+          ? `/api/candidates/episode/${episodeId}?allLanguages=1`
+          : `/api/candidates/episode/by-coords?tmdbId=${tmdbId}&season=${seasonNumber}&episode=${episodeNumber}&allLanguages=1`;
+      const resp = await api(endpoint);
+      const candidates = resp.candidates;
+      const resolvedEpId = episodeId || resp.episodeId || null;
       if (!candidates || candidates.length === 0) {
         slot.innerHTML = `<div class="sebitv-native-banner" style="border-left-color:var(--sebi-red)">No se encontraron torrents con semillas activas en ningún idioma para este título.</div>`;
         return;
@@ -1393,7 +1405,13 @@
             } else {
               await api('/api/download/episode', {
                 method: 'POST',
-                body: JSON.stringify({ episodeId, candidate: chosen }),
+                body: JSON.stringify({
+                  episodeId: resolvedEpId,
+                  tmdbId,
+                  seasonNumber,
+                  episodeNumber,
+                  candidate: chosen,
+                }),
               });
               await renderItemDetailInModal('tv', tmdbId, state.detailKey?.selectedSeason, true);
             }

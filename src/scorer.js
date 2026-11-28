@@ -104,14 +104,14 @@ export function matchesTitle(releaseTitle, acceptedTitles = []) {
 }
 
 function numberInRangePattern(releaseTitle, targetNum) {
-  // Detecta rangos tipo "01-50", "001-291", "01_50", "Cap.101_113", "S01E01-S01E13"
+  // Detecta rangos tipo "01-50", "001-291", "1169-1180", "EP1144-EP1155", "S01E1144-E1155", "Cap.101_113"
   // Ignorar prefijos "Season 3 - 10" / "Part 2 - 08" para no confundir "Temporada - Episodio" con un rango 3..10
   const cleaned = String(releaseTitle || '').replace(
     /\b(?:season|temporada|part|parte|cour|box|vol(?:ume)?)\s*0*\d{1,2}(?=\s*[-_~])/gi,
     ' '
   );
   const rangeRegexes = [
-    /\b0*(\d{1,4})\s*[-_~]\s*0*(\d{1,4})\b/g,
+    /\b(?:s\d{1,2}e|ep?\.?\s*)?0*(\d{1,4})\s*[-_~]\s*(?:s?\d{0,2}e|ep?\.?\s*)?0*(\d{1,4})\b/gi,
     /\bcap\.?\s*\d(\d{2})\s*[-_]\s*\d(\d{2})\b/gi,
   ];
   for (const re of rangeRegexes) {
@@ -119,12 +119,29 @@ function numberInRangePattern(releaseTitle, targetNum) {
     while ((m = re.exec(cleaned)) !== null) {
       const start = Number(m[1]);
       const end = Number(m[2]);
-      if (Number.isFinite(start) && Number.isFinite(end) && end > start && end - start <= 500) {
+      if (Number.isFinite(start) && Number.isFinite(end) && end > start && end - start <= 1500) {
         if (targetNum >= start && targetNum <= end) return true;
       }
     }
   }
   return false;
+}
+
+function extractExplicitLongEpisodeNumbers(releaseTitle = '') {
+  // Extrae números de episodio explícitos de 3-4 dígitos (>=100, ej. "- 1152", "EP1180", "S01E1180") ignorando CRC32, resoluciones y años
+  const cleaned = String(releaseTitle || '')
+    .replace(/\[[0-9a-f]{8}\]/gi, ' ')
+    .replace(/\b(?:2160|1440|1080|720|576|480)[pi]\b/gi, ' ')
+    .replace(/[\(\[](?:19|20)\d{2}(?:\s+web-?dl)?[\)\]]/gi, ' ')
+    .replace(/\b(?:s\d{1,2}e|ep?\.?\s*)?\d{1,4}\s*[-_~]\s*(?:s?\d{0,2}e|ep?\.?\s*)?\d{1,4}\b/gi, ' ');
+  const out = [];
+  const re = /(?:\s-\s*|\bep(?:isode)?[\s._-]*|\bs\d{1,2}[\s._-]*e|\s)(0*[1-9]\d{2,3})(?:v\d)?(?=\s|\]|\[|\(|\.|$)/gi;
+  let m;
+  while ((m = re.exec(cleaned)) !== null) {
+    const n = Number(m[1]);
+    if (n >= 100 && n <= 9999) out.push(n);
+  }
+  return out;
 }
 
 function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
@@ -258,6 +275,7 @@ export function classifyEpisodeMatch(
     seasonNumber,
     episodeNumber,
     absNumber,
+    seasonRelEp = null,
     isAnime,
     totalRegularSeasons = 0,
     episodeTitle = '',
@@ -271,10 +289,17 @@ export function classifyEpisodeMatch(
     releaseTitle,
     acceptedTitles
   );
+  const isLongContinuousEp = episodeNumber >= 100 || (absNumber && absNumber >= 100);
 
-  // En Anime, grupos como Erai-raws usan "(2019)" o "(2025)" para indicar Temporada 2 o 3 sin escribir S02/S03:
-  // si el título trae un año entre paréntesis distinto al año real de emisión de este capítulo/OVA, rechazar.
-  if (isAnime && episodeYear && explicitSeason === null && !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(releaseTitle)) {
+  // En Anime corto por temporadas, grupos como Erai-raws usan "(2019)" o "(2025)" para indicar T2 o T3 sin escribir S02/S03;
+  // no aplicar en animes de numeración continua >=100 (ej. "One Piece (1999) - 1180", donde 1999 es el año de estreno de la serie).
+  if (
+    isAnime &&
+    !isLongContinuousEp &&
+    episodeYear &&
+    explicitSeason === null &&
+    !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(releaseTitle)
+  ) {
     const parenYear = releaseTitle.match(/\((19\d{2}|20\d{2})\)/);
     if (parenYear && Math.abs(Number(parenYear[1]) - episodeYear) > 1) {
       return { matched: false, isPack: false };
@@ -344,6 +369,25 @@ export function classifyEpisodeMatch(
     return { matched: false, isPack: false };
   }
 
+  // Si es un rango multi-episodio como "S01E01-S01E13", "EP1144-EP1155" o "Cap.101_113", tratarlo como pack
+  const isExplicitMultiEpPack =
+    /\b(?:s\d{1,2}e|ep)\d{1,4}\s*[-_~]\s*(?:s?\d{0,2}e|ep)?\d{1,4}\b/i.test(releaseTitle) ||
+    /\bcap\.?\s*\d{1,4}\s*[-_]\s*\d{1,4}\b/i.test(releaseTitle);
+
+  // En animes con numeración continua >=100 en TMDB (ej. One Piece S23E1180), grupos como VARYG/NF/CR etiquetan "S01E1180" o "S31E1156" o "S01E1144-E1155"
+  const titleWithoutCrc = releaseTitle.replace(/\[[0-9a-f]{8}\]/gi, ' ');
+  if (isAnime && episodeNumber >= 100 && seasonNumber > 0) {
+    if (new RegExp(`\\bs\\d{1,2}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i').test(titleWithoutCrc)) {
+      return { matched: true, isPack: isExplicitMultiEpPack };
+    }
+    if (
+      !/\b(movie|pel[ií]cula|ova|oad|special|ost|soundtrack)\b/i.test(releaseTitle) &&
+      numberInRangePattern(titleWithoutCrc, episodeNumber)
+    ) {
+      return { matched: true, isPack: true };
+    }
+  }
+
   // Bloquear colisión entre temporadas distintas (ej. S01E06 vs "2nd Season - 06" o "Final Season - 06")
   if (explicitSeason !== null && explicitSeason !== seasonNumber) {
     return { matched: false, isPack: false };
@@ -352,20 +396,22 @@ export function classifyEpisodeMatch(
     return { matched: false, isPack: false };
   }
 
-  // 1. Coincidencia exacta S01E05, 1x05 o Cap.105
+  // 1. Coincidencia exacta S01E05, 1x05 o Cap.105 (más S23E25 relativo cuando TMDB usa S23E1180 continuo)
   const exactPatterns = [
     new RegExp(`\\bs0*${seasonNumber}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i'),
     new RegExp(`\\b0*${seasonNumber}x0*${episodeNumber}(?!\\d)`, 'i'),
     new RegExp(`\\btemporada\\s*0*${seasonNumber}[^\\d]+(?:cap(?:itulo)?|ep(?:isodio)?)\\s*0*${episodeNumber}(?!\\d)`, 'i'),
   ];
+  if (seasonRelEp && seasonRelEp !== episodeNumber) {
+    const longNums = extractExplicitLongEpisodeNumbers(releaseTitle);
+    const hasConflictingLongEp = longNums.length > 0 && !longNums.includes(episodeNumber) && !longNums.includes(absNumber);
+    if (!hasConflictingLongEp) {
+      exactPatterns.push(new RegExp(`\\bs0*${seasonNumber}[\\s._-]*e0*${seasonRelEp}(?!\\d)`, 'i'));
+    }
+  }
   if (seasonNumber > 0 && episodeNumber < 100) {
     exactPatterns.push(new RegExp(`\\bcap(?:itulo)?\\.?[\\s._-]*0*${seasonNumber}${e2}(?!\\d)`, 'i'));
   }
-
-  // Si es un rango multi-episodio como "S01E01-S01E13" o "Cap.101_113", tratarlo como pack
-  const isExplicitMultiEpPack =
-    /\bs\d{1,2}e\d{1,2}\s*-\s*s?\d{0,2}e\d{1,3}\b/i.test(releaseTitle) ||
-    /\bcap\.?\s*\d{1,4}\s*[-_]\s*\d{1,4}\b/i.test(releaseTitle);
 
   for (const re of exactPatterns) {
     if (re.test(releaseTitle)) {
@@ -426,12 +472,14 @@ export function classifyEpisodeMatch(
     if (seasonNumber === 1 || explicitSeason === seasonNumber || (hasFinalSeason && seasonNumber === totalRegularSeasons)) {
       candidates.add(episodeNumber);
     }
-    // Si el torrent NO menciona ninguna temporada específica (numeración continua estilo Naruto/One Piece), usar absNumber
-    if (absNumber && explicitSeason === null && !hasFinalSeason) {
-      candidates.add(absNumber);
+    // Si el torrent NO menciona ninguna temporada específica (numeración continua estilo Naruto/One Piece), usar absNumber o episodeNumber >= 100
+    if (explicitSeason === null && !hasFinalSeason) {
+      if (absNumber) candidates.add(absNumber);
+      if (episodeNumber >= 100) candidates.add(episodeNumber);
     }
 
-    const titleWithoutCrc = releaseTitle.replace(/\[[0-9a-f]{8}\]/gi, ' ');
+    const titleNoParenYears =
+      episodeNumber < 1900 ? titleWithoutCrc.replace(/[\(\[](?:19|20)\d{2}[\)\]]/g, ' ') : titleWithoutCrc;
     for (const num of candidates) {
       const n2 = pad2(num);
       const n3 = String(num).padStart(3, '0');
@@ -439,7 +487,7 @@ export function classifyEpisodeMatch(
         `(?:\\s-\\s*|\\[|\\bep(?:isode)?[\\s._-]*|\\s)(?:0*${num}|${n2}|${n3})(?:v\\d)?(?:\\s|\\]|\\[|\\(|\\.|$)`,
         'i'
       );
-      if (animeEpRe.test(titleWithoutCrc) && !/\b\d{4}\b/.test(String(num))) {
+      if (animeEpRe.test(titleNoParenYears)) {
         return { matched: true, isPack: isExplicitMultiEpPack };
       }
       if (numberInRangePattern(titleWithoutCrc, num)) {
@@ -455,7 +503,7 @@ export function classifyEpisodeMatch(
     /\b(complete|completa|batch|integrale|full\s*season)\b/i,
   ];
   const hasOtherEpisodeTag =
-    /\bs\d{1,2}e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\s-\s*\d{1,3}(?:v\d)?(?=\s|\[|\(|\.)|\bep(?:isode)?[\s._-]*\d{1,3}\b/i.test(
+    /\bs\d{1,2}e\d{1,4}\b|\b\d{1,2}x\d{1,4}\b|\s-\s*\d{1,4}(?:v\d)?(?=\s|\[|\(|\.)|\bep(?:isode)?[\s._-]*\d{1,4}\b/i.test(
       releaseTitle
     );
   const isMultiSeasonCompletePack = /\bs0*1\s*[-~]\s*s?0*[2-9]\b|\bcomplete\s+series\b|\bserie\s+completa\b/i.test(
@@ -562,6 +610,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     seasonNumber = 1,
     episodeNumber = 1,
     absNumber = null,
+    seasonRelEp = null,
     totalRegularSeasons = 0,
     episodeTitle = '',
     episodeYear = null,
@@ -634,15 +683,33 @@ export function scoreAndFilterCandidates(candidates, context) {
           title,
           acceptedTitles
         );
+        const isLongEp = episodeNumber >= 100 || (absNumber && absNumber >= 100);
+        const hasExactLongEpisodeTag =
+          episodeNumber >= 100 &&
+          (new RegExp(`\\bs\\d{1,2}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i').test(title) ||
+            numberInRangePattern(title, episodeNumber));
+        // Evitar desfase TVDB vs TMDB en Torrentio (ej. One Piece S22E1155 donde TVDB 22:67 devuelve 1152)
+        const longEpNums = episodeNumber >= 100 ? extractExplicitLongEpisodeNumbers(title) : [];
+        const hasShiftedImdbLongEp =
+          longEpNums.length > 0 &&
+          !longEpNums.includes(episodeNumber) &&
+          (!absNumber || !longEpNums.includes(absNumber)) &&
+          !numberInRangePattern(title, episodeNumber);
+
         const parenYear =
-          isAnime && episodeYear && explicitSeason === null && !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(title)
+          isAnime &&
+          !isLongEp &&
+          episodeYear &&
+          explicitSeason === null &&
+          !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(title)
             ? title.match(/\((19\d{2}|20\d{2})\)/)
             : null;
         if (
+          hasShiftedImdbLongEp ||
           (parenYear && Math.abs(Number(parenYear[1]) - episodeYear) > 1) ||
           (seasonNumber === 0 && ((explicitSeason !== null && explicitSeason > 0) || hasFinalSeason || hasArcNamedSubSeason)) ||
           (seasonNumber > 0 && hasArcNamedSubSeason && seasonNumber < totalRegularSeasons) ||
-          (seasonNumber > 0 && explicitSeason !== null && explicitSeason !== seasonNumber) ||
+          (seasonNumber > 0 && !hasExactLongEpisodeTag && explicitSeason !== null && explicitSeason !== seasonNumber) ||
           (seasonNumber > 0 &&
             hasFinalSeason &&
             (seasonNumber === 1 || (totalRegularSeasons > 1 && seasonNumber < totalRegularSeasons)))
@@ -655,6 +722,7 @@ export function scoreAndFilterCandidates(candidates, context) {
             seasonNumber: 0,
             episodeNumber,
             absNumber,
+            seasonRelEp,
             isAnime,
             totalRegularSeasons,
             episodeTitle,
@@ -669,6 +737,7 @@ export function scoreAndFilterCandidates(candidates, context) {
           seasonNumber,
           episodeNumber,
           absNumber,
+          seasonRelEp,
           isAnime,
           totalRegularSeasons,
           episodeTitle,
@@ -869,7 +938,7 @@ export function scoreAndFilterCandidates(candidates, context) {
  */
 export function selectEpisodeFileFromTorrent(
   files = [],
-  { seasonNumber, episodeNumber, absNumber, isAnime, hintFileIndex = null }
+  { seasonNumber, episodeNumber, absNumber, seasonRelEp = null, isAnime, hintFileIndex = null }
 ) {
   const videoFiles = files.filter(
     (f) => VIDEO_EXT_RE.test(f.name) && !/\b(sample|trailer|ncop|nced|creditless|pv)\b/i.test(f.name)
@@ -883,13 +952,18 @@ export function selectEpisodeFileFromTorrent(
   }
 
   const e2 = pad2(episodeNumber);
-  const e3 = String(episodeNumber).padStart(3, '0');
 
   const patterns = [
     new RegExp(`s0*${seasonNumber}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i'),
     new RegExp(`0*${seasonNumber}x0*${episodeNumber}(?!\\d)`, 'i'),
     new RegExp(`cap(?:itulo)?\\.?[\\s._-]*0*${seasonNumber}${e2}(?!\\d)`, 'i'),
   ];
+  if (episodeNumber >= 100) {
+    patterns.push(new RegExp(`s\\d{1,2}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i'));
+  }
+  if (seasonRelEp && seasonRelEp !== episodeNumber) {
+    patterns.push(new RegExp(`s0*${seasonNumber}[\\s._-]*e0*${seasonRelEp}(?!\\d)`, 'i'));
+  }
 
   for (const re of patterns) {
     const found = videoFiles.find((f) => re.test(f.name));
@@ -917,14 +991,17 @@ export function selectEpisodeFileFromTorrent(
     'i'
   );
 
-  // En Temporadas > 1 de Anime: NUNCA elegir un "- 06.mkv" sin etiqueta de temporada (pertenecería a la Temporada 1);
-  // probar primero absNumber (ej. 31) y solo usar episodeNumber relativo (6) si la carpeta/archivo menciona esa temporada.
+  // En Temporadas > 1 de Anime: NUNCA elegir un "- 06.mkv" relativo sin etiqueta de temporada (pertenecería a la Temporada 1);
+  // pero si el número es absoluto (absNumber !== episodeNumber o numeración continua >= 100 como One Piece 1180), es único en toda la serie.
   const searchEntries = [];
   if (isAnime && seasonNumber > 1) {
-    if (absNumber && absNumber !== episodeNumber) {
-      searchEntries.push({ num: absNumber, requireSeasonInPath: false });
+    if ((absNumber && absNumber !== episodeNumber) || episodeNumber >= 100) {
+      searchEntries.push({ num: absNumber || episodeNumber, requireSeasonInPath: false });
     }
     searchEntries.push({ num: episodeNumber, requireSeasonInPath: true });
+    if (seasonRelEp && seasonRelEp !== episodeNumber) {
+      searchEntries.push({ num: seasonRelEp, requireSeasonInPath: true });
+    }
   } else {
     searchEntries.push({ num: episodeNumber, requireSeasonInPath: false });
     if (isAnime && absNumber && absNumber !== episodeNumber) {

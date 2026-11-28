@@ -442,7 +442,24 @@ export function createSebiApp() {
         return;
       }
 
-      // 7. Consultar candidatos manuales (Lupa 🔍 multi-idioma cuando allLanguages=1)
+      // 7. Consultar candidatos manuales (Lupa 🔍 multi-idioma cuando allLanguages=1, incluso antes de registrar la serie)
+      if (req.method === 'GET' && pathname === '/api/candidates/episode/by-coords') {
+        const tmdbId = Number(url.searchParams.get('tmdbId'));
+        const seasonNumber = Number(url.searchParams.get('season'));
+        const episodeNumber = Number(url.searchParams.get('episode'));
+        const allLanguages = url.searchParams.get('allLanguages') === '1';
+        const rich = await engine.ensureRegistered('tv', tmdbId);
+        const ep = db.getEpisodeByCoords(rich.id, seasonNumber, episodeNumber);
+        if (!ep) {
+          sendJson(res, 404, { error: 'Episodio no encontrado' });
+          return;
+        }
+        const item = db.getCatalogItemById(ep.item_id);
+        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages });
+        sendJson(res, 200, { episodeId: ep.id, candidates: candidates.slice(0, 120) });
+        return;
+      }
+
       const epCandMatch = pathname.match(/^\/api\/candidates\/episode\/(\d+)$/);
       if (req.method === 'GET' && epCandMatch) {
         const ep = db.getEpisodeById(Number(epCandMatch[1]));

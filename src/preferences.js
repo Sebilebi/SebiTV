@@ -186,7 +186,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
       /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(t));
 
   const isFrenchOnlyMulti =
-    (/\b(truefrench|vff|vfi|vostfr|tsundere[\s._-]*raws)\b/i.test(t) ||
+    (/\b(truefrench|subfrench|vff|vfi|vostfr|tsundere[\s._-]*raws)\b/i.test(t) ||
       /-(?:kaf|amb3r|fw|serqph|ulysse|slay3r|franime)(?:\b|\.|\[|\s|\||$)/i.test(t)) &&
     !hasEsFlag &&
     !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(t);
@@ -206,13 +206,14 @@ export function inspectReleaseLanguages(rawTitle = '') {
     !/\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle)\b/i.test(t);
 
   const hasMultiSub =
+    !isFrenchOnlyMulti &&
     !isOtherNonSpanishMulti &&
     ((flagsAreSubtitlesOnly && hasEsFlag) ||
       isCrunchyrollImplicitSub ||
       /\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle|multi[\s._-]*language)\b/i.test(
         t
       ) ||
-      (!isFrenchOnlyMulti && /(?<![-\w])multi(?![-\w])/i.test(t)));
+      /(?<![-\w])multi(?![-\w])/i.test(t));
 
   const hasVerifiedSpanishInMultiSub =
     hasMultiSub &&

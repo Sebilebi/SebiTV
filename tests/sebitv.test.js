@@ -1342,6 +1342,79 @@ test('v1.5.0: Anime multitemporada (S01 vs Final Season/Vigilantes/4th Season), 
     'Torrentio 1080p — Spider-Man Cruzando el Multiverso (2023) [Bluray 1080p][Esp](wolfamax4k com) | 👤 44 💾 10.73 GB ⚙️ MejorTorrent | 🇪🇸'
   );
   assert.equal(wolfTypo.hasVerifiedCastellano, true);
+
+  // 27. v1.6.22 (One Piece S23E1180 / S22E1155): episodios de 4 dígitos (>=1000), rangos EP1144-EP1155 / 1169-1180, S01E1180 VARYG, bloqueo SUBFRENCH y desfase TVDB 1152 != 1155
+  const op1180Pool = [
+    {
+      source: 'nyaa.si',
+      title: '[Erai-raws] One Piece - 1180 [1080p CR WEBRip HEVC AAC][MultiSub][F01B2367]',
+      seeders: 132,
+      sizeBytes: 710 * 1024 ** 2,
+    },
+    {
+      source: 'nyaa.si',
+      title: '[Judas] One Piece - 1180 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)',
+      seeders: 105,
+      sizeBytes: 377 * 1024 ** 2,
+    },
+    {
+      source: 'nyaa.si',
+      title: '[ToonsHub] One Piece EP1180 2160p BILI WEB-DL AAC2.0 H.264 (Multi-Subs)',
+      seeders: 48,
+      sizeBytes: 1.2 * 1024 ** 3,
+    },
+    {
+      source: 'nyaa.si',
+      title: 'One Piece S01E1180 1080p NF WEB-DL AAC2.0 H.264-VARYG (Multi-Subs)',
+      seeders: 11,
+      sizeBytes: 860 * 1024 ** 2,
+    },
+    {
+      source: 'nyaa.si',
+      title: '[Erai-raws] One Piece: Gyojin Tou-hen - 07 [1080p CR WEB-DL AVC EAC3][MultiSub][BD118001]',
+      seeders: 15,
+      sizeBytes: 1.4 * 1024 ** 3,
+    },
+    {
+      source: 'imdb:EXT',
+      matchedExactImdbEpisode: true,
+      title:
+        'Torrentio 1080p — One Piece EP1180 REPACK SUBFRENCH 1080p ADN WEB-DL AAC2.0 x264-Tsundere-Raws (READNFO VOSTFR Multi Subs) | 👤 134 💾 818 MB ⚙️ EXT | Multi Subs / 🇫🇷 / 🇵🇱',
+      seeders: 134,
+      sizeBytes: 818 * 1024 ** 2,
+    },
+    {
+      source: 'imdb:NyaaSi',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — [Erai-raws] One Piece - 1152 [1080p CR WEBRip HEVC AAC][MultiSub][41E1934D].mkv | 👤 37 💾 1.02 GB ⚙️ NyaaSi | Multi Subs / 🇪🇸',
+      seeders: 37,
+      sizeBytes: 1.02 * 1024 ** 3,
+    },
+  ];
+  const opRanked = scoreAndFilterCandidates(op1180Pool, {
+    isAnime: true,
+    mediaType: 'tv',
+    acceptedTitles: ['One Piece', 'ONE PIECE'],
+    seasonNumber: 23,
+    episodeNumber: 1180,
+    absNumber: 1180,
+    seasonRelEp: 25,
+    totalRegularSeasons: 23,
+    episodeYear: 2026,
+    allLanguages: false,
+  });
+  assert.equal(opRanked.length, 4);
+  assert.ok(opRanked.every((c) => !/Gyojin|SUBFRENCH|1152/i.test(c.title)));
+  assert.match(opRanked[0].title, /Erai-raws|ToonsHub|Judas/);
+
+  const opPackPicked = selectEpisodeFileFromTorrent(
+    [
+      { index: 0, name: '[ToonsHub] One Piece EP1144-EP1155/One.Piece.EP1154.1080p.mkv', size: 1.3e9 },
+      { index: 1, name: '[ToonsHub] One Piece EP1144-EP1155/One.Piece.EP1155.1080p.mkv', size: 1.37e9 },
+    ],
+    { seasonNumber: 22, episodeNumber: 1155, absNumber: 1155, seasonRelEp: 67, isAnime: true }
+  );
+  assert.equal(opPackPicked?.index, 1);
 });
 
 test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invitados/sin permiso y enruta Jellyfin a invitados autorizados', async () => {

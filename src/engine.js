@@ -275,6 +275,17 @@ export class SebiEngine {
     };
   }
 
+  #computeSeasonRelEp(itemId, ep) {
+    if (!ep || ep.season_number <= 1) return null;
+    const seasonEps = this.db
+      .getEpisodesByItem(itemId)
+      .filter((e) => e.season_number === ep.season_number)
+      .sort((a, b) => a.episode_number - b.episode_number);
+    if (ep.episode_number <= seasonEps.length) return null;
+    const idx = seasonEps.findIndex((e) => e.episode_number === ep.episode_number);
+    return idx >= 0 ? idx + 1 : null;
+  }
+
   async searchEpisodeCandidates(item, ep, { allLanguages = false, statsOut = null, extraRejectedHashes = [] } = {}) {
     const cfg = this.getConfig();
     const preferences = getPreferences(this.db);
@@ -282,6 +293,7 @@ export class SebiEngine {
     const titles = [...new Set([item.title, ...rawTitles].map(cleanSearchQueryTitle).filter(Boolean))];
     const s2 = pad2(ep.season_number);
     const e2 = pad2(ep.episode_number);
+    const seasonRelEp = this.#computeSeasonRelEp(item.id, ep);
     const totalRegularSeasons = this.db
       .getSeasonsByItem(item.id)
       .filter((s) => s.season_number > 0).length;
@@ -289,7 +301,7 @@ export class SebiEngine {
     const tasks = [];
     const imdbTaggedResults = [];
 
-    // 1. Indexador directo por IMDb ID + capítulo exacto (MejorTorrent, Wolfmax4k, Nyaa, 1337x, Cinecalidad...)
+    // 1. Indexador directo por IMDb ID + capítulo exacto (soportando numeración continua tipo One Piece S23E1180 -> 23:25 y 1:1180)
     if (item.imdb_id) {
       tasks.push(
         this.indexers
@@ -304,6 +316,34 @@ export class SebiEngine {
             return [];
           })
       );
+      if (seasonRelEp && seasonRelEp !== ep.episode_number) {
+        tasks.push(
+          this.indexers
+            .searchTorrentioByImdb({
+              imdbId: item.imdb_id,
+              mediaType: 'tv',
+              seasonNumber: ep.season_number,
+              episodeNumber: seasonRelEp,
+            })
+            .then((r) => {
+              imdbTaggedResults.push(...r);
+              return [];
+            })
+        );
+        tasks.push(
+          this.indexers
+            .searchTorrentioByImdb({
+              imdbId: item.imdb_id,
+              mediaType: 'tv',
+              seasonNumber: 1,
+              episodeNumber: ep.episode_number,
+            })
+            .then((r) => {
+              imdbTaggedResults.push(...r);
+              return [];
+            })
+        );
+      }
     }
 
     if (item.is_anime) {
@@ -324,10 +364,15 @@ export class SebiEngine {
       } else {
         tasks.push(this.indexers.searchNyaa(`Erai-raws ${primary} ${epNumPad}`));
         tasks.push(this.indexers.searchNyaa(`${primary} ${epNumPad} Multi`));
+        tasks.push(this.indexers.searchNyaa(`${primary} EP${epNumPad}`));
         tasks.push(this.indexers.searchNyaa(`${primary} S${s2}E${e2}`));
-        tasks.push(this.indexers.searchNyaa(`${primary} ${epNum3}`));
+        if (epNum3 !== epNumPad) {
+          tasks.push(this.indexers.searchNyaa(`${primary} ${epNum3}`));
+        }
         tasks.push(this.indexers.searchNyaaNonEnglish(`${primary} ${epNumPad}`));
-        if (ep.season_number > 1) {
+        if (seasonRelEp && seasonRelEp !== ep.episode_number) {
+          tasks.push(this.indexers.searchNyaa(`${primary} S${s2}E${pad2(seasonRelEp)}`));
+        } else if (ep.season_number > 1 && ep.season_number <= 8) {
           const ord = englishOrdinal(ep.season_number);
           tasks.push(this.indexers.searchNyaa(`${primary} ${ord} Season ${e2}`));
         }
@@ -410,6 +455,7 @@ export class SebiEngine {
       seasonNumber: ep.season_number,
       episodeNumber: ep.episode_number,
       absNumber: ep.abs_number,
+      seasonRelEp,
       totalRegularSeasons,
       episodeTitle: ep.title,
       episodeYear,
@@ -428,6 +474,7 @@ export class SebiEngine {
       seasonNumber: ep.season_number,
       episodeNumber: ep.episode_number,
       absNumber: ep.abs_number,
+      seasonRelEp,
       totalRegularSeasons,
       episodeTitle: ep.title,
       episodeYear,
@@ -700,6 +747,8 @@ export class SebiEngine {
       ...(pin ? { pinned: true } : {}),
     });
 
+    const seasonRelEp = this.#computeSeasonRelEp(item.id, ep);
+
     // 1. ¿Existe ya un Pack de esta misma serie/temporada cargado en otro capítulo que contenga este episodio?
     if (!manualCandidate) {
       const siblingPack = this.db.db
@@ -716,6 +765,7 @@ export class SebiEngine {
             seasonNumber: ep.season_number,
             episodeNumber: ep.episode_number,
             absNumber: ep.abs_number,
+            seasonRelEp,
             isAnime: Boolean(item.is_anime),
           });
           if (matchedFile) {
@@ -797,6 +847,7 @@ export class SebiEngine {
           seasonNumber: ep.season_number,
           episodeNumber: ep.episode_number,
           absNumber: ep.abs_number,
+          seasonRelEp,
           isAnime: Boolean(item.is_anime),
           hintFileIndex: cand.hintFileIndex ?? null,
         });
