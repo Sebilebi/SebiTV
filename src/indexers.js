@@ -36,9 +36,34 @@ export function parseSizeToBytes(sizeStr = '') {
   return Math.round(val * (mult[unit] || 1));
 }
 
+function base32ToHex(b32 = '') {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let value = 0;
+  let hex = '';
+  for (const ch of String(b32).toUpperCase()) {
+    const idx = alphabet.indexOf(ch);
+    if (idx === -1) return null;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      hex += ((value >>> bits) & 0xff).toString(16).padStart(2, '0');
+    }
+  }
+  return hex.length === 40 ? hex : null;
+}
+
+export function normalizeInfoHash(raw = '') {
+  const clean = String(raw || '').trim();
+  if (/^[a-fA-F0-9]{40}$/.test(clean)) return clean.toLowerCase();
+  if (/^[a-zA-Z2-7]{32}$/.test(clean)) return base32ToHex(clean);
+  return null;
+}
+
 export function extractInfoHashFromMagnet(magnet = '') {
   const m = String(magnet).match(/xt=urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})/i);
-  return m ? m[1].toLowerCase() : null;
+  return m ? normalizeInfoHash(m[1]) : null;
 }
 
 const DEFAULT_PUBLIC_TRACKERS = [
@@ -427,10 +452,20 @@ export class IndexerHub {
       const hits = data?.hits || [];
       const out = hits
         .map((h) => {
-          const hash = (h.hash || extractInfoHashFromMagnet(h.magnetUrl || '') || '').toLowerCase();
+          const hash = normalizeInfoHash(h.hash) || extractInfoHashFromMagnet(h.magnetUrl || '');
           const title = decodeHtmlEntities(h.title || '');
           if (!title || (!hash && !h.magnetUrl)) return null;
-          const magnet = h.magnetUrl || buildMagnetFromHash(hash, title);
+          const existingTrackers = [];
+          if (h.magnetUrl) {
+            for (const tm of String(h.magnetUrl).matchAll(/[?&]tr=([^&]+)/gi)) {
+              try {
+                existingTrackers.push(decodeURIComponent(tm[1]));
+              } catch {
+                // ignore malformed tracker param
+              }
+            }
+          }
+          const magnet = hash ? buildMagnetFromHash(hash, title, existingTrackers) : h.magnetUrl;
           const bytes = Number(h.bytes || 0);
           return {
             source: `knaben:${h.trackerId || 'dht'}`,
@@ -443,7 +478,7 @@ export class IndexerHub {
             seeders: Number(h.liveSeeders ?? h.seeders ?? 0),
             leechers: Number(h.livePeers ?? h.peers ?? 0),
             magnet,
-            infoHash: hash || extractInfoHashFromMagnet(magnet),
+            infoHash: hash,
           };
         })
         .filter(Boolean);

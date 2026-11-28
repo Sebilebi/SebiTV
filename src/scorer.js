@@ -850,6 +850,7 @@ export function scoreAndFilterCandidates(candidates, context) {
           langInfo.hasMultiSub && !langInfo.hasVerifiedSpanishInMultiSub && !langInfo.isVoseOnly;
         subTierScore = langInfo.isCrunchyrollImplicitSub ? 225 : isGenericUnverifiedMultiSub ? 220 : 300;
         if (/\b(erai-raws|toonshub|castellano|es-es)\b/i.test(title)) subTierScore += 35;
+        if (/\b(multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle)\b/i.test(title)) subTierScore += 65;
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subSecondary)) {
         subTierScore = 200;
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subOther)) {
@@ -878,6 +879,8 @@ export function scoreAndFilterCandidates(candidates, context) {
 
     if (CAM_RE.test(title)) score -= 350;
     if (/anidex/i.test(String(cand.source || ''))) score -= 120;
+    if (cand.source === 'nyaa.si') score += 30;
+    else if (/tokyotosho/i.test(String(cand.source || ''))) score -= 20;
     if (mediaType === 'tv' && seasonNumber === 0 && exactOvaMatch) score += 200;
 
     const wants4k = !allLanguages && (prefQuality === 'best' || prefQuality === '4k');

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { parseExtSearchHtml, parseNyaaRssXml, parseTorrentioStreams } from '../src/indexers.js';
+import { extractInfoHashFromMagnet, parseExtSearchHtml, parseNyaaRssXml, parseTorrentioStreams } from '../src/indexers.js';
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent } from '../src/scorer.js';
 import { inspectReleaseLanguages } from '../src/preferences.js';
 import { evaluateMediaStreams } from '../src/media.js';
@@ -1346,6 +1346,12 @@ test('v1.5.0: Anime multitemporada (S01 vs Final Season/Vigilantes/4th Season), 
   // 27. v1.6.22 (One Piece S23E1180 / S22E1155): episodios de 4 dígitos (>=1000), rangos EP1144-EP1155 / 1169-1180, S01E1180 VARYG, bloqueo SUBFRENCH y desfase TVDB 1152 != 1155
   const op1180Pool = [
     {
+      source: 'knaben:tokyotosho',
+      title: '[Erai-raws] One Piece - 1180 [1080p CR WEB-DL AVC AAC][6447A9D6].mkv',
+      seeders: 462,
+      sizeBytes: 1.38 * 1024 ** 3,
+    },
+    {
       source: 'nyaa.si',
       title: '[Erai-raws] One Piece - 1180 [1080p CR WEBRip HEVC AAC][MultiSub][F01B2367]',
       seeders: 132,
@@ -1404,8 +1410,18 @@ test('v1.5.0: Anime multitemporada (S01 vs Final Season/Vigilantes/4th Season), 
     allLanguages: false,
   });
   assert.equal(opRanked.length, 4);
-  assert.ok(opRanked.every((c) => !/Gyojin|SUBFRENCH|1152/i.test(c.title)));
-  assert.match(opRanked[0].title, /Erai-raws|ToonsHub|Judas/);
+  assert.ok(opRanked.every((c) => !/Gyojin|SUBFRENCH|1152|BILI/i.test(c.title)));
+  assert.match(opRanked[0].title, /\[MultiSub\]/);
+
+  // TokyoTosho / Knaben magnets en Base32 (32 chars) deben convertirse al infoHash hex de 40 chars que usa qBittorrent
+  assert.equal(
+    extractInfoHashFromMagnet('magnet:?xt=urn:btih:W4ZWAHHOPHAFTF5YNGS7TCLFKIATUR2G&dn=One+Piece+1180'),
+    'b733601cee79c05997b869a5f9896552013a4746'
+  );
+  assert.equal(
+    extractInfoHashFromMagnet('magnet:?xt=urn:btih:77777777777777777777777777777777'),
+    'ffffffffffffffffffffffffffffffffffffffff'
+  );
 
   const opPackPicked = selectEpisodeFileFromTorrent(
     [

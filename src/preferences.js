@@ -192,7 +192,8 @@ export function inspectReleaseLanguages(rawTitle = '') {
     !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(t);
 
   const isOtherNonSpanishMulti =
-    (/\b(phdteam|v3sp4ev3r)\b/i.test(t) ||
+    (/\b(phdteam|v3sp4ev3r|b-global)\b/i.test(t) ||
+      /\bbili(?:bili)?[\s._-]*(?:web-?dl|webrip)\b/i.test(t) ||
       /\bita[\s._-]+eng\b/i.test(t) ||
       /-(?:afg|msd)(?:\b|\.|\[|\s|\||$)/i.test(t)) &&
     !hasEsFlag &&
