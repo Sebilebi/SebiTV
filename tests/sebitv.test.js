@@ -1379,6 +1379,7 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
           sub: 'user-pedro',
           preferred_username: 'Pedro',
           groups: mockIdpState.groups,
+          ...(mockIdpState.astaDevice !== undefined ? { asta_device: mockIdpState.astaDevice } : {}),
         })
       );
       return;
@@ -1530,8 +1531,8 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
     });
     assert.equal(extApiHealth.status, 200);
 
-    // F. Si Sebilebi le quita el permiso "sebitv" en Authentik -> la siguiente petición vuelve a dar 404 vacío al instante
-    mockIdpState = { loggedIn: true, groups: ['asta'] };
+    // F. Si Sebilebi le quita el permiso "sebitv" en Authentik (o asta_device pasa a vacío) -> 404 vacío al instante
+    mockIdpState = { loggedIn: true, groups: ['SebiTV'], astaDevice: '' };
     const afterRevoke = await rawReq('/', {
       Host: 'sebitv.sebilebi.dev',
       'CF-Connecting-IP': '88.1.2.3',

@@ -182,6 +182,10 @@ export class RemoteAuthGate {
       timeoutMs: 5000,
     });
     if (res.status !== 200 || !res.json?.sub) return null;
+    // Si el proveedor incluye el mapeo de dispositivo/aplicación aprobada (asta_device), exigir que no venga vacío
+    if (Object.prototype.hasOwnProperty.call(res.json, 'asta_device') && !res.json.asta_device) {
+      return null;
+    }
     return res.json;
   }
 
