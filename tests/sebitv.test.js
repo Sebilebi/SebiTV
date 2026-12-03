@@ -2013,3 +2013,169 @@ test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.1 (Narnia 1 y 2): acepta AVI Dual sin etiquetas ISO, parsea Peerflix, rescata semillas vivas UDP y limpia hashes rechazados al reintentar', async () => {
+  // 1. AVI Dual Castellano+Inglés (ambas pistas sin etiqueta ISO language='', típico de MejorTorrent/LoKoTorrents)
+  const aviDualUntagged = [
+    { codec_type: 'video', codec_name: 'mpeg4' },
+    { codec_type: 'audio', codec_name: 'ac3', tags: {} },
+    { codec_type: 'audio', codec_name: 'ac3', tags: {} },
+  ];
+  const aviEval = evaluateMediaStreams(aviDualUntagged, { isAnime: false });
+  assert.equal(aviEval.valid, true);
+  assert.equal(aviEval.preferredAudioTrackNumber, 1);
+  assert.equal(aviEval.disableAllFullSubs, true);
+
+  // Pero si tiene pistas etiquetadas en inglés/italiano únicamente -> sigue rechazándose
+  const engOnlyDual = [
+    { codec_type: 'video' },
+    { codec_type: 'audio', tags: { language: 'eng', title: 'English 5.1' } },
+    { codec_type: 'audio', tags: { language: 'eng', title: 'Commentary' } },
+  ];
+  assert.equal(evaluateMediaStreams(engOnlyDual, { isAnime: false }).valid, false);
+
+  // 2. Parser de Peerflix (🌐 Tracker + limpieza de etiqueta falsa "Peerflix 1080p" sobre BDrip XviD .avi)
+  const peerflixParsed = parseTorrentioStreams(
+    [
+      {
+        name: 'Peerflix 1080p',
+        title:
+          'Las crónicas de Narnia El príncipe Caspian (2008 fantastico) BDrip XviD Castellano\nLas crónicas de Narnia El príncipe Caspian (2008 fantastico) BDrip XviD Castellano.avi\n🇪🇸\n  👤 2 💾 1.89 GB 🌐 Peerflix',
+        infoHash: '7d733ce485715ab481f2d96e4273e18289ca2762',
+        fileIdx: 0,
+        sources: ['tracker:udp://tracker.opentrackr.org:1337/announce'],
+      },
+      {
+        name: 'Peerflix 720p',
+        title:
+          'Las cronicas de Narnia.El principe Caspian[HDrip][AC3 Spanish-English][www.lokotorrents.com]\nLas cronicas de Narnia- El principe Caspian.avi\n🇪🇸\n  👤 1 💾 1.81 GB 🌐 Peerflix',
+        infoHash: '93cf9ea6e2e6b431abb9c62947ee67df56d08251',
+        fileIdx: 0,
+        sources: ['tracker:udp://tracker.opentrackr.org:1337/announce'],
+      },
+    ],
+    { providerPrefix: 'peerflix' }
+  );
+  assert.equal(peerflixParsed.length, 2);
+  assert.equal(peerflixParsed[0].source, 'peerflix:Peerflix');
+  assert.equal(inspectReleaseLanguages(peerflixParsed[0].title).resolution, 'SD'); // No engañar con 1080p en XviD AVI
+  assert.equal(inspectReleaseLanguages(peerflixParsed[1].title).hasVerifiedCastellano, true); // lokotorrents verificado
+
+  // 3. Flujo de motor para Narnia 2 (El príncipe Caspian):
+  //    - Torrentio reporta 1 seed en DVD-Screener muerto y 0 (desactualizado) en LoKoTorrents
+  //    - Peerflix + búsquedas ASCII sin tildes en Apibay/Knaben + scrape UDP colocan el torrent vivo en #1
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-narnia-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  db.setSetting('multiUserMigratedV1', '1');
+  const seenKnabenQueries = [];
+  const seenApibayQueries = [];
+
+  const mockIndexers = {
+    searchTorrentioByImdb: async () => [
+      {
+        source: 'imdb:ThePirateBay',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio SCR — Las Cronicas De Narnia 2 El Principe Caspian [DVD-Screener] [Spa | 👤 1 💾 1.02 GB ⚙️ ThePirateBay | 🇪🇸',
+        seeders: 1,
+        sizeBytes: 1.02e9,
+        infoHash: '70b115ff30b1434cc7aced7db350eabf69f0cfb9',
+        magnet: 'magnet:?xt=urn:btih:70b115ff30b1434cc7aced7db350eabf69f0cfb9',
+      },
+      {
+        source: 'imdb:ThePirateBay',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio HDRip — Las cronicas de Narnia.El principe Caspian[HDrip][AC3 Spanish-En | Las cronicas de Narnia- El principe Caspian.avi | 👤 0 💾 1.81 GB ⚙️ ThePirateBay | 🇬🇧 / 🇪🇸',
+        seeders: 0,
+        sizeBytes: 1.81e9,
+        infoHash: '93cf9ea6e2e6b431abb9c62947ee67df56d08251',
+        magnet: 'magnet:?xt=urn:btih:93cf9ea6e2e6b431abb9c62947ee67df56d08251',
+      },
+    ],
+    searchPeerflixByImdb: async () => peerflixParsed,
+    searchExt: async () => [],
+    searchKnaben: async (q) => {
+      seenKnabenQueries.push(q);
+      return [];
+    },
+    searchApibay: async (q) => {
+      seenApibayQueries.push(q);
+      return [];
+    },
+    searchProwlarr: async () => [],
+    scrapeUdpSeeders: async (hashes) => {
+      const m = new Map();
+      if (hashes.includes('93cf9ea6e2e6b431abb9c62947ee67df56d08251')) {
+        m.set('93cf9ea6e2e6b431abb9c62947ee67df56d08251', { seeders: 2, leechers: 1 });
+      }
+      return m;
+    },
+    resolvePlayablePayload: async (c) => ({ magnet: c.magnet, infoHash: c.infoHash }),
+  };
+
+  const { SebiEngine } = await import('../src/engine.js');
+  const engine = new SebiEngine({
+    getConfig: () => ({
+      mediaRoot: path.join(tmpDir, 'library'),
+      jellyfinMediaRoot: '/data/media',
+      downloadsRoot: path.join(tmpDir, 'downloads'),
+      windowBehind: 1,
+      windowAhead: 1,
+      movieRetentionHours: 48,
+      pollIntervalSeconds: 5,
+    }),
+    db,
+    catalog: {},
+    indexers: mockIndexers,
+    qbit: {},
+    jellyfin: { findItemByTmdb: async () => null },
+  });
+
+  try {
+    const n2Item = db.upsertCatalogItem({
+      tmdbId: 2454,
+      mediaType: 'movie',
+      isAnime: false,
+      imdbId: 'tt0499448',
+      title: 'Las crónicas de Narnia: El príncipe Caspian',
+      originalTitle: 'The Chronicles of Narnia: Prince Caspian',
+      year: 2008,
+      folderPath: path.join(tmpDir, 'library', '_pool', 'movies', 'Narnia 2 (2008)'),
+      searchTitles: [
+        'Las crónicas de Narnia: El príncipe Caspian',
+        'The Chronicles of Narnia: Prince Caspian',
+        'Prince Caspian',
+      ],
+    });
+
+    const rankedN2 = await engine.searchMovieCandidates(n2Item);
+    assert.ok(rankedN2.length >= 2);
+    assert.equal(rankedN2[0].infoHash, '93cf9ea6e2e6b431abb9c62947ee67df56d08251'); // El torrent vivo verificado por UDP sube a #1
+    assert.ok(seenKnabenQueries.includes('Las cronicas de Narnia El principe Caspian')); // Búsqueda ASCII sin tildes ni ":" ni "Castellano" forzado
+    assert.ok(seenApibayQueries.includes('El principe Caspian')); // Subtítulo distintivo ASCII en Apibay
+
+    // 4. Rescate UDP cuando Peerflix falla y Torrentio tiene 👤 0 desactualizado en el único torrent vivo
+    mockIndexers.searchPeerflixByImdb = async () => [];
+    const rescuedN2 = await engine.searchMovieCandidates(n2Item);
+    assert.equal(rescuedN2[0].infoHash, '93cf9ea6e2e6b431abb9c62947ee67df56d08251');
+
+    // 5. Reintento manual desde estado 'error' limpia rejected_hashes_json antiguos (como Narnia 1 tras el falso rechazo AVI)
+    db.updateMovieDownloadState(n2Item.id, {
+      status: 'error',
+      rejectedHashesJson: JSON.stringify(['93cf9ea6e2e6b431abb9c62947ee67df56d08251']),
+    });
+    engine.qbit = {
+      addTorrent: async () => {},
+      waitForFilesMetadata: async () => [{ index: 0, name: 'Las cronicas de Narnia- El principe Caspian.avi', size: 1.8e9, progress: 0 }],
+      selectOnlyNeededFiles: async () => {},
+      deleteTorrent: async () => {},
+    };
+    const retried = await engine.requestMovieDownload(2454, { resetRejected: true });
+    assert.equal(retried.status, 'downloading');
+    assert.equal(retried.torrent_hash, '93cf9ea6e2e6b431abb9c62947ee67df56d08251');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

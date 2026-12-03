@@ -580,6 +580,7 @@ export function createSebiApp() {
           pin: Boolean(body.pin),
           manualCandidate: body.candidate || null,
           userId: callerUid,
+          resetRejected: !body.candidate,
         });
         sendJson(res, 200, {
           ok: true,
@@ -625,6 +626,7 @@ export function createSebiApp() {
           pin,
           manualCandidate: candidate,
           userId: callerUid,
+          resetRejected: !candidate,
         });
         sendJson(res, 200, { ok: true, item: rich });
         return;

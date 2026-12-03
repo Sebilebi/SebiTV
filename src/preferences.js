@@ -112,7 +112,7 @@ export function summarizeProfileRule(preferences = DEFAULT_PREFERENCES, isAnime 
 }
 
 function parseCleanCandidateNames(rawTitle = '') {
-  const stripped = String(rawTitle || '').replace(/^Torrentio[^—]*—\s*/i, '').trim();
+  const stripped = String(rawTitle || '').replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '').trim();
   const segments = stripped
     .split(/\s*\|\s*/)
     .map((s) => s.trim())
@@ -160,7 +160,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
     );
 
   const hasVerifiedCastellano =
-    /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es|dontorrent|mejortorrent|wolfa?max\w*|atomohd|pctnew|newpct|pctmix|selecta[\s._-]*visi[oó]n|eth@n|bryan_122|mony2007)\b/i.test(
+    /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es|dontorrent|mejortorrent|wolfa?max\w*|atomohd|pctnew|newpct|pctmix|pctreload|lokotorrents|zonatorrent|selecta[\s._-]*visi[oó]n|eth@n|bryan_122|mony2007)\b/i.test(
       t
     );
 

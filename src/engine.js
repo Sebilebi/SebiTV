@@ -30,6 +30,23 @@ function englishOrdinal(n) {
   return `${n}${s[(v - 20) % 10] || s[v] || s[0]}`;
 }
 
+function asciiSearchTitle(s = '') {
+  return cleanSearchQueryTitle(s)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[:;!?¿¡,()[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractDistinctiveSubtitle(title = '') {
+  const clean = cleanSearchQueryTitle(title);
+  const parts = clean.split(/\s*(?::|-\s+|–\s+)\s*/);
+  if (parts.length < 2) return null;
+  const sub = asciiSearchTitle(parts.slice(1).join(' '));
+  return sub.length >= 6 && sub.split(' ').length >= 2 ? sub : null;
+}
+
 /**
  * Calcula los índices de la ventana deslizante [idx - behind .. idx + ahead]
  * y cuáles deben pre-descargarse vs borrarse.
@@ -605,6 +622,70 @@ export class SebiEngine {
     return idx >= 0 ? idx + 1 : null;
   }
 
+  async #enrichLiveUdpSeeders(merged, { zeroSeedImdbPool = [], scoreCtx = null } = {}) {
+    if (typeof this.indexers?.scrapeUdpSeeders !== 'function') return merged;
+
+    // 1. Si hay candidatos con pocas semillas reportadas (<25), verificar semillas vivas reales por UDP (~400ms)
+    //    para priorizar los torrents realmente activos y evitar timeouts de 18s en magnets muertos.
+    let hasAnyLive = false;
+    if (merged.length > 0 && ((merged[0]?.seeders || 0) < 25 || merged.length >= 2)) {
+      const topSlice = merged.slice(0, 20);
+      const hashes = topSlice.map((c) => c.infoHash).filter(Boolean);
+      const liveMap = await this.indexers.scrapeUdpSeeders(hashes, 2200).catch(() => new Map());
+      if (liveMap.size > 0) {
+        for (const c of topSlice) {
+          const live = c.infoHash ? liveMap.get(c.infoHash.toLowerCase()) : null;
+          if (live && live.seeders > 0) {
+            hasAnyLive = true;
+            c.seeders = Math.max(c.seeders || 0, live.seeders);
+            if (!c.liveVerifiedSeeds) {
+              c.liveVerifiedSeeds = live.seeders;
+              c.score = (c.score || 0) + 260;
+            }
+          }
+        }
+        if (hasAnyLive) merged.sort((a, b) => b.score - a.score);
+      }
+    }
+
+    // 2. Rescate de títulos antiguos cuando Torrentio/Peerflix reportan 👤 0 desactualizado (o solo hay 1-3 seeds muertos):
+    //    comprobar por UDP si alguna copia marcada con 0 semillas realmente tiene semillas vivas hoy.
+    if (
+      !hasAnyLive &&
+      (merged.length === 0 || (merged[0]?.seeders || 0) <= 3) &&
+      zeroSeedImdbPool.length > 0 &&
+      scoreCtx
+    ) {
+      const existingHashes = new Set(merged.map((c) => String(c.infoHash || '').toLowerCase()).filter(Boolean));
+      const probePool = zeroSeedImdbPool
+        .filter((c) => c.infoHash && (c.seeders || 0) <= 0 && !existingHashes.has(c.infoHash.toLowerCase()))
+        .slice(0, 25);
+      const liveMap = await this.indexers
+        .scrapeUdpSeeders(
+          probePool.map((c) => c.infoHash),
+          2200
+        )
+        .catch(() => new Map());
+      if (liveMap.size > 0) {
+        const revived = [];
+        for (const c of probePool) {
+          const live = liveMap.get(c.infoHash.toLowerCase());
+          if (live && live.seeders > 0) {
+            revived.push({ ...c, seeders: live.seeders, liveVerifiedSeeds: live.seeders });
+          }
+        }
+        if (revived.length > 0) {
+          const rescored = scoreAndFilterCandidates(revived, scoreCtx);
+          if (rescored.length > 0) {
+            merged = [...rescored, ...merged].sort((a, b) => b.score - a.score);
+          }
+        }
+      }
+    }
+
+    return merged;
+  }
+
   async searchEpisodeCandidates(item, ep, { allLanguages = false, statsOut = null, extraRejectedHashes = [], userId = null } = {}) {
     const cfg = this.getConfig();
     const preferences = getPreferences(this.db, userId);
@@ -635,6 +716,21 @@ export class SebiEngine {
             return [];
           })
       );
+      if (!item.is_anime && typeof this.indexers.searchPeerflixByImdb === 'function') {
+        tasks.push(
+          this.indexers
+            .searchPeerflixByImdb({
+              imdbId: item.imdb_id,
+              mediaType: 'tv',
+              seasonNumber: ep.season_number,
+              episodeNumber: ep.episode_number,
+            })
+            .then((r) => {
+              imdbTaggedResults.push(...r);
+              return [];
+            })
+        );
+      }
       if (seasonRelEp && seasonRelEp !== ep.episode_number) {
         tasks.push(
           this.indexers
@@ -706,7 +802,9 @@ export class SebiEngine {
       }
     } else {
       const esTitle = cleanSearchQueryTitle(item.title);
+      const esAscii = asciiSearchTitle(esTitle);
       const origTitle = cleanSearchQueryTitle(item.original_title || esTitle);
+      const origAscii = asciiSearchTitle(origTitle);
       if (item.imdb_id) {
         tasks.push(
           this.indexers
@@ -725,26 +823,26 @@ export class SebiEngine {
             })
         );
       }
-      tasks.push(this.indexers.searchExt({ query: `${esTitle} S${s2}E${e2} Castellano`, category: 2 }));
-      tasks.push(this.indexers.searchExt({ query: `${esTitle} ${ep.season_number}x${e2} Castellano`, category: 2 }));
-      tasks.push(this.indexers.searchExt({ query: `${esTitle} Cap ${ep.season_number}${e2}`, category: 2 }));
+      tasks.push(this.indexers.searchExt({ query: `${esAscii} S${s2}E${e2} Castellano`, category: 2 }));
+      tasks.push(this.indexers.searchExt({ query: `${esAscii} ${ep.season_number}x${e2} Castellano`, category: 2 }));
+      tasks.push(this.indexers.searchExt({ query: `${esAscii} Cap ${ep.season_number}${e2}`, category: 2 }));
       tasks.push(
-        this.indexers.searchExt({ query: `${esTitle} Temporada ${ep.season_number} Castellano`, category: 2 })
+        this.indexers.searchExt({ query: `${esAscii} Temporada ${ep.season_number} Castellano`, category: 2 })
       );
-      if (origTitle !== esTitle) {
-        tasks.push(this.indexers.searchExt({ query: `${origTitle} S${s2}E${e2} Castellano`, category: 2 }));
-        tasks.push(this.indexers.searchKnaben(`${origTitle} S${s2}E${e2} Castellano`));
+      if (origAscii !== esAscii) {
+        tasks.push(this.indexers.searchExt({ query: `${origAscii} S${s2}E${e2} Castellano`, category: 2 }));
+        tasks.push(this.indexers.searchKnaben(`${origAscii} S${s2}E${e2} Castellano`));
       }
       if (allLanguages) {
-        tasks.push(this.indexers.searchKnaben(`${origTitle} S${s2}E${e2}`));
+        tasks.push(this.indexers.searchKnaben(`${origAscii} S${s2}E${e2}`));
       }
-      tasks.push(this.indexers.searchKnaben(`${origTitle} S${s2} MULTi`));
-      tasks.push(this.indexers.searchKnaben(`${esTitle} S${s2}E${e2} Castellano`));
-      tasks.push(this.indexers.searchKnaben(`${esTitle} ${ep.season_number}x${e2} Castellano`));
-      tasks.push(this.indexers.searchKnaben(`${esTitle} S${s2} Castellano`));
-      tasks.push(this.indexers.searchApibay(`${esTitle} ${ep.season_number}x${e2} Castellano`));
-      tasks.push(this.indexers.searchApibay(`${esTitle} S${s2}E${e2} Castellano`));
-      tasks.push(this.indexers.searchProwlarr(`${esTitle} S${s2}E${e2} Castellano`, [5000]));
+      tasks.push(this.indexers.searchKnaben(`${origAscii} S${s2} MULTi`));
+      tasks.push(this.indexers.searchKnaben(`${esAscii} S${s2}E${e2} Castellano`));
+      tasks.push(this.indexers.searchKnaben(`${esAscii} ${ep.season_number}x${e2} Castellano`));
+      tasks.push(this.indexers.searchKnaben(`${esAscii} S${s2} Castellano`));
+      tasks.push(this.indexers.searchApibay(`${esAscii} ${ep.season_number}x${e2} Castellano`));
+      tasks.push(this.indexers.searchApibay(`${esAscii} S${s2}E${e2} Castellano`));
+      tasks.push(this.indexers.searchProwlarr(`${esAscii} S${s2}E${e2} Castellano`, [5000]));
     }
 
     const batches = await Promise.all(tasks);
@@ -807,12 +905,35 @@ export class SebiEngine {
 
     // Deduplicar por infoHash o detailUrl o título
     const seen = new Set();
-    const merged = [];
+    let merged = [];
     for (const c of [...scoredImdb, ...scoredNormal].sort((a, b) => b.score - a.score)) {
       const key = c.infoHash || c.extId || c.title;
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(c);
+    }
+
+    if (!allLanguages) {
+      merged = await this.#enrichLiveUdpSeeders(merged, {
+        zeroSeedImdbPool: imdbTaggedResults,
+        scoreCtx: {
+          isAnime: Boolean(item.is_anime),
+          mediaType: 'tv',
+          acceptedTitles: titles,
+          seasonNumber: ep.season_number,
+          episodeNumber: ep.episode_number,
+          absNumber: ep.abs_number,
+          seasonRelEp,
+          totalRegularSeasons,
+          episodeTitle: ep.title,
+          episodeYear,
+          rejectedHashes,
+          allowExternalSubFallback,
+          matchedByImdb: true,
+          allLanguages: false,
+          preferences,
+        },
+      });
     }
 
     logger.info(
@@ -862,6 +983,16 @@ export class SebiEngine {
             return [];
           })
       );
+      if (!item.is_anime && typeof this.indexers.searchPeerflixByImdb === 'function') {
+        tasks.push(
+          this.indexers
+            .searchPeerflixByImdb({ imdbId: item.imdb_id, mediaType: 'movie' })
+            .then((r) => {
+              imdbTagged.push(...r);
+              return [];
+            })
+        );
+      }
     }
 
     if (item.is_anime) {
@@ -895,7 +1026,10 @@ export class SebiEngine {
       tasks.push(this.indexers.searchProwlarr(topAnimeTitles[0], [2000, 5070]));
     } else {
       const esTitle = cleanSearchQueryTitle(item.title);
+      const esAscii = asciiSearchTitle(esTitle);
       const origTitle = cleanSearchQueryTitle(item.original_title || esTitle);
+      const origAscii = asciiSearchTitle(origTitle);
+      const esSubtitle = extractDistinctiveSubtitle(esTitle);
       if (item.imdb_id) {
         tasks.push(
           this.indexers
@@ -906,19 +1040,28 @@ export class SebiEngine {
             })
         );
       }
-      tasks.push(this.indexers.searchExt({ query: `${esTitle} ${item.year || ''} Castellano`.trim(), category: 1 }));
-      tasks.push(this.indexers.searchExt({ query: `${esTitle} Castellano`, category: 1 }));
-      if (origTitle !== esTitle) {
-        tasks.push(this.indexers.searchExt({ query: `${origTitle} Castellano`, category: 1 }));
-        tasks.push(this.indexers.searchKnaben(`${origTitle} Castellano`));
+      tasks.push(this.indexers.searchExt({ query: `${esAscii} ${item.year || ''} Castellano`.trim(), category: 1 }));
+      tasks.push(this.indexers.searchExt({ query: `${esAscii} Castellano`, category: 1 }));
+      if (origAscii !== esAscii) {
+        tasks.push(this.indexers.searchExt({ query: `${origAscii} Castellano`, category: 1 }));
+        tasks.push(this.indexers.searchKnaben(`${origAscii} Castellano`));
+        // Si el título está traducido al español, buscar sin tildes/":" ni "Castellano" forzado encuentra también rips [AC3 Spanish] / [Spanish-English]
+        tasks.push(this.indexers.searchKnaben(esAscii));
+        tasks.push(this.indexers.searchApibay(esAscii));
+      } else {
+        tasks.push(this.indexers.searchKnaben(`${esAscii} Spanish`));
+        tasks.push(this.indexers.searchApibay(`${esAscii} Spanish`));
+      }
+      if (esSubtitle && esSubtitle.toLowerCase() !== esAscii.toLowerCase()) {
+        tasks.push(this.indexers.searchApibay(esSubtitle));
       }
       if (allLanguages) {
-        tasks.push(this.indexers.searchKnaben(`${origTitle} ${item.year || ''}`.trim()));
+        tasks.push(this.indexers.searchKnaben(`${origAscii} ${item.year || ''}`.trim()));
       }
-      tasks.push(this.indexers.searchKnaben(`${esTitle} ${item.year || ''} Castellano`.trim()));
-      tasks.push(this.indexers.searchKnaben(`${esTitle} Castellano`));
-      tasks.push(this.indexers.searchApibay(`${esTitle} Castellano`));
-      tasks.push(this.indexers.searchProwlarr(`${esTitle} Castellano`, [2000]));
+      tasks.push(this.indexers.searchKnaben(`${esAscii} ${item.year || ''} Castellano`.trim()));
+      tasks.push(this.indexers.searchKnaben(`${esAscii} Castellano`));
+      tasks.push(this.indexers.searchApibay(`${esAscii} Castellano`));
+      tasks.push(this.indexers.searchProwlarr(`${esAscii} Castellano`, [2000]));
     }
 
     const batches = await Promise.all(tasks);
@@ -965,12 +1108,29 @@ export class SebiEngine {
     });
 
     const seen = new Set();
-    const merged = [];
+    let merged = [];
     for (const c of [...scoredImdb, ...scoredNormal].sort((a, b) => b.score - a.score)) {
       const key = c.infoHash || c.extId || c.title;
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(c);
+    }
+
+    if (!allLanguages) {
+      merged = await this.#enrichLiveUdpSeeders(merged, {
+        zeroSeedImdbPool: imdbTagged,
+        scoreCtx: {
+          isAnime: Boolean(item.is_anime),
+          mediaType: 'movie',
+          acceptedTitles: titles,
+          year: item.year,
+          rejectedHashes,
+          allowExternalSubFallback,
+          matchedByImdb: true,
+          allLanguages: false,
+          preferences,
+        },
+      });
     }
 
     logger.info(
@@ -1036,7 +1196,7 @@ export class SebiEngine {
     await this.qbit.selectOnlyNeededFiles(torrentHash, allIndices, needed);
   }
 
-  async requestEpisodeDownload(episodeId, { pin = false, manualCandidate = null, userId = 'default' } = {}) {
+  async requestEpisodeDownload(episodeId, { pin = false, manualCandidate = null, userId = 'default', resetRejected = false } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const ep = this.db.getEpisodeById(Number(episodeId));
     if (!ep) throw new Error('Episodio no encontrado en SebiTV.');
@@ -1073,6 +1233,11 @@ export class SebiEngine {
       return this.db.getEpisodeById(ep.id);
     }
 
+    if (resetRejected && !manualCandidate && (ep.status === 'error' || ep.status === 'missing') && ep.rejected_hashes_json !== '[]') {
+      this.db.updateEpisodeState(ep.id, { rejectedHashesJson: '[]' });
+      ep.rejected_hashes_json = '[]';
+    }
+
     logger.info(
       'ENGINE',
       'episode.download.start',
@@ -1099,6 +1264,9 @@ export class SebiEngine {
 
     // 1. ¿Existe ya un Pack de esta misma serie/temporada cargado en otro capítulo que contenga este episodio?
     if (!manualCandidate) {
+      const epRejectedSet = new Set(
+        JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase())
+      );
       const siblingPack = this.db.db
         .prepare(
           `SELECT DISTINCT torrent_hash FROM episodes
@@ -1107,6 +1275,7 @@ export class SebiEngine {
         .all(item.id);
 
       for (const row of siblingPack) {
+        if (epRejectedSet.has(String(row.torrent_hash || '').toLowerCase())) continue;
         try {
           const files = await this.qbit.getTorrentFiles(row.torrent_hash);
           const matchedFile = selectEpisodeFileFromTorrent(files, {
@@ -1212,7 +1381,7 @@ export class SebiEngine {
 
         // Segunda barrera tras recibir metadatos magnet: si el título en Torrentio venía truncado ("AMZN WEB…") y el archivo real revela grupo inglés/latino puro
         if (!manualCandidate && !item.is_anime) {
-          const regPref = getPreferences(this.db).regular;
+          const regPref = getPreferences(this.db, uid).regular;
           if (regPref.audioPrimary === 'es-ES' && regPref.audioSecondary === 'none') {
             const realFileInfo = inspectReleaseLanguages(targetFile.name);
             const isRevealedEngScene =
@@ -1391,7 +1560,7 @@ export class SebiEngine {
     return this.getRichCatalogItem(Number(itemId), { userId: uid });
   }
 
-  async requestMovieDownload(tmdbId, { pin = false, manualCandidate = null, userId = 'default' } = {}) {
+  async requestMovieDownload(tmdbId, { pin = false, manualCandidate = null, userId = 'default', resetRejected = false } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const rich = await this.ensureRegistered('movie', Number(tmdbId));
     const item = this.db.getCatalogItemById(rich.id);
@@ -1422,6 +1591,11 @@ export class SebiEngine {
     if (item.status === 'downloading' || item.status === 'processing' || item.status === 'searching') {
       if (pin && uid === 'default') this.db.updateMovieDownloadState(item.id, { pinned: true });
       return this.getRichCatalogItem(item.id, { userId: uid });
+    }
+
+    if (resetRejected && !manualCandidate && (item.status === 'error' || item.status === 'virtual') && item.rejected_hashes_json !== '[]') {
+      this.db.updateMovieDownloadState(item.id, { rejectedHashesJson: '[]' });
+      item.rejected_hashes_json = '[]';
     }
 
     this.db.updateMovieDownloadState(item.id, {
@@ -1485,7 +1659,7 @@ export class SebiEngine {
         }
 
         if (!manualCandidate && !item.is_anime) {
-          const regPref = getPreferences(this.db).regular;
+          const regPref = getPreferences(this.db, uid).regular;
           if (regPref.audioPrimary === 'es-ES' && regPref.audioSecondary === 'none') {
             const realFileInfo = inspectReleaseLanguages(movieFile.name);
             const isRevealedEngScene =
@@ -1661,7 +1835,10 @@ export class SebiEngine {
         if (this.db.countOtherEpisodesUsingHash(oldHash, ep.id) === 0) {
           await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
         }
-        await this.requestEpisodeDownload(ep.id, { pin: Boolean(ep.pinned) });
+        await this.requestEpisodeDownload(ep.id, {
+          pin: Boolean(ep.pinned),
+          userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+        });
         continue;
       }
 
@@ -1763,7 +1940,10 @@ export class SebiEngine {
           rejectedHashesJson: JSON.stringify(rejected),
         });
         await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
-        await this.requestMovieDownload(movie.tmdb_id, { pin: Boolean(movie.pinned) });
+        await this.requestMovieDownload(movie.tmdb_id, {
+          pin: Boolean(movie.pinned),
+          userId: this.movieInitiatingUser.get(movie.id) || 'default',
+        });
         continue;
       }
 
@@ -1837,7 +2017,10 @@ export class SebiEngine {
         if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
           await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         }
-        await this.requestEpisodeDownload(ep.id, { pin: Boolean(ep.pinned) });
+        await this.requestEpisodeDownload(ep.id, {
+          pin: Boolean(ep.pinned),
+          userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+        });
         return;
       }
       streams = [];
@@ -1913,7 +2096,10 @@ export class SebiEngine {
         if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
           await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         }
-        await this.requestEpisodeDownload(ep.id, { pin: Boolean(ep.pinned) });
+        await this.requestEpisodeDownload(ep.id, {
+          pin: Boolean(ep.pinned),
+          userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+        });
         return;
       }
     }
@@ -1930,6 +2116,7 @@ export class SebiEngine {
       downloadSpeed: 0,
       filePath: destPath,
       jellyfinEpisodeId: null,
+      rejectedHashesJson: '[]',
     });
     this.episodeInitiatingUser.delete(ep.id);
 
@@ -1998,7 +2185,10 @@ export class SebiEngine {
           rejectedHashesJson: JSON.stringify(rejected),
         });
         if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        await this.requestMovieDownload(movie.tmdb_id, { pin: Boolean(movie.pinned) });
+        await this.requestMovieDownload(movie.tmdb_id, {
+          pin: Boolean(movie.pinned),
+          userId: this.movieInitiatingUser.get(movie.id) || 'default',
+        });
         return;
       }
       streams = [];
@@ -2016,6 +2206,18 @@ export class SebiEngine {
         isAnime: Boolean(movie.is_anime),
         preferences,
         manualOverride: Boolean(movie.manual_override),
+      });
+      const detectedTracks = streams
+        .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
+        .map((s) => ({
+          type: s.codec_type,
+          lang: s.tags?.language || '',
+          title: s.tags?.title || '',
+        }));
+      logger.info('MEDIA', 'movie.ffprobe', `Resultado ffprobe para película "${movie.title}": valid=${evalResult.valid}`, {
+        itemId: movie.id,
+        evalResult,
+        detectedTracks,
       });
       if (!evalResult.valid && evalResult.needsExternalSub && cfg.subdlApiKey) {
         fs.mkdirSync(path.dirname(destPath), { recursive: true });
@@ -2044,7 +2246,10 @@ export class SebiEngine {
           rejectedHashesJson: JSON.stringify(rejected),
         });
         if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        await this.requestMovieDownload(movie.tmdb_id, { pin: Boolean(movie.pinned) });
+        await this.requestMovieDownload(movie.tmdb_id, {
+          pin: Boolean(movie.pinned),
+          userId: this.movieInitiatingUser.get(movie.id) || 'default',
+        });
         return;
       }
 
@@ -2078,6 +2283,7 @@ export class SebiEngine {
       progress: 100,
       downloadSpeed: 0,
       filePath: destPath,
+      rejectedHashesJson: '[]',
     });
     this.movieInitiatingUser.delete(movie.id);
 

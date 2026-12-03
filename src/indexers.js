@@ -1,3 +1,5 @@
+import dgram from 'node:dgram';
+import crypto from 'node:crypto';
 import { logger } from './logger.js';
 
 function decodeHtmlEntities(str = '') {
@@ -75,9 +77,114 @@ const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker.torrent.eu.org:451/announce',
   'udp://tracker.openbittorrent.com:6969/announce',
   'udp://opentracker.io:6969/announce',
+  'udp://tracker.qu.ax:6969/announce',
+  'udp://tracker-udp.gbitt.info:80/announce',
+  'udp://tracker.bittor.pw:1337/announce',
+  'udp://tracker.dler.org:6969/announce',
   'http://nyaa.tracker.wf:7777/announce',
   'http://tracker.bt4g.com:2095/announce',
 ];
+
+const UDP_SCRAPE_TRACKERS = [
+  ['tracker.opentrackr.org', 1337],
+  ['open.stealth.si', 80],
+  ['tracker.torrent.eu.org', 451],
+  ['open.demonii.com', 1337],
+  ['tracker.qu.ax', 6969],
+];
+
+/**
+ * Consulta rápida BEP 15 (UDP Tracker Scrape) en lote para verificar qué infoHashes
+ * tienen semillas reales activas ahora mismo (sin descargar nada ni bloquear DHT-only).
+ */
+export async function scrapeUdpSeeders(infoHashes = [], timeoutMs = 2200) {
+  const cleanHashes = [
+    ...new Set(
+      (infoHashes || [])
+        .map((h) => normalizeInfoHash(h))
+        .filter(Boolean)
+    ),
+  ].slice(0, 50);
+  if (cleanHashes.length === 0) return new Map();
+
+  const scrapeOne = ([host, port]) =>
+    new Promise((resolve) => {
+      let sock;
+      try {
+        sock = dgram.createSocket('udp4');
+      } catch {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          sock.close();
+        } catch {
+          // ignore close errors
+        }
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      const tx1 = crypto.randomInt(1, 0x7fffffff);
+      const connReq = Buffer.alloc(16);
+      connReq.writeBigUInt64BE(0x41727101980n, 0);
+      connReq.writeUInt32BE(0, 8);
+      connReq.writeUInt32BE(tx1, 12);
+
+      let stage = 0;
+      let tx2 = 0;
+      sock.on('error', () => done(null));
+      sock.on('message', (msg) => {
+        if (stage === 0 && msg.length >= 16 && msg.readUInt32BE(0) === 0 && msg.readUInt32BE(4) === tx1) {
+          const connId = msg.readBigUInt64BE(8);
+          stage = 1;
+          tx2 = crypto.randomInt(1, 0x7fffffff);
+          const req = Buffer.alloc(16 + cleanHashes.length * 20);
+          req.writeBigUInt64BE(connId, 0);
+          req.writeUInt32BE(2, 8); // action=scrape
+          req.writeUInt32BE(tx2, 12);
+          cleanHashes.forEach((h, i) => Buffer.from(h, 'hex').copy(req, 16 + i * 20));
+          sock.send(req, port, host, (err) => {
+            if (err) done(null);
+          });
+        } else if (stage === 1 && msg.length >= 8 && msg.readUInt32BE(0) === 2 && msg.readUInt32BE(4) === tx2) {
+          const res = [];
+          for (let i = 0; i < cleanHashes.length; i++) {
+            const off = 8 + i * 12;
+            res.push(
+              off + 12 <= msg.length
+                ? { seeders: msg.readUInt32BE(off), leechers: msg.readUInt32BE(off + 8) }
+                : { seeders: 0, leechers: 0 }
+            );
+          }
+          done(res);
+        }
+      });
+      sock.send(connReq, port, host, (err) => {
+        if (err) done(null);
+      });
+    });
+
+  const batches = await Promise.all(UDP_SCRAPE_TRACKERS.map(scrapeOne));
+  const out = new Map();
+  for (let i = 0; i < cleanHashes.length; i++) {
+    let maxS = 0;
+    let maxL = 0;
+    for (const res of batches) {
+      if (!res || !res[i]) continue;
+      if (res[i].seeders > maxS) maxS = res[i].seeders;
+      if (res[i].leechers > maxL) maxL = res[i].leechers;
+    }
+    if (maxS > 0 || maxL > 0) {
+      out.set(cleanHashes[i], { seeders: maxS, leechers: maxL });
+    }
+  }
+  return out;
+}
 
 export function buildMagnetFromHash(infoHash, dn = '', extraTrackers = []) {
   const hash = String(infoHash).toLowerCase();
@@ -189,22 +296,30 @@ const TORRENTIO_PROVIDERS =
   'providers=yts,eztv,rarbg,1337x,thepiratebay,kickasstorrents,torrentgalaxy,magnetdl,nyaasi,tokyotosho,mejortorrent,wolfmax4k,cinecalidad';
 
 /**
- * Parsea la respuesta JSON de Torrentio (indexada exactamente por imdb_id y capítulo,
- * incluyendo trackers españoles como MejorTorrent, Wolfmax4k, DonTorrent y Nyaa).
+ * Parsea la respuesta JSON de addons Stremio (Torrentio / Peerflix) indexados por imdb_id,
+ * incluyendo trackers españoles como MejorTorrent, Wolfmax4k, DonTorrent, Peerflix, PelisPanda y Nyaa.
  */
-export function parseTorrentioStreams(streams = []) {
+export function parseTorrentioStreams(streams = [], { providerPrefix = 'imdb' } = {}) {
   const out = [];
   for (const st of streams) {
-    const infoHash = (st.infoHash || '').toLowerCase();
+    const infoHash = normalizeInfoHash(st.infoHash || '');
     if (!infoHash) continue;
 
-    const rawDesc = String(st.title || '');
-    const rawName = String(st.name || '');
-    const combinedText = `${rawName.replace(/\n/g, ' ')} — ${rawDesc.replace(/\n/g, ' | ')}`.trim();
+    const rawDesc = String(st.title || st.description || '');
+    let rawName = String(st.name || '').replace(/\n/g, ' ').trim();
+    // Peerflix etiqueta falsamente como "Peerflix 1080p" rips SD/XviD/BluRay Rip AVI; conservar resolución real del título
+    if (
+      providerPrefix === 'peerflix' &&
+      /\b(xvid|divx|dvdrip|hdrip|bluray\s*rip|bdrip)\b/i.test(rawDesc) &&
+      !/\b(1080p?|2160p?|4k|microhd|720p?)\b/i.test(rawDesc)
+    ) {
+      rawName = 'Peerflix';
+    }
+    const combinedText = `${rawName} — ${rawDesc.replace(/\n/g, ' | ')}`.trim();
 
     const seedMatch = rawDesc.match(/👤\s*(\d+)/);
     const sizeMatch = rawDesc.match(/💾\s*([\d.,]+\s*(?:TB|GB|MB|KB|GiB|MiB))/i);
-    const trackerMatch = rawDesc.match(/⚙️\s*([^\n|]+)/);
+    const trackerMatch = rawDesc.match(/(?:⚙️|🌐)\s*([^\n|]+)/);
 
     const seeders = seedMatch ? Number.parseInt(seedMatch[1], 10) : 1;
     const sizeStr = sizeMatch ? sizeMatch[1].trim() : '';
@@ -215,14 +330,14 @@ export function parseTorrentioStreams(streams = []) {
       .map((s) => s.slice('tracker:'.length));
 
     out.push({
-      source: `imdb:${tracker}`,
+      source: `${providerPrefix}:${tracker}`,
       extId: null,
       detailUrl: null,
       title: combinedText,
       sizeBytes: parseSizeToBytes(sizeStr),
       sizeStr,
       filesCount: 1,
-      seeders: seedMatch ? Math.max(seeders, 0) : 1, // Si Torrentio reporta explícitamente 👤 0, conservar 0 para no atascarse
+      seeders: seedMatch ? Math.max(seeders, 0) : 1, // Si reporta explícitamente 👤 0, conservar 0 para no atascarse
       leechers: 0,
       magnet: buildMagnetFromHash(infoHash, rawDesc.split('\n')[0] || infoHash, extraTrackers),
       infoHash,
@@ -362,6 +477,41 @@ export class IndexerHub {
       logger.warn('INDEXER', 'imdb_streams.error', `Fallo en indexador IMDb (${target}): ${err.message}`, { target });
       return [];
     }
+  }
+
+  /**
+   * Consulta directa por IMDb ID en Peerflix (indexador especializado en trackers españoles
+   * como MejorTorrent, PelisPanda, Torrenflix, LoKoTorrents y PCTNew).
+   */
+  async searchPeerflixByImdb({ imdbId, mediaType, seasonNumber = null, episodeNumber = null, language = 'es' }) {
+    if (!imdbId || !imdbId.startsWith('tt')) return [];
+    const kind = mediaType === 'movie' ? 'movie' : 'series';
+    const target =
+      kind === 'movie' ? imdbId : `${imdbId}:${Number(seasonNumber)}:${Number(episodeNumber)}`;
+    const langPath = language ? `language=${encodeURIComponent(language)}/` : '';
+    const url = `https://addon.peerflix.mov/${langPath}stream/${kind}/${encodeURIComponent(target)}.json`;
+
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': this.getConfig().extUserAgent, Accept: 'application/json' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const parsed = parseTorrentioStreams(data?.streams || [], { providerPrefix: 'peerflix' });
+      logger.info('INDEXER', 'peerflix.search', `Peerflix ES (${target}) devolvió ${parsed.length} streams`, {
+        target,
+        count: parsed.length,
+      });
+      return parsed;
+    } catch (err) {
+      logger.warn('INDEXER', 'peerflix.error', `Fallo en Peerflix (${target}): ${err.message}`, { target });
+      return [];
+    }
+  }
+
+  async scrapeUdpSeeders(infoHashes = [], timeoutMs = 2200) {
+    return scrapeUdpSeeders(infoHashes, timeoutMs);
   }
 
   async searchNyaa(query, subCategory = '1_2') {

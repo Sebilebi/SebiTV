@@ -46,7 +46,7 @@ export function matchesTitle(releaseTitle, acceptedTitles = []) {
 
   // Título limpio sin prefijo "Torrentio ... —" ni etiquetas iniciales "[Judas]" / "(2020)" para validar títulos de 1 sola palabra
   const coreTitle = String(releaseTitle || '')
-    .replace(/^Torrentio[^—]*—\s*/i, '')
+    .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
     .replace(/^(?:\s*(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -179,7 +179,7 @@ function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
       }
       const prefixRaw = releaseTitle
         .slice(0, ordMatch.index)
-        .replace(/^Torrentio[^—]*—\s*/i, '')
+        .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
         .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
       const prefixWords = normalizeText(prefixRaw)
         .split(' ')
@@ -429,7 +429,7 @@ export function classifyEpisodeMatch(
     // En Temporada 1 de animes multitemporada sin S01 explícito: rechazar si lleva subtítulo de arco posterior antes del "- 10" (ej. "Dr. Stone Science Future - 10", "Haikyuu!! To the Top - 07")
     if (seasonNumber === 1 && totalRegularSeasons > 1 && explicitSeason === null && acceptedTitles.length > 0) {
       const dashSplit = releaseTitle
-        .replace(/^Torrentio[^—]*—\s*/i, '')
+        .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
         .split(/\s+-\s+\d{1,3}\b|\[\d{1,3}\]/)[0];
       if (dashSplit && dashSplit !== releaseTitle) {
         const baseWords = new Set();
@@ -667,7 +667,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     })();
     const isTrustedRegionalImdbTracker =
       isExactImdbStream &&
-      /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|nyaa)/i.test(String(cand.source || '')) &&
+      /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|nyaa|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || '')) &&
       matchesDistinctiveAnchor;
 
     if (!isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles)) {
@@ -780,7 +780,8 @@ export function scoreAndFilterCandidates(candidates, context) {
       }
 
       const isSpanishRegionalMovieTracker =
-        cand.matchedExactImdbEpisode && /\b(mejortorrent|wolfmax|dontorrent|cinecalidad)/i.test(String(cand.source || ''));
+        cand.matchedExactImdbEpisode &&
+        /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || ''));
       if (!isSpanishRegionalMovieTracker && !matchesMovieDistinctiveSubtitle(title, acceptedTitles, year)) {
         stats.episodeOrYearMismatch++;
         continue;
@@ -889,6 +890,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       sizeBytes: cand.sizeBytes || 0,
     });
     score += Math.round(Math.log2((cand.seeders || 1) + 1) * 36);
+    if ((cand.liveVerifiedSeeds || 0) > 0) score += 260;
 
     if (isPack && !Number.isInteger(cand.hintFileIndex)) score -= 35;
     if (mediaType === 'tv') {

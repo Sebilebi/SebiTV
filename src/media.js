@@ -64,22 +64,29 @@ function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubT
       return isSpanishLang(l) || isCastellanoLabel(t, l);
     });
     if (idx >= 0) return idx;
-    // Rips españoles (simples o Dual Castellano+Inglés en MejorTorrent/Wolfmax) donde la pista Castellano viene como 'und'/vacía.
+    // Rips españoles (simples o Dual Castellano+Inglés en MejorTorrent/Wolfmax/AVI sin metadatos ISO) donde la pista Castellano viene como 'und'/vacía.
     // En anime con subtítulos embebidos NUNCA asumir que una única pista 'und' es Castellano (es Japonés original).
     if (isAnime && totalSubTracks > 0) return -1;
+    const isUntaggedLang = (s) => {
+      const l = langTag(s);
+      return !l || l === 'und' || l === 'unk';
+    };
     const untaggedIdx = audioStreams.findIndex((s) => {
       const l = langTag(s);
       const t = titleTag(s);
-      if (l && l !== 'und' && l !== 'unk') return false;
+      if (!isUntaggedLang(s)) return false;
       if (isLatinoLabel(t, l)) return false;
       if (/\b(english|ingl[eé]s|japanese|japon[eé]s|french|german|italian|russian|commentary)\b/i.test(t)) {
         return false;
       }
       return true;
     });
+    const allAudioUntagged = audioStreams.length > 0 && audioStreams.every(isUntaggedLang);
     if (
       untaggedIdx >= 0 &&
-      (audioStreams.length === 1 || audioStreams.some((s, i) => i !== untaggedIdx && isEnglishLang(langTag(s))))
+      (audioStreams.length === 1 ||
+        allAudioUntagged ||
+        audioStreams.some((s, i) => i !== untaggedIdx && isEnglishLang(langTag(s))))
     ) {
       return untaggedIdx;
     }
