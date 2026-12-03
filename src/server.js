@@ -23,7 +23,7 @@ function sendJson(res, statusCode, payload) {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Jellyfin-Token, X-Jellyfin-User',
     'Cache-Control': 'no-store',
   });
   res.end(body);
@@ -49,6 +49,25 @@ export function createSebiApp() {
   const jellyfin = new JellyfinClient(getConfig, db);
   const engine = new SebiEngine({ getConfig, db, catalog, indexers, qbit, jellyfin });
   const remoteGate = new RemoteAuthGate(db, getConfig, jellyfin);
+  const callerAuthCache = new Map(); // token -> { userId, isAdmin, ts }
+
+  const resolveCallerUserId = async (req, url, body = null) => {
+    const rawTok = String(req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || '').trim();
+    const rawUser = String(req.headers['x-jellyfin-user'] || url.searchParams.get('userId') || body?.userId || '').trim();
+    if (rawTok) {
+      const cached = callerAuthCache.get(rawTok);
+      if (cached && Date.now() - cached.ts < 60_000) {
+        return cached.userId;
+      }
+      const verified = await jellyfin.verifyUserToken(rawTok, rawUser);
+      if (verified.ok && verified.userId) {
+        const norm = SebiDatabase.normalizeUserId(verified.userId);
+        callerAuthCache.set(rawTok, { userId: norm, isAdmin: verified.isAdmin, ts: Date.now() });
+        return norm;
+      }
+    }
+    return rawUser ? SebiDatabase.normalizeUserId(rawUser) : 'default';
+  };
 
   const resolveRecommendedPublicHost = (req) => {
     const cfg = getConfig();
@@ -89,7 +108,7 @@ export function createSebiApp() {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Jellyfin-Token, X-Jellyfin-User',
       });
       res.end();
       return;
@@ -159,10 +178,11 @@ export function createSebiApp() {
         return;
       }
 
-      // 1c. Resolver ID exacto de reproducción en Jellyfin para un capítulo o película descargada
+      // 1c. Resolver ID exacto de reproducción en Jellyfin para un capítulo o película descargada (aislado en la biblioteca personal del usuario)
       if (req.method === 'POST' && pathname === '/api/play-target') {
-        const { mediaType, itemId, episodeId } = await readJsonBody(req);
-        jellyfin.bootstrapped = false;
+        const body = await readJsonBody(req);
+        const { mediaType, itemId, episodeId } = body;
+        const callerUid = await resolveCallerUserId(req, url, body);
         await jellyfin.ensureBootstrap();
 
         const item = db.getCatalogItemById(Number(itemId));
@@ -172,76 +192,50 @@ export function createSebiApp() {
         }
 
         if (mediaType === 'movie') {
-          let movJfId = item.jellyfin_id || null;
-          if (movJfId) {
-            const verifyMov = await jellyfin.getItemDetails(movJfId);
-            if (!verifyMov || verifyMov.LocationType === 'Virtual') {
-              movJfId = null;
-            }
+          let targetPath = item.file_path;
+          if (callerUid !== 'default' && item.status === 'available' && item.file_path) {
+            targetPath = (await engine.linkMovieForUser(callerUid, item, { notify: false })) || engine.getUserMovieFilePath(callerUid, item);
           }
-          if (!movJfId && item.file_path) {
-            const byPath = await jellyfin.findPlayableItemByPath(item.file_path, { maxWaitMs: 12000 });
+          let movJfId = null;
+          if (targetPath) {
+            const byPath = await jellyfin.findPlayableItemByPath(targetPath, {
+              maxWaitMs: 14000,
+              strictExactPath: callerUid !== 'default',
+            });
             if (byPath?.Id) {
               movJfId = byPath.Id;
-              db.updateMovieDownloadState(item.id, { jellyfinId: movJfId });
             }
           }
-          if (!movJfId) {
+          if (!movJfId && callerUid === 'default') {
             const jf = await jellyfin.findItemByTmdb(item.tmdb_id, 'movie');
-            if (jf?.Id) {
-              movJfId = jf.Id;
-              db.updateMovieDownloadState(item.id, { jellyfinId: movJfId });
-            }
+            if (jf?.Id) movJfId = jf.Id;
           }
           sendJson(res, 200, { jellyfinId: movJfId });
           return;
         }
 
         const ep = db.getEpisodeById(Number(episodeId));
-        let epJfId = ep?.jellyfin_episode_id || null;
-        if (epJfId) {
-          const verifyEp = await jellyfin.getItemDetails(epJfId);
-          if (!verifyEp || verifyEp.LocationType === 'Virtual' || !(verifyEp.MediaSources?.length > 0)) {
-            epJfId = null;
-          }
+        let targetEpPath = ep?.file_path || null;
+        if (callerUid !== 'default' && ep?.status === 'available' && ep.file_path) {
+          targetEpPath =
+            (await engine.linkEpisodeForUser(callerUid, item, ep, { notify: false })) ||
+            engine.getUserEpisodeFilePath(callerUid, item, ep);
         }
 
-        // Primero buscar por la ruta exacta del archivo descargado en disco (/data/media/.../S04E220.mkv)
-        if (!epJfId && ep?.file_path) {
-          const byPath = await jellyfin.findPlayableItemByPath(ep.file_path, { maxWaitMs: 12000 });
+        let epJfId = null;
+        if (targetEpPath) {
+          const byPath = await jellyfin.findPlayableItemByPath(targetEpPath, {
+            maxWaitMs: 14000,
+            strictExactPath: callerUid !== 'default',
+          });
           if (byPath?.Id) {
             epJfId = byPath.Id;
-            db.updateEpisodeState(ep.id, { jellyfinEpisodeId: epJfId });
-          }
-        }
-
-        if (!epJfId) {
-          if (!item.jellyfin_id) {
-            const jf = await jellyfin.findItemByTmdb(item.tmdb_id, 'tv');
-            if (jf?.Id) {
-              db.updateMovieDownloadState(item.id, { jellyfinId: jf.Id });
-              item.jellyfin_id = jf.Id;
-            }
-          }
-          if (item.jellyfin_id && ep) {
-            await jellyfin.refreshItem(item.jellyfin_id);
-            const jfEps = await jellyfin.getSeriesEpisodesInJellyfin(item.jellyfin_id);
-            const match = jfEps.find(
-              (e) =>
-                Number(e.ParentIndexNumber) === Number(ep.season_number) &&
-                Number(e.IndexNumber) === Number(ep.episode_number) &&
-                e.LocationType !== 'Virtual'
-            );
-            if (match?.Id) {
-              epJfId = match.Id;
-              db.updateEpisodeState(ep.id, { jellyfinEpisodeId: epJfId });
-            }
           }
         }
 
         sendJson(res, 200, {
           jellyfinId: epJfId || null,
-          seriesJellyfinId: item.jellyfin_id || null,
+          seriesJellyfinId: null,
         });
         return;
       }
@@ -297,35 +291,50 @@ export function createSebiApp() {
         return;
       }
 
-      // 2b. Perfiles de Preferencias de Idioma y Subtítulos (Anime vs Series/Películas)
+      // 2b. Perfiles de Preferencias de Idioma y Subtítulos por Usuario (Anime vs Series/Películas)
       if (req.method === 'GET' && pathname === '/api/preferences') {
-        sendJson(res, 200, { ok: true, preferences: getPreferences(db) });
+        const callerUid = await resolveCallerUserId(req, url);
+        sendJson(res, 200, { ok: true, preferences: getPreferences(db, callerUid) });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/preferences') {
         const body = await readJsonBody(req);
-        const updated = savePreferences(db, body);
-        logger.user('preferences.saved', 'Preferencias de idioma y calidad actualizadas por el usuario', updated);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const updated = savePreferences(db, body, callerUid);
+        logger.user('preferences.saved', 'Preferencias de idioma y calidad actualizadas por el usuario', {
+          userId: callerUid,
+          ...updated,
+        });
         sendJson(res, 200, { ok: true, preferences: updated });
         return;
       }
 
-      // 3. Descubrimiento y Búsqueda Global dentro de Jellyfin
+      // 3. Descubrimiento y Búsqueda Global dentro de Jellyfin (estado cruzado con el perfil del usuario actual)
       if (req.method === 'GET' && pathname === '/api/discover') {
+        const callerUid = await resolveCallerUserId(req, url);
         const data = await catalog.getDiscoverHome();
-        // Cruzar estado si alguno ya está en biblioteca/descargado
         const localMap = new Map(
           db.listCatalogItems().map((it) => [`${it.media_type}:${it.tmdb_id}`, it])
         );
+        const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
         for (const sec of data.sections || []) {
           sec.items = sec.items.map((card) => {
             const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
+            const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+            const statusForUser =
+              callerUid === 'default'
+                ? loc?.status || null
+                : uIt?.linked
+                  ? 'available'
+                  : loc?.status === 'available'
+                    ? 'cached'
+                    : null;
             return {
               ...card,
               localItemId: loc?.id || null,
-              localStatus: loc?.status || null,
-              jellyfinId: loc?.jellyfin_id || null,
+              localStatus: statusForUser,
+              jellyfinId: null,
             };
           });
         }
@@ -334,37 +343,49 @@ export function createSebiApp() {
       }
 
       if (req.method === 'GET' && pathname === '/api/search') {
+        const callerUid = await resolveCallerUserId(req, url);
         const q = url.searchParams.get('q') || '';
         const items = await catalog.searchCatalog(q);
         const localMap = new Map(
           db.listCatalogItems().map((it) => [`${it.media_type}:${it.tmdb_id}`, it])
         );
+        const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
         sendJson(res, 200, {
           items: items.map((card) => {
             const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
+            const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+            const statusForUser =
+              callerUid === 'default'
+                ? loc?.status || null
+                : uIt?.linked
+                  ? 'available'
+                  : loc?.status === 'available'
+                    ? 'cached'
+                    : null;
             return {
               ...card,
               localItemId: loc?.id || null,
-              localStatus: loc?.status || null,
-              jellyfinId: loc?.jellyfin_id || null,
+              localStatus: statusForUser,
+              jellyfinId: null,
             };
           }),
         });
         return;
       }
 
-      // 4. Ficha completa de Película / Serie / Anime (con estado en tiempo real de cada capítulo)
+      // 4. Ficha completa de Película / Serie / Anime (con estado en tiempo real para el usuario actual)
       const catalogMatch = pathname.match(/^\/api\/catalog\/(movie|tv)\/(\d+)$/);
       if (req.method === 'GET' && catalogMatch) {
+        const callerUid = await resolveCallerUserId(req, url);
         const [, mediaType, tmdbIdStr] = catalogMatch;
         const tmdbId = Number(tmdbIdStr);
         const existing = db.getCatalogItemByTmdb(tmdbId, mediaType);
         if (existing) {
-          const item =
-            Number(existing.catalog_schema_ver || 1) < 4
-              ? await engine.ensureRegistered(mediaType, tmdbId, { forceRefresh: true })
-              : await engine.getRichCatalogItem(existing.id);
-          sendJson(res, 200, { registered: true, item });
+          if (Number(existing.catalog_schema_ver || 1) < 4) {
+            await engine.ensureRegistered(mediaType, tmdbId, { forceRefresh: true });
+          }
+          const item = await engine.getRichCatalogItem(existing.id, { userId: callerUid });
+          sendJson(res, 200, { registered: Boolean(callerUid === 'default' || item?.linkedForUser), item });
           return;
         }
         const remote = await catalog.getFullDetails(mediaType, tmdbId);
@@ -372,7 +393,7 @@ export function createSebiApp() {
           registered: false,
           item: {
             ...remote,
-            languageRule: engine.getProfileRuleLabel(remote.isAnime),
+            languageRule: engine.getProfileRuleLabel(remote.isAnime, callerUid),
             pinned: false,
             status: 'virtual',
             progress: 0,
@@ -387,11 +408,34 @@ export function createSebiApp() {
         return;
       }
 
-      // 5. Registrar serie/anime en la biblioteca nativa de Jellyfin (sin vídeo = sin botón Play)
+      // 5. Registrar serie/anime en la biblioteca personal del usuario actual (sin vídeo = sin botón Play)
       if (req.method === 'POST' && pathname === '/api/library/register') {
-        const { mediaType, tmdbId } = await readJsonBody(req);
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const { mediaType, tmdbId } = body;
         const rich = await engine.ensureRegistered(mediaType, Number(tmdbId));
-        sendJson(res, 200, { ok: true, item: rich });
+        if (callerUid !== 'default' && mediaType === 'tv') {
+          const item = db.getCatalogItemById(rich.id);
+          const userShowDir = engine.getUserItemFolderPath(callerUid, item);
+          const seasons = db.getSeasonsByItem(item.id).map((s) => ({ seasonNumber: s.season_number }));
+          const { writeTvShowSkeleton } = await import('./media.js');
+          writeTvShowSkeleton(userShowDir, {
+            tmdbId: item.tmdb_id,
+            imdbId: item.imdb_id,
+            tvdbId: item.tvdb_id,
+            title: item.title,
+            originalTitle: item.original_title,
+            year: item.year,
+            overview: item.overview,
+            posterUrl: item.poster_url,
+            backdropUrl: item.backdrop_url,
+            seasons,
+          });
+          db.setUserItemState(callerUid, item.id, { linked: true });
+          await jellyfin.notifyMediaUpdated(userShowDir, 'Created');
+          await jellyfin.refreshLibraries();
+        }
+        sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(rich.id, { userId: callerUid }) });
         return;
       }
 
@@ -441,7 +485,8 @@ export function createSebiApp() {
           return;
         }
 
-        const rich = await engine.getRichCatalogItem(item.id);
+        const callerUid = await resolveCallerUserId(req, url);
+        const rich = await engine.getRichCatalogItem(item.id, { userId: callerUid });
         let jfEpisodes = [];
         if (type === 'Series' || type === 'Season') {
           jfEpisodes = await jellyfin.getSeriesEpisodesInJellyfin(jfItem.SeriesId || jfItem.Id);
@@ -467,6 +512,7 @@ export function createSebiApp() {
 
       // 7. Consultar candidatos manuales (Lupa 🔍 multi-idioma cuando allLanguages=1, incluso antes de registrar la serie)
       if (req.method === 'GET' && pathname === '/api/candidates/episode/by-coords') {
+        const callerUid = await resolveCallerUserId(req, url);
         const tmdbId = Number(url.searchParams.get('tmdbId'));
         const seasonNumber = Number(url.searchParams.get('season'));
         const episodeNumber = Number(url.searchParams.get('episode'));
@@ -478,13 +524,14 @@ export function createSebiApp() {
           return;
         }
         const item = db.getCatalogItemById(ep.item_id);
-        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages });
+        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages, userId: callerUid });
         sendJson(res, 200, { episodeId: ep.id, candidates: candidates.slice(0, 120) });
         return;
       }
 
       const epCandMatch = pathname.match(/^\/api\/candidates\/episode\/(\d+)$/);
       if (req.method === 'GET' && epCandMatch) {
+        const callerUid = await resolveCallerUserId(req, url);
         const ep = db.getEpisodeById(Number(epCandMatch[1]));
         if (!ep) {
           sendJson(res, 404, { error: 'Episodio no encontrado' });
@@ -492,17 +539,18 @@ export function createSebiApp() {
         }
         const allLanguages = url.searchParams.get('allLanguages') === '1';
         const item = db.getCatalogItemById(ep.item_id);
-        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages });
+        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages, userId: callerUid });
         sendJson(res, 200, { candidates: candidates.slice(0, 120) });
         return;
       }
 
       const movCandMatch = pathname.match(/^\/api\/candidates\/movie\/(\d+)$/);
       if (req.method === 'GET' && movCandMatch) {
+        const callerUid = await resolveCallerUserId(req, url);
         const allLanguages = url.searchParams.get('allLanguages') === '1';
         const rich = await engine.ensureRegistered('movie', Number(movCandMatch[1]));
         const item = db.getCatalogItemById(rich.id);
-        const candidates = await engine.searchMovieCandidates(item, { allLanguages });
+        const candidates = await engine.searchMovieCandidates(item, { allLanguages, userId: callerUid });
         sendJson(res, 200, { candidates: candidates.slice(0, 120) });
         return;
       }
@@ -510,6 +558,7 @@ export function createSebiApp() {
       // 8. Acciones de Descarga (Capítulo individual, Temporada, Serie completa, OVAs, Película)
       if (req.method === 'POST' && pathname === '/api/download/episode') {
         const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
         let episodeId = body.episodeId ? Number(body.episodeId) : null;
 
         if (!episodeId && body.tmdbId !== undefined) {
@@ -530,110 +579,151 @@ export function createSebiApp() {
         const updatedEp = await engine.requestEpisodeDownload(episodeId, {
           pin: Boolean(body.pin),
           manualCandidate: body.candidate || null,
+          userId: callerUid,
         });
-        sendJson(res, 200, { ok: true, episode: updatedEp, item: await engine.getRichCatalogItem(updatedEp.item_id) });
+        sendJson(res, 200, {
+          ok: true,
+          episode: updatedEp,
+          item: await engine.getRichCatalogItem(updatedEp.item_id, { userId: callerUid }),
+        });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/download/season') {
-        const { tmdbId, itemId, seasonNumber } = await readJsonBody(req);
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const { tmdbId, itemId, seasonNumber } = body;
         let targetItemId = itemId ? Number(itemId) : null;
         if (!targetItemId && tmdbId) {
           const rich = await engine.ensureRegistered('tv', Number(tmdbId));
           targetItemId = rich.id;
         }
-        const rich = await engine.requestSeasonDownload(targetItemId, Number(seasonNumber));
+        const rich = await engine.requestSeasonDownload(targetItemId, Number(seasonNumber), { userId: callerUid });
         sendJson(res, 200, { ok: true, item: rich });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/download/series') {
-        const { tmdbId, itemId, includeSpecials = true } = await readJsonBody(req);
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const { tmdbId, itemId, includeSpecials = true } = body;
         let targetItemId = itemId ? Number(itemId) : null;
         if (!targetItemId && tmdbId) {
           const rich = await engine.ensureRegistered('tv', Number(tmdbId));
           targetItemId = rich.id;
         }
-        const rich = await engine.requestSeriesDownload(targetItemId, { includeSpecials });
+        const rich = await engine.requestSeriesDownload(targetItemId, { includeSpecials, userId: callerUid });
         sendJson(res, 200, { ok: true, item: rich });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/download/movie') {
-        const { tmdbId, pin = false, candidate = null } = await readJsonBody(req);
-        const rich = await engine.requestMovieDownload(Number(tmdbId), { pin, manualCandidate: candidate });
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const { tmdbId, pin = false, candidate = null } = body;
+        const rich = await engine.requestMovieDownload(Number(tmdbId), {
+          pin,
+          manualCandidate: candidate,
+          userId: callerUid,
+        });
         sendJson(res, 200, { ok: true, item: rich });
         return;
       }
 
-      // 9. Fijar / Desfijar (📌 proteger de la limpieza automática de ventana deslizante)
+      // 9. Fijar / Desfijar por perfil de usuario (📌 proteger de la limpieza automática de ventana deslizante)
       if (req.method === 'POST' && pathname === '/api/pin') {
-        const { targetType, id, seasonNumber, pinned } = await readJsonBody(req);
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        const { targetType, id, seasonNumber, pinned } = body;
         if (targetType === 'item') {
-          db.setPinItem(Number(id), Boolean(pinned));
-          sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(Number(id)) });
+          if (callerUid === 'default') db.setPinItem(Number(id), Boolean(pinned));
+          else db.setUserPinItem(callerUid, Number(id), Boolean(pinned));
+          sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(Number(id), { userId: callerUid }) });
           return;
         }
         if (targetType === 'season') {
-          db.setPinSeason(Number(id), Number(seasonNumber), Boolean(pinned));
-          sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(Number(id)) });
+          if (callerUid === 'default') db.setPinSeason(Number(id), Number(seasonNumber), Boolean(pinned));
+          else db.setUserSeasonPinned(callerUid, Number(id), Number(seasonNumber), Boolean(pinned));
+          sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(Number(id), { userId: callerUid }) });
           return;
         }
         if (targetType === 'episode') {
-          db.updateEpisodeState(Number(id), { pinned: Boolean(pinned) });
           const ep = db.getEpisodeById(Number(id));
-          sendJson(res, 200, { ok: true, item: await engine.getRichCatalogItem(ep.item_id) });
+          if (callerUid === 'default') db.updateEpisodeState(Number(id), { pinned: Boolean(pinned) });
+          else if (ep) db.setUserEpisodeState(callerUid, ep.id, ep.item_id, { pinned: Boolean(pinned) });
+          sendJson(res, 200, {
+            ok: true,
+            item: ep ? await engine.getRichCatalogItem(ep.item_id, { userId: callerUid }) : null,
+          });
           return;
         }
       }
 
-      // 10. Desinstalar vídeo manualmente (libera espacio manteniendo ficha en catálogo)
+      // 10. Quitar de mi perfil / Desinstalar vídeo (libera _pool automáticamente si ningún otro usuario lo tiene activo)
       const delEpMatch = pathname.match(/^\/api\/media\/episode\/(\d+)$/);
       if (req.method === 'DELETE' && delEpMatch) {
-        const ep = await engine.deleteEpisodeMedia(Number(delEpMatch[1]));
-        sendJson(res, 200, { ok: true, episode: ep, item: ep ? await engine.getRichCatalogItem(ep.item_id) : null });
+        const callerUid = await resolveCallerUserId(req, url);
+        const ep = await engine.deleteEpisodeMedia(Number(delEpMatch[1]), { userId: callerUid });
+        sendJson(res, 200, {
+          ok: true,
+          episode: ep,
+          item: ep ? await engine.getRichCatalogItem(ep.item_id, { userId: callerUid }) : null,
+        });
         return;
       }
 
       const delMovMatch = pathname.match(/^\/api\/media\/movie\/(\d+)$/);
       if (req.method === 'DELETE' && delMovMatch) {
-        const item = await engine.deleteMovieMedia(Number(delMovMatch[1]));
+        const callerUid = await resolveCallerUserId(req, url);
+        const item = await engine.deleteMovieMedia(Number(delMovMatch[1]), { userId: callerUid });
         sendJson(res, 200, { ok: true, item });
         return;
       }
 
-      // 11. Cola activa de descargas en tiempo real
+      // 11. Cola activa de descargas en tiempo real (filtrada por el usuario que la solicitó)
       if (req.method === 'GET' && pathname === '/api/downloads/active') {
+        const callerUid = await resolveCallerUserId(req, url);
         await engine.syncActiveDownloads();
-        const eps = db.getActiveEpisodeDownloads().map((e) => {
-          const it = db.getCatalogItemById(e.item_id);
-          return {
-            kind: 'episode',
-            id: e.id,
-            itemId: e.item_id,
-            tmdbId: it?.tmdb_id,
-            title: `${it?.title || 'Serie'} — S${String(e.season_number).padStart(2, '0')}E${String(
-              e.episode_number
-            ).padStart(2, '0')}`,
-            subtitle: e.title,
-            status: e.status,
-            statusMessage: e.status_message,
-            progress: e.progress,
-            downloadSpeed: e.download_speed,
-          };
-        });
-        const movies = db.getActiveMovieDownloads().map((m) => ({
-          kind: 'movie',
-          id: m.id,
-          itemId: m.id,
-          tmdbId: m.tmdb_id,
-          title: m.title,
-          subtitle: m.year ? String(m.year) : 'Película',
-          status: m.status,
-          statusMessage: m.status_message,
-          progress: m.progress,
-          downloadSpeed: m.download_speed,
-        }));
+        const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : null;
+        const eps = db
+          .getActiveEpisodeDownloads()
+          .filter((e) => {
+            if (callerUid === 'default') return true;
+            const uEp = db.getUserEpisode(callerUid, e.id);
+            return Boolean(uEp?.wanted);
+          })
+          .map((e) => {
+            const it = db.getCatalogItemById(e.item_id);
+            return {
+              kind: 'episode',
+              id: e.id,
+              itemId: e.item_id,
+              tmdbId: it?.tmdb_id,
+              title: `${it?.title || 'Serie'} — S${String(e.season_number).padStart(2, '0')}E${String(
+                e.episode_number
+              ).padStart(2, '0')}`,
+              subtitle: e.title,
+              status: e.status,
+              statusMessage: e.status_message,
+              progress: e.progress,
+              downloadSpeed: e.download_speed,
+            };
+          });
+        const movies = db
+          .getActiveMovieDownloads()
+          .filter((m) => (callerUid === 'default' ? true : Boolean(userItemsMap?.get(m.id)?.wanted)))
+          .map((m) => ({
+            kind: 'movie',
+            id: m.id,
+            itemId: m.id,
+            tmdbId: m.tmdb_id,
+            title: m.title,
+            subtitle: m.year ? String(m.year) : 'Película',
+            status: m.status,
+            statusMessage: m.status_message,
+            progress: m.progress,
+            downloadSpeed: m.download_speed,
+          }));
         sendJson(res, 200, { active: [...eps, ...movies] });
         return;
       }

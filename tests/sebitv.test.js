@@ -1851,3 +1851,165 @@ test('Guardián Zero-Trust Authentik: devuelve 404 fantasma (0 bytes) a no invit
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por hardlink (0 doble descarga) y ventana [N-1, N, N+1] multi-usuario', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-multiuser-test-'));
+  const mediaRoot = path.join(tmpDir, 'library');
+  const dataDir = path.join(tmpDir, 'config');
+  fs.mkdirSync(mediaRoot, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const db = new SebiDatabase(path.join(dataDir, 'sebitv.sqlite'));
+  db.setSetting('multiUserMigratedV1', '1');
+
+  let activeSessionsMock = [];
+  let qbitDeleteCalls = 0;
+  let indexerSearchCalls = 0;
+
+  const mockJellyfin = {
+    ensureBootstrap: async () => {},
+    notifyMediaUpdated: async () => {},
+    refreshLibraries: async () => {},
+    refreshItem: async () => {},
+    findItemByTmdb: async () => null,
+    getActiveSessions: async () => activeSessionsMock,
+  };
+  const mockQbit = {
+    deleteTorrent: async () => {
+      qbitDeleteCalls++;
+    },
+  };
+  const mockIndexers = {
+    searchNyaa: async () => {
+      indexerSearchCalls++;
+      return [];
+    },
+  };
+
+  const { SebiEngine } = await import('../src/engine.js');
+  const { getPreferences, savePreferences } = await import('../src/preferences.js');
+
+  const engine = new SebiEngine({
+    getConfig: () => ({
+      mediaRoot,
+      jellyfinMediaRoot: '/data/media',
+      downloadsRoot: path.join(tmpDir, 'downloads'),
+      windowBehind: 1,
+      windowAhead: 1,
+      movieRetentionHours: 48,
+      pollIntervalSeconds: 5,
+    }),
+    db,
+    catalog: {},
+    indexers: mockIndexers,
+    qbit: mockQbit,
+    jellyfin: mockJellyfin,
+  });
+
+  try {
+    // 1. Crear Naruto en _pool y simular que Sebilebi tiene descargados los capítulos 1..5 y ya vio el Cap 1
+    const poolShowDir = path.join(mediaRoot, '_pool', 'anime', 'Naruto (2002)');
+    fs.mkdirSync(path.join(poolShowDir, 'Season 01'), { recursive: true });
+    const item = db.upsertCatalogItem({
+      tmdbId: 46260,
+      mediaType: 'tv',
+      isAnime: true,
+      title: 'Naruto',
+      originalTitle: 'NARUTO',
+      year: 2002,
+      folderPath: poolShowDir,
+      searchTitles: ['Naruto'],
+    });
+    db.upsertSeason({ itemId: item.id, seasonNumber: 1, title: 'Temporada 1', episodeCount: 5 });
+
+    const epIds = [];
+    for (let n = 1; n <= 5; n++) {
+      db.upsertEpisode({
+        itemId: item.id,
+        seasonNumber: 1,
+        episodeNumber: n,
+        absNumber: n,
+        isSpecial: false,
+        title: `Capítulo ${n}`,
+      });
+      const epRow = db.getEpisodeByCoords(item.id, 1, n);
+      const poolEpFile = path.join(poolShowDir, 'Season 01', `Naruto - S01E0${n}.mkv`);
+      fs.writeFileSync(poolEpFile, `FAKE_MKV_DATA_EP_${n}`);
+      db.updateEpisodeState(epRow.id, {
+        status: 'available',
+        filePath: poolEpFile,
+        torrentHash: `hash-ep-${n}`,
+      });
+      await engine.linkEpisodeForUser('user-sebilebi', item, db.getEpisodeById(epRow.id), { notify: false });
+      epIds.push(epRow.id);
+    }
+    db.setUserEpisodeState('user-sebilebi', epIds[0], item.id, { watched: true });
+
+    // 2. Otro usuario (iCasen) entra: su carpeta personal está vacía, NO le sale Visto, pero SebiTV detecta que ya está en caché ('cached')
+    const icasenShowDir = engine.getUserItemFolderPath('user-icasen', item);
+    assert.equal(fs.existsSync(icasenShowDir), false);
+
+    const viewForSebi = await engine.getRichCatalogItem(item.id, { userId: 'user-sebilebi' });
+    const viewForIcasenBefore = await engine.getRichCatalogItem(item.id, { userId: 'user-icasen' });
+
+    assert.equal(viewForSebi.episodes[0].status, 'available');
+    assert.equal(viewForSebi.episodes[0].watched, true);
+
+    assert.equal(viewForIcasenBefore.episodes[0].status, 'cached');
+    assert.equal(viewForIcasenBefore.episodes[0].poolAvailable, true);
+    assert.equal(viewForIcasenBefore.episodes[0].linkedForUser, false);
+    assert.equal(viewForIcasenBefore.episodes[0].watched, false);
+
+    // 3. Preferencias independientes por cuenta
+    savePreferences(db, { anime: { videoQuality: '4k' } }, 'user-icasen');
+    assert.equal(getPreferences(db, 'user-icasen').anime.videoQuality, '4k');
+    assert.equal(getPreferences(db, 'user-sebilebi').anime.videoQuality, '1080p');
+
+    // 4. iCasen pulsa Descargar/Activar en el Capítulo 1 -> se enlaza por hardlink en 0 s SIN buscar ni descargar torrents otra vez
+    await engine.requestEpisodeDownload(epIds[0], { userId: 'user-icasen' });
+    assert.equal(indexerSearchCalls, 0);
+
+    const poolEp1Path = db.getEpisodeById(epIds[0]).file_path;
+    const icasenEp1Path = engine.getUserEpisodeFilePath('user-icasen', item, db.getEpisodeById(epIds[0]));
+    assert.equal(fs.existsSync(icasenEp1Path), true);
+    assert.equal(fs.statSync(poolEp1Path).ino, fs.statSync(icasenEp1Path).ino); // Mismo inodo físico (0 MB extra)
+
+    const viewForIcasenAfter = await engine.getRichCatalogItem(item.id, { userId: 'user-icasen' });
+    assert.equal(viewForIcasenAfter.episodes[0].status, 'available');
+    assert.equal(viewForIcasenAfter.episodes[0].watched, false);
+
+    // 5. Ventana deslizante multi-usuario: Sebilebi salta al Capítulo 5 -> desenlaza 1, 2, 3 de Sebilebi,
+    //    BORRA de _pool el 2 y el 3 (nadie los usa), pero CONSERVA en _pool el Capítulo 1 porque iCasen lo tiene activo
+    activeSessionsMock = [
+      {
+        UserId: 'user-sebilebi',
+        UserName: 'Sebilebi',
+        NowPlayingItem: {
+          Type: 'Episode',
+          Path: engine.getUserEpisodeFilePath('user-sebilebi', item, db.getEpisodeById(epIds[4])),
+          ParentIndexNumber: 1,
+          IndexNumber: 5,
+        },
+      },
+    ];
+    await engine.enforceSlidingWindowFromSessions();
+
+    assert.equal(fs.existsSync(engine.getUserEpisodeFilePath('user-sebilebi', item, db.getEpisodeById(epIds[0]))), false);
+    assert.equal(fs.existsSync(icasenEp1Path), true); // iCasen conserva su Cap 1 intacto
+    assert.equal(fs.existsSync(poolEp1Path), true); // _pool conserva Cap 1
+    assert.equal(db.getEpisodeById(epIds[1]).status, 'missing'); // Cap 2 sí se liberó del disco
+    assert.equal(db.getEpisodeById(epIds[2]).status, 'missing'); // Cap 3 sí se liberó del disco
+    assert.equal(qbitDeleteCalls, 2);
+
+    // 6. Cuando iCasen también quita el Cap 1 de su perfil -> 0 usuarios restantes -> ahora sí se libera de _pool y qBittorrent
+    activeSessionsMock = [];
+    await engine.deleteEpisodeMedia(epIds[0], { userId: 'user-icasen' });
+    assert.equal(fs.existsSync(icasenEp1Path), false);
+    assert.equal(fs.existsSync(poolEp1Path), false);
+    assert.equal(db.getEpisodeById(epIds[0]).status, 'missing');
+    assert.equal(qbitDeleteCalls, 3);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

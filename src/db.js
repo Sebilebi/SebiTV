@@ -126,6 +126,41 @@ export class SebiDatabase {
       CREATE INDEX IF NOT EXISTS idx_paired_apps_token ON paired_apps(token_hash);
       CREATE INDEX IF NOT EXISTS idx_paired_apps_user ON paired_apps(jf_user_id);
       CREATE INDEX IF NOT EXISTS idx_paired_apps_ak ON paired_apps(authentik_sub);
+
+      CREATE TABLE IF NOT EXISTS user_items (
+        user_id TEXT NOT NULL,
+        item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+        linked INTEGER NOT NULL DEFAULT 0,
+        wanted INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        watched_at TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, item_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_seasons (
+        user_id TEXT NOT NULL,
+        item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+        season_number INTEGER NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, item_id, season_number)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_episodes (
+        user_id TEXT NOT NULL,
+        episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+        item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
+        linked INTEGER NOT NULL DEFAULT 0,
+        wanted INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        watched INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (user_id, episode_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_user_episodes_ep ON user_episodes(episode_id);
+      CREATE INDEX IF NOT EXISTS idx_user_episodes_user_item ON user_episodes(user_id, item_id);
+      CREATE INDEX IF NOT EXISTS idx_user_items_item ON user_items(item_id);
     `);
 
     // Migraciones suaves para bases de datos existentes
@@ -580,6 +615,206 @@ export class SebiDatabase {
   countPairedApps() {
     const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM paired_apps').get();
     return row?.cnt || 0;
+  }
+
+  static normalizeUserId(userId) {
+    const clean = String(userId || '')
+      .replace(/-/g, '')
+      .trim()
+      .toLowerCase();
+    return clean || 'default';
+  }
+
+  getUserItem(userId, itemId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    return (
+      this.db
+        .prepare('SELECT * FROM user_items WHERE user_id = ? AND item_id = ?')
+        .get(uid, Number(itemId)) || null
+    );
+  }
+
+  getUserItemsMap(userId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const rows = this.db.prepare('SELECT * FROM user_items WHERE user_id = ?').all(uid);
+    return new Map(rows.map((r) => [r.item_id, r]));
+  }
+
+  setUserItemState(userId, itemId, patch = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const existing = this.getUserItem(uid, itemId);
+    const linked = patch.linked !== undefined ? (patch.linked ? 1 : 0) : existing?.linked ?? 0;
+    const wanted = patch.wanted !== undefined ? (patch.wanted ? 1 : 0) : existing?.wanted ?? 0;
+    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing?.pinned ?? 0;
+    const watchedAt = patch.watchedAt !== undefined ? patch.watchedAt : existing?.watched_at ?? null;
+    this.db
+      .prepare(
+        `INSERT INTO user_items (user_id, item_id, linked, wanted, pinned, watched_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(user_id, item_id) DO UPDATE SET
+           linked = excluded.linked,
+           wanted = excluded.wanted,
+           pinned = excluded.pinned,
+           watched_at = excluded.watched_at,
+           updated_at = datetime('now')`
+      )
+      .run(uid, Number(itemId), linked, wanted, pinned, watchedAt);
+  }
+
+  getUserSeasonsMap(userId, itemId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const rows = this.db
+      .prepare('SELECT * FROM user_seasons WHERE user_id = ? AND item_id = ?')
+      .all(uid, Number(itemId));
+    return new Map(rows.map((r) => [r.season_number, r]));
+  }
+
+  setUserSeasonPinned(userId, itemId, seasonNumber, pinned) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const val = pinned ? 1 : 0;
+    this.db
+      .prepare(
+        `INSERT INTO user_seasons (user_id, item_id, season_number, pinned)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, item_id, season_number) DO UPDATE SET pinned = excluded.pinned`
+      )
+      .run(uid, Number(itemId), Number(seasonNumber), val);
+    const eps = this.getEpisodesByItem(Number(itemId)).filter((e) => e.season_number === Number(seasonNumber));
+    for (const ep of eps) {
+      this.setUserEpisodeState(uid, ep.id, Number(itemId), { pinned: Boolean(val) });
+    }
+  }
+
+  setUserPinItem(userId, itemId, pinned) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const val = Boolean(pinned);
+    this.setUserItemState(uid, Number(itemId), { pinned: val });
+    const seasons = this.getSeasonsByItem(Number(itemId));
+    for (const s of seasons) {
+      this.setUserSeasonPinned(uid, Number(itemId), s.season_number, val);
+    }
+  }
+
+  getUserEpisode(userId, episodeId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    return (
+      this.db
+        .prepare('SELECT * FROM user_episodes WHERE user_id = ? AND episode_id = ?')
+        .get(uid, Number(episodeId)) || null
+    );
+  }
+
+  getUserEpisodesMap(userId, itemId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const rows = this.db
+      .prepare('SELECT * FROM user_episodes WHERE user_id = ? AND item_id = ?')
+      .all(uid, Number(itemId));
+    return new Map(rows.map((r) => [r.episode_id, r]));
+  }
+
+  setUserEpisodeState(userId, episodeId, itemId, patch = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const existing = this.getUserEpisode(uid, episodeId);
+    const linked = patch.linked !== undefined ? (patch.linked ? 1 : 0) : existing?.linked ?? 0;
+    const wanted = patch.wanted !== undefined ? (patch.wanted ? 1 : 0) : existing?.wanted ?? 0;
+    const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing?.pinned ?? 0;
+    const watched = patch.watched !== undefined ? (patch.watched ? 1 : 0) : existing?.watched ?? 0;
+    this.db
+      .prepare(
+        `INSERT INTO user_episodes (user_id, episode_id, item_id, linked, wanted, pinned, watched, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(user_id, episode_id) DO UPDATE SET
+           linked = excluded.linked,
+           wanted = excluded.wanted,
+           pinned = excluded.pinned,
+           watched = excluded.watched,
+           updated_at = datetime('now')`
+      )
+      .run(uid, Number(episodeId), Number(itemId), linked, wanted, pinned, watched);
+  }
+
+  isEpisodePinnedForUser(userId, episodeRow) {
+    if (!episodeRow) return false;
+    const uid = SebiDatabase.normalizeUserId(userId);
+    if (uid === 'default') return this.isEpisodeEffectivelyPinned(episodeRow);
+    const uEp = this.getUserEpisode(uid, episodeRow.id);
+    if (uEp?.pinned) return true;
+    const uIt = this.getUserItem(uid, episodeRow.item_id);
+    if (uIt?.pinned) return true;
+    const uSea = this.db
+      .prepare('SELECT pinned FROM user_seasons WHERE user_id = ? AND item_id = ? AND season_number = ?')
+      .get(uid, episodeRow.item_id, episodeRow.season_number);
+    return Boolean(uSea?.pinned);
+  }
+
+  getUsersClaimingEpisode(episodeId) {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT user_id FROM user_episodes
+         WHERE episode_id = ? AND (wanted = 1 OR linked = 1 OR pinned = 1)`
+      )
+      .all(Number(episodeId));
+    return rows.map((r) => r.user_id);
+  }
+
+  getUsersClaimingItem(itemId) {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT user_id FROM user_items
+         WHERE item_id = ? AND (wanted = 1 OR linked = 1 OR pinned = 1)`
+      )
+      .all(Number(itemId));
+    return rows.map((r) => r.user_id);
+  }
+
+  hasAnyActiveUserClaimOnEpisode(episodeId) {
+    const ep = this.getEpisodeById(Number(episodeId));
+    if (!ep) return false;
+    const direct = this.db
+      .prepare(
+        `SELECT 1 FROM user_episodes
+         WHERE episode_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1 OR pinned = 1)
+         LIMIT 1`
+      )
+      .get(ep.id);
+    if (direct) return true;
+    const seaPin = this.db
+      .prepare(
+        `SELECT 1 FROM user_seasons
+         WHERE item_id = ? AND season_number = ? AND user_id != 'default' AND pinned = 1
+         LIMIT 1`
+      )
+      .get(ep.item_id, ep.season_number);
+    if (seaPin) return true;
+    const itPin = this.db
+      .prepare(`SELECT 1 FROM user_items WHERE item_id = ? AND user_id != 'default' AND pinned = 1 LIMIT 1`)
+      .get(ep.item_id);
+    return Boolean(itPin);
+  }
+
+  hasAnyActiveUserClaimOnMovie(itemId) {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM user_items
+         WHERE item_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1 OR pinned = 1)
+         LIMIT 1`
+      )
+      .get(Number(itemId));
+    return Boolean(row);
+  }
+
+  countUserLinkedEpisodesForItem(userId, itemId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM user_episodes WHERE user_id = ? AND item_id = ? AND linked = 1')
+      .get(uid, Number(itemId));
+    return row?.cnt || 0;
+  }
+
+  listUserLinkedMovies(itemId) {
+    return this.db
+      .prepare("SELECT * FROM user_items WHERE item_id = ? AND user_id != 'default' AND linked = 1")
+      .all(Number(itemId));
   }
 
   close() {

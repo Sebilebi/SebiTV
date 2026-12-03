@@ -1,13 +1,65 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 export class JellyfinClient {
   constructor(getConfig, db) {
     this.getConfig = getConfig;
     this.db = db;
     this.bootstrapped = false;
+    this.provisionedUserIds = new Set();
+  }
+
+  static normalizeId(id = '') {
+    return String(id || '')
+      .replace(/-/g, '')
+      .trim()
+      .toLowerCase();
   }
 
   #authHeader(token = null) {
     const base = 'MediaBrowser Client="SebiTV", Device="SebiTV-Engine", DeviceId="sebitv-docker-engine", Version="1.0.0"';
     return token ? `${base}, Token="${token}"` : base;
+  }
+
+  async #ensureServerApiKey(adminToken) {
+    if (!adminToken) return null;
+    const existingKey = this.db.getSetting('jellyfinServerApiKey');
+    if (existingKey) return existingKey;
+    try {
+      const cfg = this.getConfig();
+      const headers = {
+        Accept: 'application/json',
+        Authorization: this.#authHeader(adminToken),
+        'X-Emby-Authorization': this.#authHeader(adminToken),
+        'X-Emby-Token': adminToken,
+      };
+      let res = await fetch(`${cfg.jellyfinUrl}/Auth/Keys`, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!res.ok) return null;
+      let data = await res.json().catch(() => null);
+      let found = (data?.Items || []).find((k) => k.AppName === 'SebiTV-Engine' && k.AccessToken);
+      if (!found) {
+        const createRes = await fetch(`${cfg.jellyfinUrl}/Auth/Keys?app=SebiTV-Engine`, {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        });
+        if (createRes.ok) {
+          res = await fetch(`${cfg.jellyfinUrl}/Auth/Keys`, { headers, signal: AbortSignal.timeout(6000) });
+          data = res.ok ? await res.json().catch(() => null) : null;
+          found = (data?.Items || []).find((k) => k.AppName === 'SebiTV-Engine' && k.AccessToken);
+        }
+      }
+      if (found?.AccessToken) {
+        this.db.setSetting('jellyfinServerApiKey', found.AccessToken);
+        return found.AccessToken;
+      }
+    } catch {
+      // Ignorar en entornos mock de test sin /Auth/Keys
+    }
+    return null;
   }
 
   async saveBrowserToken(accessToken, userId = '') {
@@ -23,6 +75,8 @@ export class JellyfinClient {
 
       // Verificar identidad y si la sesión del navegador pertenece a un Administrador de Jellyfin
       let isAdmin = null;
+      let resolvedUserId = JellyfinClient.normalizeId(userId);
+      let resolvedUserName = '';
       const userEndpoint = userId ? `/Users/${encodeURIComponent(userId)}` : '/Users/Me';
       const userRes = await fetch(`${cfg.jellyfinUrl}${userEndpoint}`, {
         headers,
@@ -32,6 +86,8 @@ export class JellyfinClient {
       if (userRes?.ok) {
         const userObj = await userRes.json().catch(() => null);
         isAdmin = Boolean(userObj?.Policy?.IsAdministrator);
+        if (userObj?.Id) resolvedUserId = JellyfinClient.normalizeId(userObj.Id);
+        resolvedUserName = userObj?.Name || '';
       } else {
         const verifyRes = await fetch(`${cfg.jellyfinUrl}/System/Info`, {
           headers,
@@ -44,11 +100,15 @@ export class JellyfinClient {
       // Solo sobrescribir el token maestro del motor si el usuario es Administrador (nunca con cuentas de amigos)
       if (isAdmin) {
         this.db.setSetting('jellyfinAccessToken', accessToken);
-        if (userId) this.db.setSetting('jellyfinUserId', userId);
+        if (resolvedUserId) this.db.setSetting('jellyfinUserId', resolvedUserId);
+        await this.#ensureServerApiKey(accessToken);
+        this.bootstrapped = false;
+        await this.ensureBootstrap();
+      } else if (resolvedUserId && !this.provisionedUserIds.has(resolvedUserId)) {
         this.bootstrapped = false;
         await this.ensureBootstrap();
       }
-      return { ok: true, isAdmin };
+      return { ok: true, isAdmin, userId: resolvedUserId, userName: resolvedUserName };
     } catch {
       return { ok: false, isAdmin: false };
     }
@@ -57,6 +117,8 @@ export class JellyfinClient {
   async getToken() {
     const cfg = this.getConfig();
     if (cfg.jellyfinApiKey) return cfg.jellyfinApiKey;
+    const serverKey = this.db.getSetting('jellyfinServerApiKey');
+    if (serverKey) return serverKey;
     const saved = this.db.getSetting('jellyfinAccessToken');
     if (saved) return saved;
     return this.authenticateByPassword();
@@ -156,101 +218,193 @@ export class JellyfinClient {
     }
   }
 
+  async getUsers() {
+    try {
+      return (await this.#request('/Users')) || [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getUserPlayedOrResumedItems(rawUserId) {
+    if (!rawUserId) return [];
+    try {
+      const qs = new URLSearchParams({
+        Recursive: 'true',
+        IncludeItemTypes: 'Movie,Episode,Series',
+        Fields: 'ProviderIds,Path,UserData',
+      });
+      const data = await this.#request(`/Users/${encodeURIComponent(rawUserId)}/Items?${qs.toString()}`);
+      return (data?.Items || []).filter(
+        (it) => it.UserData?.Played || (it.UserData?.PlaybackPositionTicks || 0) > 0 || (it.UserData?.PlayCount || 0) > 0
+      );
+    } catch {
+      return [];
+    }
+  }
+
   /**
-   * Configura automáticamente en Jellyfin:
-   * 1. Las 3 bibliotecas (Películas, Series, Anime) con metadatos en Español (ES)
-   *    y "Missing Episode Fetcher" activado para mostrar capítulos sin botón Play cuando no hay archivo.
-   * 2. "DisplayMissingEpisodes = true" en todos los perfiles de usuario.
+   * Configura automáticamente en Jellyfin bibliotecas aisladas por usuario:
+   * - Cada cuenta dispone de sus propias 3 carpetas en `/data/media/users/<uid>/{movies,series,anime}`
+   *   asignadas exclusivamente mediante `UserPolicy.EnableAllFolders = false` + `EnabledFolders`,
+   *   mientras los archivos pesados viven una sola vez en `/data/library/_pool/...` enlazados por hardlink (0 MB extra).
    */
   async ensureBootstrap() {
     if (this.bootstrapped) return;
+    const savedAdminTok = this.db.getSetting('jellyfinAccessToken');
+    if (savedAdminTok && !this.db.getSetting('jellyfinServerApiKey')) {
+      await this.#ensureServerApiKey(savedAdminTok);
+    }
     const token = await this.getToken();
     if (!token) return;
 
+    if (this.db.getSetting('multiUserMigratedV1') !== '1') {
+      return;
+    }
+
     const cfg = this.getConfig();
     try {
-      const virtualFolders = (await this.#request('/Library/VirtualFolders')) || [];
-      const existingPaths = new Set();
+      const users = (await this.#request('/Users')) || [];
+      if (users.length === 0) {
+        this.bootstrapped = true;
+        return;
+      }
+
+      const primaryAdmin =
+        users.find((u) => String(u.Name || '').toLowerCase() === 'sebilebi') ||
+        users.find((u) => u.Policy?.IsAdministrator) ||
+        users[0];
+      const primaryAdminUid = JellyfinClient.normalizeId(primaryAdmin?.Id);
+      if (primaryAdminUid) {
+        this.db.setSetting('primaryAdminUserId', primaryAdminUid);
+      }
+
+      let virtualFolders = (await this.#request('/Library/VirtualFolders')) || [];
+      const legacyGlobalRoots = new Set([
+        `${cfg.jellyfinMediaRoot}/movies`,
+        `${cfg.jellyfinMediaRoot}/series`,
+        `${cfg.jellyfinMediaRoot}/anime`,
+      ]);
+
+      let removedLegacy = false;
       for (const vf of virtualFolders) {
         const locs = vf.Locations || [];
-        if (locs.length === 0 && ['Películas', 'Series', 'Anime'].includes(vf.Name)) {
-          // Limpiar librería vacía si se creó sin ruta anteriormente
+        const isLegacyRoot = locs.some((l) => legacyGlobalRoots.has(l));
+        const isEmptyDefault = locs.length === 0 && ['Películas', 'Series', 'Anime'].includes(vf.Name);
+        if (isLegacyRoot || isEmptyDefault) {
           await this.#request(`/Library/VirtualFolders?name=${encodeURIComponent(vf.Name)}&refreshLibrary=false`, {
             method: 'DELETE',
           }).catch(() => {});
-          continue;
+          removedLegacy = true;
         }
-        for (const loc of locs) existingPaths.add(loc);
+      }
+      if (removedLegacy) {
+        virtualFolders = (await this.#request('/Library/VirtualFolders')) || [];
       }
 
-      const desiredLibraries = [
-        {
-          name: 'Películas',
-          collectionType: 'movies',
-          folderPath: `${cfg.jellyfinMediaRoot}/movies`,
-          isTv: false,
-        },
-        {
-          name: 'Series',
-          collectionType: 'tvshows',
-          folderPath: `${cfg.jellyfinMediaRoot}/series`,
-          isTv: true,
-        },
-        {
-          name: 'Anime',
-          collectionType: 'tvshows',
-          folderPath: `${cfg.jellyfinMediaRoot}/anime`,
-          isTv: true,
-        },
-      ];
+      const existingPaths = new Set();
+      for (const vf of virtualFolders) {
+        for (const loc of vf.Locations || []) existingPaths.add(loc);
+      }
 
       let createdAny = false;
-      for (const lib of desiredLibraries) {
-        if (existingPaths.has(lib.folderPath)) continue;
+      for (const u of users) {
+        const uid = JellyfinClient.normalizeId(u.Id);
+        if (!uid) continue;
+        const cleanUserName = String(u.Name || uid.slice(0, 6)).replace(/[<>:"/\\|?*]/g, '').trim();
+        const isPrimary = uid === primaryAdminUid;
+        const suffix = isPrimary ? '' : ` · ${cleanUserName}`;
 
-        const libraryOptions = {
-          EnableRealtimeMonitor: true,
-          PreferredMetadataLanguage: 'es',
-          MetadataCountryCode: 'ES',
-          SaveLocalMetadata: false,
-          TypeOptions: lib.isTv
-            ? [
-                {
-                  Type: 'Series',
-                  MetadataFetchers: ['TheMovieDb', 'The Open Movie Database', 'Missing Episode Fetcher'],
-                  MetadataFetcherOrder: ['TheMovieDb', 'The Open Movie Database', 'Missing Episode Fetcher'],
-                },
-              ]
-            : [],
-        };
+        for (const sub of ['movies', 'series', 'anime']) {
+          fs.mkdirSync(path.join(cfg.mediaRoot, 'users', uid, sub), { recursive: true });
+        }
 
-        // En Jellyfin 12.x `paths` DEBE viajar como query parameter en POST /Library/VirtualFolders
-        const qs = new URLSearchParams({
-          name: lib.name,
-          collectionType: lib.collectionType,
-          paths: lib.folderPath,
-          refreshLibrary: 'true',
-        });
-
-        await this.#request(`/Library/VirtualFolders?${qs.toString()}`, {
-          method: 'POST',
-          json: {
-            LibraryOptions: libraryOptions,
+        const userLibs = [
+          {
+            name: `Películas${suffix}`,
+            collectionType: 'movies',
+            folderPath: `${cfg.jellyfinMediaRoot}/users/${uid}/movies`,
+            isTv: false,
           },
-        });
-        createdAny = true;
-        console.log(`[SebiTV] Biblioteca Jellyfin creada automáticamente: ${lib.name} (${lib.folderPath})`);
+          {
+            name: `Series${suffix}`,
+            collectionType: 'tvshows',
+            folderPath: `${cfg.jellyfinMediaRoot}/users/${uid}/series`,
+            isTv: true,
+          },
+          {
+            name: `Anime${suffix}`,
+            collectionType: 'tvshows',
+            folderPath: `${cfg.jellyfinMediaRoot}/users/${uid}/anime`,
+            isTv: true,
+          },
+        ];
+
+        for (const lib of userLibs) {
+          if (existingPaths.has(lib.folderPath)) continue;
+
+          const libraryOptions = {
+            EnableRealtimeMonitor: true,
+            PreferredMetadataLanguage: 'es',
+            MetadataCountryCode: 'ES',
+            SaveLocalMetadata: false,
+            TypeOptions: lib.isTv
+              ? [
+                  {
+                    Type: 'Series',
+                    MetadataFetchers: ['TheMovieDb', 'The Open Movie Database', 'Missing Episode Fetcher'],
+                    MetadataFetcherOrder: ['TheMovieDb', 'The Open Movie Database', 'Missing Episode Fetcher'],
+                  },
+                ]
+              : [],
+          };
+
+          const qs = new URLSearchParams({
+            name: lib.name,
+            collectionType: lib.collectionType,
+            paths: lib.folderPath,
+            refreshLibrary: 'false',
+          });
+
+          await this.#request(`/Library/VirtualFolders?${qs.toString()}`, {
+            method: 'POST',
+            json: { LibraryOptions: libraryOptions },
+          });
+          existingPaths.add(lib.folderPath);
+          createdAny = true;
+          console.log(`[SebiTV] Biblioteca personal creada para ${cleanUserName}: ${lib.name} (${lib.folderPath})`);
+        }
       }
 
       if (createdAny) {
-        await this.refreshLibraries();
+        virtualFolders = (await this.#request('/Library/VirtualFolders')) || [];
       }
 
-      // Activar DisplayMissingEpisodes=true en todos los usuarios para que vean los capítulos virtuales sin botón Play
-      const users = (await this.#request('/Users')) || [];
       for (const u of users) {
+        const uid = JellyfinClient.normalizeId(u.Id);
+        if (!uid) continue;
+        const userPrefix = `${cfg.jellyfinMediaRoot}/users/${uid}/`;
+        const allowedFolderIds = virtualFolders
+          .filter((vf) => vf.ItemId && (vf.Locations || []).some((loc) => loc.startsWith(userPrefix)))
+          .map((vf) => vf.ItemId);
+
+        if (allowedFolderIds.length > 0) {
+          const curEnabled = (u.Policy?.EnabledFolders || []).map((x) => JellyfinClient.normalizeId(x)).sort().join(',');
+          const nextEnabled = allowedFolderIds.map((x) => JellyfinClient.normalizeId(x)).sort().join(',');
+          if (u.Policy?.EnableAllFolders !== false || curEnabled !== nextEnabled) {
+            await this.#request(`/Users/${encodeURIComponent(u.Id)}/Policy`, {
+              method: 'POST',
+              json: {
+                ...(u.Policy || {}),
+                EnableAllFolders: false,
+                EnabledFolders: allowedFolderIds,
+              },
+            });
+          }
+        }
+
         if (!u.Configuration?.DisplayMissingEpisodes) {
-          await this.#request(`/Users/${u.Id}/Configuration`, {
+          await this.#request(`/Users/${encodeURIComponent(u.Id)}/Configuration`, {
             method: 'POST',
             json: {
               ...(u.Configuration || {}),
@@ -260,11 +414,17 @@ export class JellyfinClient {
             },
           });
         }
+
+        this.provisionedUserIds.add(uid);
+      }
+
+      if (createdAny || removedLegacy) {
+        await this.refreshLibraries();
       }
 
       this.bootstrapped = true;
     } catch (err) {
-      console.warn(`[SebiTV] Aviso en autoconfiguración de Jellyfin: ${err.message}`);
+      console.warn(`[SebiTV] Aviso en autoconfiguración multi-usuario de Jellyfin: ${err.message}`);
     }
   }
 
@@ -384,9 +544,10 @@ export class JellyfinClient {
    * Busca en Jellyfin el elemento exacto por ruta de archivo físico (/data/media/.../S04E220.mkv),
    * independientemente de cómo numere Jellyfin las temporadas, esperando si está escaneando.
    */
-  async findPlayableItemByPath(localFilePath, { maxWaitMs = 12000 } = {}) {
+  async findPlayableItemByPath(localFilePath, { maxWaitMs = 14000, strictExactPath = false } = {}) {
     if (!localFilePath) return null;
     const expectedJfPath = this.toJellyfinPath(localFilePath).replace(/\\/g, '/');
+    const mustBeExact = strictExactPath || expectedJfPath.includes('/users/');
     const fileName = expectedJfPath.split('/').pop();
     const deadline = Date.now() + maxWaitMs;
     let triggeredScan = false;
@@ -402,7 +563,9 @@ export class JellyfinClient {
         const items = data?.Items || [];
         const exact =
           items.find((it) => it.Path && it.Path.replace(/\\/g, '/') === expectedJfPath) ||
-          items.find((it) => it.Path && fileName && it.Path.replace(/\\/g, '/').endsWith(`/${fileName}`));
+          (!mustBeExact
+            ? items.find((it) => it.Path && fileName && it.Path.replace(/\\/g, '/').endsWith(`/${fileName}`))
+            : null);
         if (exact?.Id) {
           return exact;
         }

@@ -40,8 +40,17 @@ function normalizeProfile(defaults, raw = {}) {
   return merged;
 }
 
-export function getPreferences(db) {
-  const raw = db?.getSetting?.('languagePreferences');
+function normalizePrefUserId(userId) {
+  const clean = String(userId || '')
+    .replace(/-/g, '')
+    .trim()
+    .toLowerCase();
+  return clean && clean !== 'default' ? clean : null;
+}
+
+export function getPreferences(db, userId = null) {
+  const uid = normalizePrefUserId(userId);
+  const raw = (uid ? db?.getSetting?.(`languagePreferences:${uid}`) : null) || db?.getSetting?.('languagePreferences');
   if (!raw) return structuredClone(DEFAULT_PREFERENCES);
   try {
     const parsed = JSON.parse(raw);
@@ -54,13 +63,18 @@ export function getPreferences(db) {
   }
 }
 
-export function savePreferences(db, incoming = {}) {
-  const current = getPreferences(db);
+export function savePreferences(db, incoming = {}, userId = null) {
+  const uid = normalizePrefUserId(userId);
+  const current = getPreferences(db, uid);
   const next = {
     anime: normalizeProfile(current.anime, incoming.anime),
     regular: normalizeProfile(current.regular, incoming.regular),
   };
-  db.setSetting('languagePreferences', JSON.stringify(next));
+  if (uid) {
+    db.setSetting(`languagePreferences:${uid}`, JSON.stringify(next));
+  } else {
+    db.setSetting('languagePreferences', JSON.stringify(next));
+  }
   return next;
 }
 
