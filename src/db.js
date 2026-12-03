@@ -484,13 +484,21 @@ export class SebiDatabase {
 
   getActiveEpisodeDownloads() {
     return this.db
-      .prepare("SELECT * FROM episodes WHERE status IN ('searching', 'downloading', 'processing')")
+      .prepare(
+        `SELECT * FROM episodes
+         WHERE status IN ('searching', 'downloading', 'processing', 'queued', 'paused')
+         ORDER BY item_id ASC, season_number ASC, episode_number ASC`
+      )
       .all();
   }
 
   getActiveMovieDownloads() {
     return this.db
-      .prepare("SELECT * FROM catalog_items WHERE media_type = 'movie' AND status IN ('searching', 'downloading', 'processing')")
+      .prepare(
+        `SELECT * FROM catalog_items
+         WHERE media_type = 'movie' AND status IN ('searching', 'downloading', 'processing', 'queued', 'paused')
+         ORDER BY updated_at DESC`
+      )
       .all();
   }
 
@@ -499,10 +507,45 @@ export class SebiDatabase {
       .prepare(
         `SELECT COUNT(*) AS cnt FROM episodes
          WHERE torrent_hash = ? AND id != ?
-           AND status IN ('downloading', 'processing', 'available')`
+           AND status IN ('downloading', 'processing', 'paused', 'available')`
       )
       .get(torrentHash, excludeEpisodeId);
     return row?.cnt || 0;
+  }
+
+  countOtherActiveDownloadsUsingHash(torrentHash, excludeEpisodeId = -1) {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM episodes
+         WHERE torrent_hash = ? AND id != ?
+           AND status IN ('downloading', 'processing', 'paused')`
+      )
+      .get(torrentHash, excludeEpisodeId);
+    return row?.cnt || 0;
+  }
+
+  hasOtherUserWantingEpisode(episodeId, excludeUserId) {
+    const uid = SebiDatabase.normalizeUserId(excludeUserId);
+    const row = this.db
+      .prepare(
+        `SELECT user_id FROM user_episodes
+         WHERE episode_id = ? AND user_id != ? AND user_id != 'default' AND wanted = 1
+         LIMIT 1`
+      )
+      .get(Number(episodeId), uid);
+    return row?.user_id || null;
+  }
+
+  hasOtherUserWantingMovie(itemId, excludeUserId) {
+    const uid = SebiDatabase.normalizeUserId(excludeUserId);
+    const row = this.db
+      .prepare(
+        `SELECT user_id FROM user_items
+         WHERE item_id = ? AND user_id != ? AND user_id != 'default' AND wanted = 1
+         LIMIT 1`
+      )
+      .get(Number(itemId), uid);
+    return row?.user_id || null;
   }
 
   upsertPairedApp({

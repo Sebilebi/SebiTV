@@ -700,6 +700,8 @@ export function createSebiApp() {
               kind: 'episode',
               id: e.id,
               itemId: e.item_id,
+              seasonNumber: e.season_number,
+              episodeNumber: e.episode_number,
               tmdbId: it?.tmdb_id,
               title: `${it?.title || 'Serie'} — S${String(e.season_number).padStart(2, '0')}E${String(
                 e.episode_number
@@ -727,6 +729,103 @@ export function createSebiApp() {
             downloadSpeed: m.download_speed,
           }));
         sendJson(res, 200, { active: [...eps, ...movies] });
+        return;
+      }
+
+      // 11a. Pausar, Reanudar o Cancelar descargas en curso / en cola (individual o todas a la vez)
+      if (req.method === 'POST' && pathname === '/api/downloads/pause') {
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        if (body.all) {
+          const out = await engine.pauseAllDownloads({
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+          });
+          logger.user('downloads.pause_all', `Descargas pausadas (${out.pausedCount})`, {
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+            pausedCount: out.pausedCount,
+          });
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        const out = await engine.pauseDownload({
+          kind: body.kind,
+          id: Number(body.id),
+          userId: callerUid,
+        });
+        logger.user('downloads.pause_one', `Descarga pausada (${body.kind} #${body.id})`, {
+          userId: callerUid,
+          kind: body.kind,
+          id: Number(body.id),
+        });
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/downloads/resume') {
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        if (body.all) {
+          const out = await engine.resumeAllDownloads({
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+          });
+          logger.user('downloads.resume_all', `Descargas reanudadas (${out.resumedCount})`, {
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+            resumedCount: out.resumedCount,
+          });
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        const out = await engine.resumeDownload({
+          kind: body.kind,
+          id: Number(body.id),
+          userId: callerUid,
+        });
+        logger.user('downloads.resume_one', `Descarga reanudada (${body.kind} #${body.id})`, {
+          userId: callerUid,
+          kind: body.kind,
+          id: Number(body.id),
+        });
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/downloads/cancel') {
+        const body = await readJsonBody(req);
+        const callerUid = await resolveCallerUserId(req, url, body);
+        if (body.all) {
+          const out = await engine.cancelAllDownloads({
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+          });
+          logger.user('downloads.cancel_all', `Descargas canceladas (${out.cancelledCount})`, {
+            userId: callerUid,
+            itemId: body.itemId ?? null,
+            seasonNumber: body.seasonNumber ?? null,
+            cancelledCount: out.cancelledCount,
+          });
+          sendJson(res, 200, { ok: true, ...out });
+          return;
+        }
+        const out = await engine.cancelDownload({
+          kind: body.kind,
+          id: Number(body.id),
+          userId: callerUid,
+        });
+        logger.user('downloads.cancel_one', `Descarga cancelada (${body.kind} #${body.id})`, {
+          userId: callerUid,
+          kind: body.kind,
+          id: Number(body.id),
+        });
+        sendJson(res, 200, { ok: true, ...out });
         return;
       }
 

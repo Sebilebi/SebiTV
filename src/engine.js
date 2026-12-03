@@ -103,6 +103,7 @@ export class SebiEngine {
     this.noAltSlowKeys = new Set();
     this.episodeInitiatingUser = new Map(); // episodeId -> userId
     this.movieInitiatingUser = new Map(); // itemId -> userId
+    this.queueDrainRunning = false;
   }
 
   start() {
@@ -132,6 +133,7 @@ export class SebiEngine {
   async tick() {
     await this.#migrateLegacySharedLibraryIfNeeded();
     await this.jellyfin.ensureBootstrap();
+    this.#drainQueuedEpisodes();
     await this.syncActiveDownloads();
     await this.enforceSlidingWindowFromSessions();
     await this.cleanupExpiredMovies();
@@ -562,7 +564,11 @@ export class SebiEngine {
         effectiveItemStatus = movieLinkedForUser ? 'available' : 'cached';
       } else if (
         !isDefaultUser &&
-        (item.status === 'downloading' || item.status === 'searching' || item.status === 'processing') &&
+        (item.status === 'downloading' ||
+          item.status === 'searching' ||
+          item.status === 'processing' ||
+          item.status === 'queued' ||
+          item.status === 'paused') &&
         !userItem?.wanted
       ) {
         effectiveItemStatus = 'virtual';
@@ -592,7 +598,11 @@ export class SebiEngine {
           effEpStatus = epLinked ? 'available' : 'cached';
         } else if (
           !isDefaultUser &&
-          (e.status === 'downloading' || e.status === 'searching' || e.status === 'processing') &&
+          (e.status === 'downloading' ||
+            e.status === 'searching' ||
+            e.status === 'processing' ||
+            e.status === 'queued' ||
+            e.status === 'paused') &&
           !uEp?.wanted
         ) {
           effEpStatus = 'missing';
@@ -1196,7 +1206,10 @@ export class SebiEngine {
     await this.qbit.selectOnlyNeededFiles(torrentHash, allIndices, needed);
   }
 
-  async requestEpisodeDownload(episodeId, { pin = false, manualCandidate = null, userId = 'default', resetRejected = false } = {}) {
+  async requestEpisodeDownload(
+    episodeId,
+    { pin = false, manualCandidate = null, userId = 'default', resetRejected = false, fromQueue = false } = {}
+  ) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const ep = this.db.getEpisodeById(Number(episodeId));
     if (!ep) throw new Error('Episodio no encontrado en SebiTV.');
@@ -1228,8 +1241,19 @@ export class SebiEngine {
       this.episodeInitiatingUser.set(ep.id, uid);
     }
 
-    if (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing') {
+    if (ep.status === 'paused' && !fromQueue && !manualCandidate) {
+      await this.resumeDownload({ kind: 'episode', id: ep.id, userId: uid });
+      return this.db.getEpisodeById(ep.id);
+    }
+
+    if (
+      ep.status === 'downloading' ||
+      ep.status === 'searching' ||
+      ep.status === 'processing' ||
+      (ep.status === 'queued' && !fromQueue && !manualCandidate)
+    ) {
       if (pin && uid === 'default') this.db.updateEpisodeState(ep.id, { pinned: true });
+      if (ep.status === 'queued') this.#drainQueuedEpisodes();
       return this.db.getEpisodeById(ep.id);
     }
 
@@ -1316,6 +1340,11 @@ export class SebiEngine {
       ? [manualCandidate]
       : await this.searchEpisodeCandidates(item, ep, { statsOut: searchStats, userId: uid });
 
+    const afterSearchEp = this.db.getEpisodeById(ep.id);
+    if (!afterSearchEp || afterSearchEp.status === 'missing' || afterSearchEp.status === 'paused') {
+      return afterSearchEp;
+    }
+
     if (candidates.length === 0) {
       const msg = this.#buildNoCandidatesMessage(item, searchStats, uid);
       logger.warn('ENGINE', 'episode.no_candidates', `${item.title} S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: ${msg}`, {
@@ -1332,6 +1361,10 @@ export class SebiEngine {
 
     let lastErr = null;
     for (const cand of candidates.slice(0, 8)) {
+      const beforeTryEp = this.db.getEpisodeById(ep.id);
+      if (!beforeTryEp || beforeTryEp.status === 'missing' || beforeTryEp.status === 'paused') {
+        return beforeTryEp;
+      }
       try {
         logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           episodeId: ep.id,
@@ -1355,6 +1388,14 @@ export class SebiEngine {
         if (!hash) throw new Error('No se pudo determinar el infoHash del torrent añadido.');
 
         const files = await this.qbit.waitForFilesMetadata(hash, 14000);
+        const afterMetaEp = this.db.getEpisodeById(ep.id);
+        if (!afterMetaEp || afterMetaEp.status === 'missing' || afterMetaEp.status === 'paused') {
+          if (this.db.countOtherActiveDownloadsUsingHash(hash, ep.id) === 0) {
+            await this.qbit.deleteTorrent(hash, true).catch(() => {});
+            this.#purgeDownloadFiles(files.map((f) => f.name), hash);
+          }
+          return afterMetaEp;
+        }
         if (files.length === 0) {
           await this.qbit.deleteTorrent(hash, true);
           throw new Error('Tiempo agotado descargando metadatos del magnet (sin semillas activas).');
@@ -1492,22 +1533,39 @@ export class SebiEngine {
 
     const episodesToFetch = allSeasonEps.filter((e) => e.status === 'missing' || e.status === 'error');
     for (const ep of allSeasonEps) {
-      if (uid !== 'default' && (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing')) {
+      if (
+        uid !== 'default' &&
+        (ep.status === 'downloading' ||
+          ep.status === 'searching' ||
+          ep.status === 'processing' ||
+          ep.status === 'queued' ||
+          ep.status === 'paused')
+      ) {
         this.db.setUserEpisodeState(uid, ep.id, Number(itemId), { wanted: true, pinned: true });
+        this.db.setUserItemState(uid, Number(itemId), { wanted: true });
+      }
+      if (ep.status === 'paused') {
+        await this.resumeDownload({ kind: 'episode', id: ep.id, userId: uid });
       }
     }
 
-    // Lanzar en segundo plano secuencialmente solo los capítulos que aún no existan en _pool
+    // Poner en cola controlada todos los capítulos pendientes para permitir Pausar/Cancelar en bloque al instante
     if (episodesToFetch.length > 0) {
-      (async () => {
-        for (const ep of episodesToFetch) {
-          try {
-            await this.requestEpisodeDownload(ep.id, { pin: true, userId: uid });
-          } catch (err) {
-            console.error(`[SebiTV] Error en descarga de temporada Ep ${ep.id}:`, err.message);
-          }
+      for (const ep of episodesToFetch) {
+        if (uid !== 'default') {
+          this.db.setUserEpisodeState(uid, ep.id, Number(itemId), { wanted: true, pinned: true });
+          this.db.setUserItemState(uid, Number(itemId), { wanted: true });
+          this.episodeInitiatingUser.set(ep.id, uid);
         }
-      })();
+        this.db.updateEpisodeState(ep.id, {
+          status: 'queued',
+          statusMessage: 'En cola',
+          progress: 0,
+          downloadSpeed: 0,
+          ...(uid === 'default' ? { pinned: true } : {}),
+        });
+      }
+      this.#drainQueuedEpisodes();
     }
 
     return this.getRichCatalogItem(Number(itemId), { userId: uid });
@@ -1540,21 +1598,38 @@ export class SebiEngine {
 
     const episodesToFetch = allEps.filter((e) => e.status === 'missing' || e.status === 'error');
     for (const ep of allEps) {
-      if (uid !== 'default' && (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing')) {
+      if (
+        uid !== 'default' &&
+        (ep.status === 'downloading' ||
+          ep.status === 'searching' ||
+          ep.status === 'processing' ||
+          ep.status === 'queued' ||
+          ep.status === 'paused')
+      ) {
         this.db.setUserEpisodeState(uid, ep.id, Number(itemId), { wanted: true, pinned: true });
+        this.db.setUserItemState(uid, Number(itemId), { wanted: true });
+      }
+      if (ep.status === 'paused') {
+        await this.resumeDownload({ kind: 'episode', id: ep.id, userId: uid });
       }
     }
 
     if (episodesToFetch.length > 0) {
-      (async () => {
-        for (const ep of episodesToFetch) {
-          try {
-            await this.requestEpisodeDownload(ep.id, { pin: true, userId: uid });
-          } catch (err) {
-            console.error(`[SebiTV] Error en descarga de serie Ep ${ep.id}:`, err.message);
-          }
+      for (const ep of episodesToFetch) {
+        if (uid !== 'default') {
+          this.db.setUserEpisodeState(uid, ep.id, Number(itemId), { wanted: true, pinned: true });
+          this.db.setUserItemState(uid, Number(itemId), { wanted: true });
+          this.episodeInitiatingUser.set(ep.id, uid);
         }
-      })();
+        this.db.updateEpisodeState(ep.id, {
+          status: 'queued',
+          statusMessage: 'En cola',
+          progress: 0,
+          downloadSpeed: 0,
+          ...(uid === 'default' ? { pinned: true } : {}),
+        });
+      }
+      this.#drainQueuedEpisodes();
     }
 
     return this.getRichCatalogItem(Number(itemId), { userId: uid });
@@ -1588,6 +1663,11 @@ export class SebiEngine {
       this.movieInitiatingUser.set(item.id, uid);
     }
 
+    if (item.status === 'paused' && !manualCandidate) {
+      await this.resumeDownload({ kind: 'movie', id: item.id, userId: uid });
+      return this.getRichCatalogItem(item.id, { userId: uid });
+    }
+
     if (item.status === 'downloading' || item.status === 'processing' || item.status === 'searching') {
       if (pin && uid === 'default') this.db.updateMovieDownloadState(item.id, { pinned: true });
       return this.getRichCatalogItem(item.id, { userId: uid });
@@ -1619,6 +1699,11 @@ export class SebiEngine {
       ? [manualCandidate]
       : await this.searchMovieCandidates(item, { statsOut: searchStats, userId: uid });
 
+    const afterSearchMov = this.db.getCatalogItemById(item.id);
+    if (!afterSearchMov || afterSearchMov.status === 'virtual' || afterSearchMov.status === 'paused') {
+      return this.getRichCatalogItem(item.id, { userId: uid });
+    }
+
     if (candidates.length === 0) {
       const msg = this.#buildNoCandidatesMessage(item, searchStats, uid);
       logger.warn('ENGINE', 'movie.no_candidates', `${item.title}: ${msg}`, {
@@ -1632,6 +1717,10 @@ export class SebiEngine {
 
     let lastErr = null;
     for (const cand of candidates.slice(0, 8)) {
+      const beforeTryMov = this.db.getCatalogItemById(item.id);
+      if (!beforeTryMov || beforeTryMov.status === 'virtual' || beforeTryMov.status === 'paused') {
+        return this.getRichCatalogItem(item.id, { userId: uid });
+      }
       try {
         logger.info('QBIT', 'movie.try_candidate', `Probando candidato película "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           itemId: item.id,
@@ -1648,6 +1737,12 @@ export class SebiEngine {
 
         const hash = resolved.infoHash;
         const files = await this.qbit.waitForFilesMetadata(hash, 18000);
+        const afterMetaMov = this.db.getCatalogItemById(item.id);
+        if (!afterMetaMov || afterMetaMov.status === 'virtual' || afterMetaMov.status === 'paused') {
+          await this.qbit.deleteTorrent(hash, true).catch(() => {});
+          this.#purgeDownloadFiles(files.map((f) => f.name), hash);
+          return this.getRichCatalogItem(item.id, { userId: uid });
+        }
         if (files.length === 0) {
           await this.qbit.deleteTorrent(hash, true);
           throw new Error('Tiempo agotado descargando metadatos del magnet (sin semillas activas).');
@@ -2104,6 +2199,11 @@ export class SebiEngine {
       }
     }
 
+    const latestEpBeforeLink = this.db.getEpisodeById(ep.id);
+    if (!latestEpBeforeLink || latestEpBeforeLink.status === 'missing') {
+      return;
+    }
+
     hardlinkOrCopy(srcPath, destPath);
     if (streams.length > 0) {
       await applyMkvTrackDefaults(destPath, evalResult);
@@ -2200,6 +2300,11 @@ export class SebiEngine {
     const destPath = path.join(movie.folder_path, `${label}${ext}`);
 
     const movInitUid = this.movieInitiatingUser.get(movie.id) || null;
+    const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
+    if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
+      return;
+    }
+
     if (streams.length > 0) {
       const preferences = getPreferences(this.db, movInitUid);
       let evalResult = evaluateMediaStreams(streams, {
@@ -2253,6 +2358,11 @@ export class SebiEngine {
         return;
       }
 
+      const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
+      if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
+        return;
+      }
+
       writeMovieNfo(movie.folder_path, {
         tmdbId: movie.tmdb_id,
         imdbId: movie.imdb_id,
@@ -2265,6 +2375,11 @@ export class SebiEngine {
       hardlinkOrCopy(srcPath, destPath);
       await applyMkvTrackDefaults(destPath, evalResult);
     } else {
+      const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
+      if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
+        return;
+      }
+
       writeMovieNfo(movie.folder_path, {
         tmdbId: movie.tmdb_id,
         imdbId: movie.imdb_id,
@@ -2427,6 +2542,620 @@ export class SebiEngine {
 
     await this.jellyfin.refreshLibraries();
     return this.getRichCatalogItem(movie.id, { userId: uid });
+  }
+
+  /**
+   * Elimina de forma segura en `/data/downloads` cualquier archivo parcial descargado (50%, `.!qB`, `.parts`)
+   * y carpetas contenedoras vacías sin tocar jamás `/data/library/_pool` ni los capítulos ya disponibles.
+   */
+  #purgeDownloadFiles(relNames = [], hashHint = null) {
+    const dlRootRaw = this.getConfig().downloadsRoot;
+    if (!dlRootRaw || !fs.existsSync(dlRootRaw)) return;
+    const dlRoot = path.resolve(dlRootRaw);
+    const parentDirs = new Set();
+    const cleanHash = hashHint ? String(hashHint).toLowerCase() : null;
+
+    for (const rel of relNames) {
+      if (!rel) continue;
+      const absTarget = path.resolve(dlRoot, rel);
+      if (absTarget === dlRoot || !absTarget.startsWith(dlRoot + path.sep)) continue;
+      for (const candidate of [absTarget, `${absTarget}.!qB`]) {
+        try {
+          if (fs.existsSync(candidate)) fs.rmSync(candidate, { force: true });
+        } catch {
+          // Ignorar si ya fue eliminado por qBittorrent
+        }
+      }
+      let curDir = path.dirname(absTarget);
+      while (curDir.length > dlRoot.length && curDir.startsWith(dlRoot + path.sep)) {
+        parentDirs.add(curDir);
+        curDir = path.dirname(curDir);
+      }
+    }
+
+    if (cleanHash) {
+      for (const dirToScan of [dlRoot, ...parentDirs]) {
+        try {
+          if (!fs.existsSync(dirToScan)) continue;
+          for (const entry of fs.readdirSync(dirToScan)) {
+            const low = entry.toLowerCase();
+            if (low.endsWith('.parts') && low.includes(cleanHash)) {
+              fs.rmSync(path.join(dirToScan, entry), { force: true });
+            }
+          }
+        } catch {
+          // Ignorar errores transitorios
+        }
+      }
+    }
+
+    // Limpiar subcarpetas de torrent que hayan quedado vacías (de más profunda a más superficial)
+    const sortedDirs = [...parentDirs].sort((a, b) => b.length - a.length);
+    for (const dir of sortedDirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const left = fs.readdirSync(dir);
+        if (left.length === 0) {
+          fs.rmdirSync(dir);
+        }
+      } catch {
+        // Si aún contiene archivos activos de otro capítulo del pack, se conserva
+      }
+    }
+  }
+
+  async #cleanupCancelledTorrentHash(oldHash, cancelledFileIndices = []) {
+    if (!oldHash) return;
+    const files =
+      typeof this.qbit?.getTorrentFiles === 'function'
+        ? await this.qbit.getTorrentFiles(oldHash).catch(() => [])
+        : [];
+    const activeOthers = this.db.countOtherActiveDownloadsUsingHash(oldHash, -1);
+
+    if (activeOthers === 0) {
+      // Ningún otro capítulo está descargándose ni en pausa sobre este torrent
+      // (los ya 'available' viven seguros por hardlink en _pool, así que borrar de /downloads no los toca)
+      this.db.db
+        .prepare('UPDATE episodes SET torrent_hash = NULL, torrent_file_index = NULL WHERE torrent_hash = ?')
+        .run(oldHash);
+      if (typeof this.qbit?.deleteTorrent === 'function') {
+        await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
+      }
+      this.#purgeDownloadFiles(
+        files.map((f) => f.name),
+        oldHash
+      );
+    } else {
+      await this.#syncPackPriorities(oldHash).catch(() => {});
+      const idxSet = new Set(cancelledFileIndices.filter((idx) => Number.isInteger(idx)));
+      if (idxSet.size > 0 && files.length > 0) {
+        const targetNames = files.filter((f) => idxSet.has(f.index)).map((f) => f.name);
+        this.#purgeDownloadFiles(targetNames, null);
+      }
+      const runningCount =
+        this.db.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM episodes WHERE torrent_hash = ? AND status IN ('downloading', 'processing')"
+          )
+          .get(oldHash)?.cnt || 0;
+      if (runningCount === 0 && typeof this.qbit?.pauseTorrents === 'function') {
+        await this.qbit.pauseTorrents([oldHash]).catch(() => {});
+      }
+    }
+  }
+
+  #relaxBatchPinsAfterCancel(uid, itemId, seasonNumber = null) {
+    const allEps = this.db.getEpisodesByItem(Number(itemId));
+    if (uid === 'default') {
+      const it = this.db.getCatalogItemById(Number(itemId));
+      const sea =
+        seasonNumber !== null
+          ? this.db.db
+              .prepare('SELECT pinned FROM seasons WHERE item_id = ? AND season_number = ?')
+              .get(Number(itemId), Number(seasonNumber))
+          : null;
+      if (it?.pinned || sea?.pinned) {
+        for (const e of allEps) {
+          if (e.status === 'available') this.db.updateEpisodeState(e.id, { pinned: true });
+        }
+        if (it?.pinned) this.db.db.prepare('UPDATE catalog_items SET pinned = 0 WHERE id = ?').run(Number(itemId));
+        if (seasonNumber !== null && sea?.pinned) {
+          this.db.db
+            .prepare('UPDATE seasons SET pinned = 0 WHERE item_id = ? AND season_number = ?')
+            .run(Number(itemId), Number(seasonNumber));
+        }
+      }
+    } else {
+      const uIt = this.db.getUserItem(uid, Number(itemId));
+      const uSea =
+        seasonNumber !== null
+          ? this.db.db
+              .prepare('SELECT pinned FROM user_seasons WHERE user_id = ? AND item_id = ? AND season_number = ?')
+              .get(uid, Number(itemId), Number(seasonNumber))
+          : null;
+      if (uIt?.pinned || uSea?.pinned) {
+        const uEpsMap = this.db.getUserEpisodesMap(uid, Number(itemId));
+        for (const e of allEps) {
+          if (e.status === 'available' && uEpsMap.get(e.id)?.linked) {
+            this.db.setUserEpisodeState(uid, e.id, Number(itemId), { pinned: true });
+          }
+        }
+        if (uIt?.pinned) this.db.setUserItemState(uid, Number(itemId), { pinned: false });
+        if (seasonNumber !== null && uSea?.pinned) {
+          this.db.db
+            .prepare('UPDATE user_seasons SET pinned = 0 WHERE user_id = ? AND item_id = ? AND season_number = ?')
+            .run(uid, Number(itemId), Number(seasonNumber));
+        }
+      }
+      const stillWanted = this.db.db
+        .prepare('SELECT 1 FROM user_episodes WHERE user_id = ? AND item_id = ? AND wanted = 1 LIMIT 1')
+        .get(uid, Number(itemId));
+      if (!stillWanted) {
+        this.db.setUserItemState(uid, Number(itemId), { wanted: false });
+      }
+    }
+  }
+
+  #drainQueuedEpisodes() {
+    if (this.queueDrainRunning) return;
+    this.queueDrainRunning = true;
+    (async () => {
+      try {
+        while (true) {
+          const nextEp = this.db.db
+            .prepare(
+              `SELECT * FROM episodes
+               WHERE status = 'queued'
+               ORDER BY item_id ASC, season_number ASC, episode_number ASC
+               LIMIT 1`
+            )
+            .get();
+          if (!nextEp) break;
+          const epUid =
+            this.episodeInitiatingUser.get(nextEp.id) ||
+            this.db.hasOtherUserWantingEpisode(nextEp.id, '__none__') ||
+            'default';
+          const pin = this.db.isEpisodePinnedForUser(epUid, nextEp);
+          try {
+            await this.requestEpisodeDownload(nextEp.id, { pin, userId: epUid, fromQueue: true });
+          } catch (err) {
+            console.error(`[SebiTV] Error drenando cola Ep ${nextEp.id}:`, err.message);
+          }
+        }
+      } finally {
+        this.queueDrainRunning = false;
+      }
+    })();
+  }
+
+  #matchesUserScopeForEpisode(uid, ep, { itemId = null, seasonNumber = null } = {}) {
+    if (itemId !== null && itemId !== undefined && Number(ep.item_id) !== Number(itemId)) return false;
+    if (seasonNumber !== null && seasonNumber !== undefined && Number(ep.season_number) !== Number(seasonNumber)) {
+      return false;
+    }
+    if (uid === 'default') return true;
+    return Boolean(this.db.getUserEpisode(uid, ep.id)?.wanted);
+  }
+
+  #matchesUserScopeForMovie(uid, mov, { itemId = null } = {}) {
+    if (itemId !== null && itemId !== undefined && Number(mov.id) !== Number(itemId)) return false;
+    if (uid === 'default') return true;
+    return Boolean(this.db.getUserItem(uid, mov.id)?.wanted);
+  }
+
+  async pauseDownload({ kind, id, userId = 'default' }) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    if (kind === 'movie') {
+      const movie = this.db.getCatalogItemById(Number(id));
+      if (!movie || !['downloading', 'searching', 'queued'].includes(movie.status)) return { paused: false };
+      if (uid !== 'default' && this.db.hasOtherUserWantingMovie(movie.id, uid)) return { paused: false };
+      if (movie.torrent_hash) {
+        this.stalledTracker.delete(`mov:${movie.id}:${movie.torrent_hash.toLowerCase()}`);
+        if (typeof this.qbit?.pauseTorrents === 'function') {
+          await this.qbit.pauseTorrents([movie.torrent_hash]).catch(() => {});
+        }
+      }
+      this.db.updateMovieDownloadState(movie.id, {
+        status: 'paused',
+        statusMessage: 'En pausa',
+        downloadSpeed: 0,
+      });
+      return { paused: true };
+    }
+
+    const ep = this.db.getEpisodeById(Number(id));
+    if (!ep || !['downloading', 'searching', 'queued'].includes(ep.status)) return { paused: false };
+    if (uid !== 'default' && this.db.hasOtherUserWantingEpisode(ep.id, uid)) return { paused: false };
+
+    this.db.updateEpisodeState(ep.id, {
+      status: 'paused',
+      statusMessage: 'En pausa',
+      downloadSpeed: 0,
+    });
+
+    if (ep.torrent_hash) {
+      this.stalledTracker.delete(`ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`);
+      const stillRunningOnHash =
+        this.db.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM episodes WHERE torrent_hash = ? AND status IN ('downloading', 'processing')"
+          )
+          .get(ep.torrent_hash)?.cnt || 0;
+      if (stillRunningOnHash === 0) {
+        if (typeof this.qbit?.pauseTorrents === 'function') {
+          await this.qbit.pauseTorrents([ep.torrent_hash]).catch(() => {});
+        }
+      } else {
+        await this.#syncPackPriorities(ep.torrent_hash).catch(() => {});
+      }
+    }
+    return { paused: true };
+  }
+
+  async pauseAllDownloads({ userId = 'default', itemId = null, seasonNumber = null } = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const eps = this.db
+      .getActiveEpisodeDownloads()
+      .filter(
+        (e) =>
+          ['downloading', 'searching', 'queued'].includes(e.status) &&
+          this.#matchesUserScopeForEpisode(uid, e, { itemId, seasonNumber })
+      );
+    const movies =
+      seasonNumber !== null && seasonNumber !== undefined
+        ? []
+        : this.db
+            .getActiveMovieDownloads()
+            .filter(
+              (m) =>
+                ['downloading', 'searching', 'queued'].includes(m.status) &&
+                this.#matchesUserScopeForMovie(uid, m, { itemId })
+            );
+
+    const touchedHashes = new Set();
+    let count = 0;
+
+    for (const ep of eps) {
+      if (uid !== 'default' && this.db.hasOtherUserWantingEpisode(ep.id, uid)) continue;
+      if (ep.torrent_hash) {
+        this.stalledTracker.delete(`ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`);
+        touchedHashes.add(ep.torrent_hash);
+      }
+      this.db.updateEpisodeState(ep.id, {
+        status: 'paused',
+        statusMessage: 'En pausa',
+        downloadSpeed: 0,
+      });
+      count++;
+    }
+
+    for (const mov of movies) {
+      if (uid !== 'default' && this.db.hasOtherUserWantingMovie(mov.id, uid)) continue;
+      if (mov.torrent_hash) {
+        this.stalledTracker.delete(`mov:${mov.id}:${mov.torrent_hash.toLowerCase()}`);
+        touchedHashes.add(mov.torrent_hash);
+      }
+      this.db.updateMovieDownloadState(mov.id, {
+        status: 'paused',
+        statusMessage: 'En pausa',
+        downloadSpeed: 0,
+      });
+      count++;
+    }
+
+    const hashesToStop = [];
+    for (const h of touchedHashes) {
+      const stillRunning =
+        this.db.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM episodes WHERE torrent_hash = ? AND status IN ('downloading', 'processing')"
+          )
+          .get(h)?.cnt || 0;
+      if (stillRunning === 0) {
+        hashesToStop.push(h);
+      } else {
+        await this.#syncPackPriorities(h).catch(() => {});
+      }
+    }
+    if (hashesToStop.length > 0 && typeof this.qbit?.pauseTorrents === 'function') {
+      await this.qbit.pauseTorrents(hashesToStop).catch(() => {});
+    }
+
+    return { pausedCount: count };
+  }
+
+  async resumeDownload({ kind, id, userId = 'default' }) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    if (kind === 'movie') {
+      const movie = this.db.getCatalogItemById(Number(id));
+      if (!movie || movie.status !== 'paused') return { resumed: false };
+      const tor =
+        movie.torrent_hash && typeof this.qbit?.getTorrentByHash === 'function'
+          ? await this.qbit.getTorrentByHash(movie.torrent_hash).catch(() => null)
+          : movie.torrent_hash
+            ? { hash: movie.torrent_hash }
+            : null;
+      if (movie.torrent_hash && tor) {
+        this.stalledTracker.set(`mov:${movie.id}:${movie.torrent_hash.toLowerCase()}`, Date.now());
+        this.db.updateMovieDownloadState(movie.id, {
+          status: 'downloading',
+          statusMessage: `Descargando ${Math.floor(movie.progress || 0)}%`,
+        });
+        if (typeof this.qbit?.resumeTorrents === 'function') {
+          await this.qbit.resumeTorrents([movie.torrent_hash]).catch(() => {});
+        }
+      } else {
+        this.db.updateMovieDownloadState(movie.id, { status: 'virtual', torrentHash: null });
+        this.requestMovieDownload(movie.tmdb_id, {
+          pin: Boolean(movie.pinned),
+          userId: this.movieInitiatingUser.get(movie.id) || uid,
+        }).catch(() => {});
+      }
+      return { resumed: true };
+    }
+
+    const ep = this.db.getEpisodeById(Number(id));
+    if (!ep || ep.status !== 'paused') return { resumed: false };
+    const tor =
+      ep.torrent_hash && typeof this.qbit?.getTorrentByHash === 'function'
+        ? await this.qbit.getTorrentByHash(ep.torrent_hash).catch(() => null)
+        : ep.torrent_hash
+          ? { hash: ep.torrent_hash }
+          : null;
+    if (ep.torrent_hash && tor) {
+      this.stalledTracker.set(`ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`, Date.now());
+      this.db.updateEpisodeState(ep.id, {
+        status: 'downloading',
+        statusMessage: `Descargando ${Math.floor(ep.progress || 0)}%`,
+      });
+      if (ep.torrent_is_pack) {
+        await this.#syncPackPriorities(ep.torrent_hash).catch(() => {});
+      }
+      if (typeof this.qbit?.resumeTorrents === 'function') {
+        await this.qbit.resumeTorrents([ep.torrent_hash]).catch(() => {});
+      }
+    } else {
+      this.db.updateEpisodeState(ep.id, {
+        status: 'queued',
+        statusMessage: 'En cola',
+        torrentHash: null,
+        torrentFileIndex: null,
+      });
+      this.#drainQueuedEpisodes();
+    }
+    return { resumed: true };
+  }
+
+  async resumeAllDownloads({ userId = 'default', itemId = null, seasonNumber = null } = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const eps = this.db
+      .getActiveEpisodeDownloads()
+      .filter((e) => e.status === 'paused' && this.#matchesUserScopeForEpisode(uid, e, { itemId, seasonNumber }));
+    const movies =
+      seasonNumber !== null && seasonNumber !== undefined
+        ? []
+        : this.db
+            .getActiveMovieDownloads()
+            .filter((m) => m.status === 'paused' && this.#matchesUserScopeForMovie(uid, m, { itemId }));
+
+    let count = 0;
+    for (const ep of eps) {
+      const r = await this.resumeDownload({ kind: 'episode', id: ep.id, userId: uid });
+      if (r.resumed) count++;
+    }
+    for (const mov of movies) {
+      const r = await this.resumeDownload({ kind: 'movie', id: mov.id, userId: uid });
+      if (r.resumed) count++;
+    }
+    return { resumedCount: count };
+  }
+
+  /**
+   * Cancela una descarga en curso / en cola / en pausa SIN tocar jamás capítulos/películas ya disponibles (`available`),
+   * y eliminando silenciosamente el 100% de archivos parciales (`.mkv`, `.!qB`, `.parts`) en `/data/downloads`.
+   */
+  async cancelDownload({ kind, id, userId = 'default' }) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    if (kind === 'movie') {
+      const movie = this.db.getCatalogItemById(Number(id));
+      if (!movie || movie.status === 'available' || movie.status === 'virtual') {
+        return { cancelled: false };
+      }
+      if (uid !== 'default') {
+        this.db.setUserItemState(uid, movie.id, { linked: false, wanted: false, pinned: false });
+        const otherUid = this.db.hasOtherUserWantingMovie(movie.id, uid);
+        if (otherUid) {
+          this.movieInitiatingUser.set(movie.id, otherUid);
+          return { cancelled: true };
+        }
+      } else {
+        for (const u of this.db.getUsersClaimingItem(movie.id)) {
+          if (u !== 'default') this.db.setUserItemState(u, movie.id, { linked: false, wanted: false, pinned: false });
+        }
+      }
+
+      const oldHash = movie.torrent_hash;
+      this.movieInitiatingUser.delete(movie.id);
+      if (oldHash) {
+        this.stalledTracker.delete(`mov:${movie.id}:${oldHash.toLowerCase()}`);
+        this.noAltSlowKeys.delete(`mov:${movie.id}:${oldHash.toLowerCase()}`);
+      }
+      this.db.updateMovieDownloadState(movie.id, {
+        status: 'virtual',
+        statusMessage: null,
+        progress: 0,
+        downloadSpeed: 0,
+        pinned: false,
+        torrentHash: null,
+        torrentFileIndex: null,
+        manualOverride: false,
+        filePath: null,
+      });
+      await this.#cleanupCancelledTorrentHash(oldHash, []);
+      return { cancelled: true };
+    }
+
+    const ep = this.db.getEpisodeById(Number(id));
+    if (!ep || ep.status === 'available' || ep.status === 'missing') {
+      return { cancelled: false };
+    }
+
+    if (uid !== 'default') {
+      this.db.setUserEpisodeState(uid, ep.id, ep.item_id, { linked: false, wanted: false, pinned: false });
+      this.#relaxBatchPinsAfterCancel(uid, ep.item_id, ep.season_number);
+      const otherUid = this.db.hasOtherUserWantingEpisode(ep.id, uid);
+      if (otherUid) {
+        this.episodeInitiatingUser.set(ep.id, otherUid);
+        return { cancelled: true };
+      }
+    } else {
+      for (const u of this.db.getUsersClaimingEpisode(ep.id)) {
+        if (u !== 'default') {
+          this.db.setUserEpisodeState(u, ep.id, ep.item_id, { linked: false, wanted: false, pinned: false });
+          this.#relaxBatchPinsAfterCancel(u, ep.item_id, ep.season_number);
+        }
+      }
+      this.#relaxBatchPinsAfterCancel('default', ep.item_id, ep.season_number);
+    }
+
+    const oldHash = ep.torrent_hash;
+    const oldIdx = ep.torrent_file_index;
+    this.episodeInitiatingUser.delete(ep.id);
+    if (oldHash) {
+      this.stalledTracker.delete(`ep:${ep.id}:${oldHash.toLowerCase()}`);
+      this.noAltSlowKeys.delete(`ep:${ep.id}:${oldHash.toLowerCase()}`);
+    }
+
+    this.db.updateEpisodeState(ep.id, {
+      status: 'missing',
+      statusMessage: null,
+      progress: 0,
+      downloadSpeed: 0,
+      pinned: false,
+      torrentHash: null,
+      torrentFileIndex: null,
+      torrentIsPack: false,
+      manualOverride: false,
+      filePath: null,
+    });
+
+    await this.#cleanupCancelledTorrentHash(oldHash, Number.isInteger(oldIdx) ? [oldIdx] : []);
+    return { cancelled: true };
+  }
+
+  async cancelAllDownloads({ userId = 'default', itemId = null, seasonNumber = null } = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const eps = this.db
+      .getActiveEpisodeDownloads()
+      .filter(
+        (e) =>
+          e.status !== 'available' &&
+          e.status !== 'missing' &&
+          this.#matchesUserScopeForEpisode(uid, e, { itemId, seasonNumber })
+      );
+    const movies =
+      seasonNumber !== null && seasonNumber !== undefined
+        ? []
+        : this.db
+            .getActiveMovieDownloads()
+            .filter(
+              (m) =>
+                m.status !== 'available' &&
+                m.status !== 'virtual' &&
+                this.#matchesUserScopeForMovie(uid, m, { itemId })
+            );
+
+    const hashToCancelledIndices = new Map(); // hash -> number[]
+    const touchedItemSeasons = new Set();
+    let count = 0;
+
+    for (const ep of eps) {
+      touchedItemSeasons.add(`${ep.item_id}:${ep.season_number}`);
+      if (uid !== 'default') {
+        this.db.setUserEpisodeState(uid, ep.id, ep.item_id, { linked: false, wanted: false, pinned: false });
+        const otherUid = this.db.hasOtherUserWantingEpisode(ep.id, uid);
+        if (otherUid) {
+          this.episodeInitiatingUser.set(ep.id, otherUid);
+          count++;
+          continue;
+        }
+      } else {
+        for (const u of this.db.getUsersClaimingEpisode(ep.id)) {
+          if (u !== 'default') {
+            this.db.setUserEpisodeState(u, ep.id, ep.item_id, { linked: false, wanted: false, pinned: false });
+          }
+        }
+      }
+
+      if (ep.torrent_hash) {
+        this.stalledTracker.delete(`ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`);
+        this.noAltSlowKeys.delete(`ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`);
+        if (!hashToCancelledIndices.has(ep.torrent_hash)) hashToCancelledIndices.set(ep.torrent_hash, []);
+        if (Number.isInteger(ep.torrent_file_index)) {
+          hashToCancelledIndices.get(ep.torrent_hash).push(ep.torrent_file_index);
+        }
+      }
+      this.episodeInitiatingUser.delete(ep.id);
+      this.db.updateEpisodeState(ep.id, {
+        status: 'missing',
+        statusMessage: null,
+        progress: 0,
+        downloadSpeed: 0,
+        pinned: false,
+        torrentHash: null,
+        torrentFileIndex: null,
+        torrentIsPack: false,
+        manualOverride: false,
+        filePath: null,
+      });
+      count++;
+    }
+
+    for (const key of touchedItemSeasons) {
+      const [itId, sNum] = key.split(':').map(Number);
+      this.#relaxBatchPinsAfterCancel(uid, itId, sNum);
+    }
+
+    for (const mov of movies) {
+      if (uid !== 'default') {
+        this.db.setUserItemState(uid, mov.id, { linked: false, wanted: false, pinned: false });
+        const otherUid = this.db.hasOtherUserWantingMovie(mov.id, uid);
+        if (otherUid) {
+          this.movieInitiatingUser.set(mov.id, otherUid);
+          count++;
+          continue;
+        }
+      } else {
+        for (const u of this.db.getUsersClaimingItem(mov.id)) {
+          if (u !== 'default') this.db.setUserItemState(u, mov.id, { linked: false, wanted: false, pinned: false });
+        }
+      }
+
+      if (mov.torrent_hash) {
+        this.stalledTracker.delete(`mov:${mov.id}:${mov.torrent_hash.toLowerCase()}`);
+        this.noAltSlowKeys.delete(`mov:${mov.id}:${mov.torrent_hash.toLowerCase()}`);
+        if (!hashToCancelledIndices.has(mov.torrent_hash)) hashToCancelledIndices.set(mov.torrent_hash, []);
+      }
+      this.movieInitiatingUser.delete(mov.id);
+      this.db.updateMovieDownloadState(mov.id, {
+        status: 'virtual',
+        statusMessage: null,
+        progress: 0,
+        downloadSpeed: 0,
+        pinned: false,
+        torrentHash: null,
+        torrentFileIndex: null,
+        manualOverride: false,
+        filePath: null,
+      });
+      count++;
+    }
+
+    for (const [oldHash, indices] of hashToCancelledIndices.entries()) {
+      await this.#cleanupCancelledTorrentHash(oldHash, indices);
+    }
+
+    return { cancelledCount: count };
   }
 
   /**

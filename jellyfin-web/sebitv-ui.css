@@ -677,6 +677,14 @@
   border: 1px solid rgba(0, 164, 220, 0.3);
 }
 
+.sebitv-progress-box.is-paused {
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.sebitv-progress-box.is-queued {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
 .sebitv-progress-bar-bg {
   height: 4px;
   background: rgba(255, 255, 255, 0.1);
@@ -689,6 +697,37 @@
   height: 100%;
   background: var(--sebi-accent);
   transition: width 0.35s ease;
+}
+
+.sebitv-progress-bar-fill.is-paused {
+  background: var(--sebi-amber);
+}
+
+.sebitv-dl-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--sebi-border-strong);
+  border-radius: var(--sebi-radius);
+}
+
+.sebitv-dl-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 13px;
+  margin-bottom: 12px;
+  border-radius: var(--sebi-radius);
+  background: rgba(0, 164, 220, 0.14);
+  border: 1px solid rgba(0, 164, 220, 0.34);
+  color: #9ce6ff;
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 /* Barra integrada en fichas #/details nativas de Jellyfin */

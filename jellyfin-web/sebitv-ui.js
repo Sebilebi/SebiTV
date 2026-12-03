@@ -18,6 +18,7 @@
     isJellyfinAdmin: true,
     pollTimer: null,
     lastHash: '',
+    dlNotice: null,
   };
 
   /* Diccionario de iconos vectoriales Material Design (estilo nativo Jellyfin, sin emojis) */
@@ -27,6 +28,8 @@
     search: 'M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
     download: 'M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z',
     play: 'M8 5v14l11-7z',
+    pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+    clock: 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z',
     pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z',
     trash: 'M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z',
     close: 'M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
@@ -55,6 +58,18 @@
   function ico(name, extraCls = '') {
     const d = SVG_PATHS[name] || SVG_PATHS.explore;
     return `<svg class="sebitv-ico ${extraCls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+  }
+
+  function setDownloadNotice(text) {
+    state.dlNotice = { text, until: Date.now() + 3800 };
+  }
+
+  function renderDownloadNoticeHtml() {
+    if (!state.dlNotice || Date.now() > state.dlNotice.until) {
+      state.dlNotice = null;
+      return '';
+    }
+    return `<div><div class="sebitv-dl-toast">${ico('check', 'sm')}<span>${esc(state.dlNotice.text)}</span></div></div>`;
   }
 
   function cleanEmojiText(str = '') {
@@ -627,18 +642,44 @@
           heroButtonsHtml = `
             <button class="sebitv-pill-btn" id="sebitv-dl-movie">${ico('check', 'sm')}<span>Activar en mi perfil (Ya descargada · 0 s)</span></button>
           `;
-        } else if (item.status === 'downloading' || item.status === 'searching' || item.status === 'processing') {
+        } else if (
+          item.status === 'downloading' ||
+          item.status === 'searching' ||
+          item.status === 'processing' ||
+          item.status === 'queued' ||
+          item.status === 'paused'
+        ) {
+          const movPaused = item.status === 'paused';
+          const movQueued = item.status === 'queued';
           heroButtonsHtml = `
-            <div class="sebitv-progress-box">
+            <div class="sebitv-progress-box ${movPaused ? 'is-paused' : movQueued ? 'is-queued' : ''}">
               <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;">
-                ${ico('spinner', 'sm sebitv-spin')}
-                <span>${esc(item.status_message || item.status)} (${Math.floor(item.progress || 0)}%) ${formatSpeed(item.download_speed)}</span>
+                ${
+                  movPaused
+                    ? ico('pause', 'sm')
+                    : movQueued
+                      ? ico('clock', 'sm')
+                      : ico('spinner', 'sm sebitv-spin')
+                }
+                <span>${esc(item.status_message || item.status)} (${Math.floor(item.progress || 0)}%) ${
+                  movPaused || movQueued ? '' : formatSpeed(item.download_speed)
+                }</span>
               </div>
               <div class="sebitv-progress-bar-bg">
-                <div class="sebitv-progress-bar-fill" style="width:${Math.min(100, item.progress || 5)}%"></div>
+                <div class="sebitv-progress-bar-fill ${movPaused ? 'is-paused' : ''}" style="width:${Math.min(
+                  100,
+                  movQueued ? 0 : item.progress || (movPaused ? 0 : 5)
+                )}%"></div>
               </div>
             </div>
-            <button class="sebitv-pill-btn danger" id="sebitv-del-movie" title="Cancelar descarga">${ico('close', 'sm')}<span>Cancelar</span></button>
+            ${
+              movPaused
+                ? `<button class="sebitv-pill-btn secondary" id="sebitv-resume-movie" title="Reanudar descarga">${ico('play', 'sm')}<span>Reanudar</span></button>`
+                : item.status !== 'processing'
+                  ? `<button class="sebitv-pill-btn secondary" id="sebitv-pause-movie" title="Pausar descarga">${ico('pause', 'sm')}<span>Pausar</span></button>`
+                  : ''
+            }
+            <button class="sebitv-pill-btn danger" id="sebitv-cancel-movie" title="Cancelar descarga">${ico('close', 'sm')}<span>Cancelar</span></button>
           `;
         } else {
           heroButtonsHtml = `
@@ -687,6 +728,39 @@
         const epsInSeason = (item.episodes || []).filter(
           (e) => Number(e.season_number ?? e.seasonNumber) === curSeasonNum
         );
+        const activeSeriesEps = (item.episodes || []).filter((e) =>
+          ['downloading', 'searching', 'processing', 'queued', 'paused'].includes(e.status)
+        );
+        const canPauseSeries = activeSeriesEps.some((e) =>
+          ['downloading', 'searching', 'queued'].includes(e.status)
+        );
+        const canResumeSeries = activeSeriesEps.some((e) => e.status === 'paused');
+        const seriesBatchBarHtml =
+          activeSeriesEps.length > 0
+            ? `
+              <div class="sebitv-dl-batch-bar">
+                <div style="display:flex;align-items:center;gap:8px;font-size:13px;">
+                  ${ico(canPauseSeries ? 'download' : 'pause', 'sm')}
+                  <span><strong>${activeSeriesEps.length}</strong> ${
+                    activeSeriesEps.length === 1 ? 'descarga en proceso' : 'descargas en proceso'
+                  }</span>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  ${
+                    canPauseSeries
+                      ? `<button class="sebitv-pill-btn secondary" id="sebitv-series-pause-all">${ico('pause', 'sm')}<span>Pausar todas</span></button>`
+                      : ''
+                  }
+                  ${
+                    canResumeSeries
+                      ? `<button class="sebitv-pill-btn" id="sebitv-series-resume-all">${ico('play', 'sm')}<span>Reanudar todas</span></button>`
+                      : ''
+                  }
+                  <button class="sebitv-pill-btn danger" id="sebitv-series-cancel-all">${ico('close', 'sm')}<span>Cancelar todas</span></button>
+                </div>
+              </div>
+            `
+            : '';
 
         seasonsSectionHtml = `
           <div class="sebitv-season-tabs">
@@ -729,6 +803,8 @@
             </div>
           </div>
 
+          ${renderDownloadNoticeHtml()}
+          ${seriesBatchBarHtml}
           <div id="sebitv-candidate-picker-slot"></div>
 
           <div>
@@ -758,19 +834,45 @@
                       ${ico('check', 'sm')}<span>Activar (0 s)</span>
                     </button>
                   `;
-                } else if (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing') {
+                } else if (
+                  ep.status === 'downloading' ||
+                  ep.status === 'searching' ||
+                  ep.status === 'processing' ||
+                  ep.status === 'queued' ||
+                  ep.status === 'paused'
+                ) {
+                  const epPaused = ep.status === 'paused';
+                  const epQueued = ep.status === 'queued';
                   actionHtml = `
-                    <div class="sebitv-progress-box">
+                    <div class="sebitv-progress-box ${epPaused ? 'is-paused' : epQueued ? 'is-queued' : ''}">
                       <div style="font-size:11.5px;font-weight:600;display:flex;align-items:center;gap:5px;">
-                        ${ico('spinner', 'sm sebitv-spin')}
-                        <span>${Math.floor(ep.progress || 0)}% ${formatSpeed(ep.download_speed)}</span>
+                        ${
+                          epPaused
+                            ? ico('pause', 'sm')
+                            : epQueued
+                              ? ico('clock', 'sm')
+                              : ico('spinner', 'sm sebitv-spin')
+                        }
+                        <span>${Math.floor(ep.progress || 0)}% ${
+                          epPaused || epQueued ? '' : formatSpeed(ep.download_speed)
+                        }</span>
                       </div>
                       <div style="font-size:10.5px;color:var(--sebi-muted);margin-top:2px;">${esc(ep.status_message || ep.status)}</div>
                       <div class="sebitv-progress-bar-bg">
-                        <div class="sebitv-progress-bar-fill" style="width:${Math.min(100, ep.progress || 6)}%"></div>
+                        <div class="sebitv-progress-bar-fill ${epPaused ? 'is-paused' : ''}" style="width:${Math.min(
+                          100,
+                          epQueued ? 0 : ep.progress || (epPaused ? 0 : 6)
+                        )}%"></div>
                       </div>
                     </div>
-                    <button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="Cancelar descarga">${ico('close', 'sm')}</button>
+                    ${
+                      epPaused
+                        ? `<button class="sebitv-pill-btn icon-only secondary" data-ep-resume="${ep.id}" title="Reanudar descarga">${ico('play', 'sm')}</button>`
+                        : ep.status !== 'processing'
+                          ? `<button class="sebitv-pill-btn icon-only secondary" data-ep-pause="${ep.id}" title="Pausar descarga">${ico('pause', 'sm')}</button>`
+                          : ''
+                    }
+                    <button class="sebitv-pill-btn icon-only danger" data-ep-cancel="${ep.id}" title="Cancelar descarga">${ico('close', 'sm')}</button>
                   `;
                 } else {
                   actionHtml = `
@@ -813,7 +915,7 @@
           </div>
         `;
       } else {
-        seasonsSectionHtml = `<div id="sebitv-candidate-picker-slot" style="margin-top:16px;"></div>`;
+        seasonsSectionHtml = `${renderDownloadNoticeHtml()}<div id="sebitv-candidate-picker-slot" style="margin-top:16px;"></div>`;
       }
 
       const relatedMovies = Array.isArray(item.relatedMovies) ? item.relatedMovies : [];
@@ -902,6 +1004,33 @@
       if (delMovBtn) {
         delMovBtn.onclick = async () => {
           await api(`/api/media/movie/${item.id}`, { method: 'DELETE' });
+          await renderItemDetailInModal(mediaType, tmdbId, null, true);
+        };
+      }
+      const pauseMovBtn = document.getElementById('sebitv-pause-movie');
+      if (pauseMovBtn && item.id) {
+        pauseMovBtn.onclick = async () => {
+          pauseMovBtn.disabled = true;
+          await api('/api/downloads/pause', { method: 'POST', body: JSON.stringify({ kind: 'movie', id: item.id }) });
+          setDownloadNotice('Descarga en pausa');
+          await renderItemDetailInModal(mediaType, tmdbId, null, true);
+        };
+      }
+      const resumeMovBtn = document.getElementById('sebitv-resume-movie');
+      if (resumeMovBtn && item.id) {
+        resumeMovBtn.onclick = async () => {
+          resumeMovBtn.disabled = true;
+          await api('/api/downloads/resume', { method: 'POST', body: JSON.stringify({ kind: 'movie', id: item.id }) });
+          setDownloadNotice('Descarga reanudada');
+          await renderItemDetailInModal(mediaType, tmdbId, null, true);
+        };
+      }
+      const cancelMovBtn = document.getElementById('sebitv-cancel-movie');
+      if (cancelMovBtn && item.id) {
+        cancelMovBtn.onclick = async () => {
+          cancelMovBtn.disabled = true;
+          await api('/api/downloads/cancel', { method: 'POST', body: JSON.stringify({ kind: 'movie', id: item.id }) });
+          setDownloadNotice('Descarga cancelada');
           await renderItemDetailInModal(mediaType, tmdbId, null, true);
         };
       }
@@ -1106,6 +1235,80 @@
         btn.onclick = async () => {
           const epId = Number(btn.getAttribute('data-ep-del'));
           await api(`/api/media/episode/${epId}`, { method: 'DELETE' });
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      });
+
+      const seriesPauseAllBtn = document.getElementById('sebitv-series-pause-all');
+      if (seriesPauseAllBtn && item.id) {
+        seriesPauseAllBtn.onclick = async () => {
+          seriesPauseAllBtn.disabled = true;
+          await api('/api/downloads/pause', {
+            method: 'POST',
+            body: JSON.stringify({ all: true, itemId: item.id }),
+          });
+          setDownloadNotice('Descargas en pausa');
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      }
+      const seriesResumeAllBtn = document.getElementById('sebitv-series-resume-all');
+      if (seriesResumeAllBtn && item.id) {
+        seriesResumeAllBtn.onclick = async () => {
+          seriesResumeAllBtn.disabled = true;
+          await api('/api/downloads/resume', {
+            method: 'POST',
+            body: JSON.stringify({ all: true, itemId: item.id }),
+          });
+          setDownloadNotice('Descargas reanudadas');
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      }
+      const seriesCancelAllBtn = document.getElementById('sebitv-series-cancel-all');
+      if (seriesCancelAllBtn && item.id) {
+        seriesCancelAllBtn.onclick = async () => {
+          seriesCancelAllBtn.disabled = true;
+          await api('/api/downloads/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ all: true, itemId: item.id }),
+          });
+          setDownloadNotice('Descargas canceladas');
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      }
+
+      body.querySelectorAll('[data-ep-pause]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const epId = Number(btn.getAttribute('data-ep-pause'));
+          await api('/api/downloads/pause', {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'episode', id: epId }),
+          });
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      });
+
+      body.querySelectorAll('[data-ep-resume]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const epId = Number(btn.getAttribute('data-ep-resume'));
+          await api('/api/downloads/resume', {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'episode', id: epId }),
+          });
+          await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
+        };
+      });
+
+      body.querySelectorAll('[data-ep-cancel]').forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const epId = Number(btn.getAttribute('data-ep-cancel'));
+          await api('/api/downloads/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ kind: 'episode', id: epId }),
+          });
+          setDownloadNotice('Descarga cancelada');
           await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
         };
       });
@@ -1513,6 +1716,7 @@
       const { active } = await api('/api/downloads/active');
       if (!active || active.length === 0) {
         body.innerHTML = `
+          ${renderDownloadNoticeHtml()}
           <div style="text-align:center;padding:42px 20px;color:var(--sebi-muted);">
             <div style="margin-bottom:8px;opacity:0.5;">${ico('download', 'lg')}</div>
             <div>No hay ninguna descarga en curso en este momento.</div>
@@ -1520,11 +1724,35 @@
         `;
         return;
       }
+
+      const canPauseCount = active.filter((d) =>
+        ['downloading', 'searching', 'queued'].includes(d.status)
+      ).length;
+      const pausedCount = active.filter((d) => d.status === 'paused').length;
+
       body.innerHTML = `
-        <div class="sebitv-section-title">${ico('download')}<span>Descargas en Curso (${active.length})</span></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin:14px 0 12px;">
+          <div class="sebitv-section-title" style="margin:0;">${ico('download')}<span>Descargas en Curso (${active.length})</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${
+              canPauseCount > 0
+                ? `<button class="sebitv-pill-btn secondary" id="sebitv-dl-pause-all">${ico('pause', 'sm')}<span>Pausar todas</span></button>`
+                : ''
+            }
+            ${
+              pausedCount > 0
+                ? `<button class="sebitv-pill-btn" id="sebitv-dl-resume-all">${ico('play', 'sm')}<span>Reanudar todas</span></button>`
+                : ''
+            }
+            <button class="sebitv-pill-btn danger" id="sebitv-dl-cancel-all">${ico('close', 'sm')}<span>Cancelar todas</span></button>
+          </div>
+        </div>
+        ${renderDownloadNoticeHtml()}
         ${active
-          .map(
-            (d) => `
+          .map((d) => {
+            const isPaused = d.status === 'paused';
+            const isQueued = d.status === 'queued';
+            return `
           <div class="sebitv-episode-row" style="cursor:pointer" data-dl-open="${esc(
             d.kind === 'movie' ? 'movie' : 'tv'
           )}" data-tmdb="${esc(d.tmdbId || '')}">
@@ -1532,20 +1760,105 @@
               <div class="sebitv-ep-title">${esc(d.title)}</div>
               <div class="sebitv-ep-desc">${esc(d.subtitle || '')} — ${esc(d.statusMessage || d.status)}</div>
             </div>
-            <div class="sebitv-progress-box">
-              <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;">
-                ${ico('spinner', 'sm sebitv-spin')}
-                <span>${Math.round(d.progress || 0)}% ${formatSpeed(d.downloadSpeed)}</span>
+            <div class="sebitv-ep-actions">
+              <div class="sebitv-progress-box ${isPaused ? 'is-paused' : isQueued ? 'is-queued' : ''}">
+                <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;">
+                  ${
+                    isPaused
+                      ? ico('pause', 'sm')
+                      : isQueued
+                        ? ico('clock', 'sm')
+                        : ico('spinner', 'sm sebitv-spin')
+                  }
+                  <span>${Math.round(d.progress || 0)}% ${
+                    isPaused || isQueued ? '' : formatSpeed(d.downloadSpeed)
+                  }</span>
+                </div>
+                <div class="sebitv-progress-bar-bg">
+                  <div class="sebitv-progress-bar-fill ${isPaused ? 'is-paused' : ''}" style="width:${Math.min(
+                    100,
+                    isQueued ? 0 : d.progress || (isPaused ? 0 : 5)
+                  )}%"></div>
+                </div>
               </div>
-              <div class="sebitv-progress-bar-bg">
-                <div class="sebitv-progress-bar-fill" style="width:${Math.min(100, d.progress || 5)}%"></div>
-              </div>
+              ${
+                isPaused
+                  ? `<button class="sebitv-pill-btn icon-only secondary" data-dl-row-resume="1" data-kind="${esc(d.kind)}" data-id="${d.id}" title="Reanudar descarga">${ico('play', 'sm')}</button>`
+                  : d.status !== 'processing'
+                    ? `<button class="sebitv-pill-btn icon-only secondary" data-dl-row-pause="1" data-kind="${esc(d.kind)}" data-id="${d.id}" title="Pausar descarga">${ico('pause', 'sm')}</button>`
+                    : ''
+              }
+              <button class="sebitv-pill-btn icon-only danger" data-dl-row-cancel="1" data-kind="${esc(d.kind)}" data-id="${d.id}" title="Cancelar descarga">${ico('close', 'sm')}</button>
             </div>
           </div>
-        `
-          )
+        `;
+          })
           .join('')}
       `;
+
+      const pauseAllBtn = document.getElementById('sebitv-dl-pause-all');
+      if (pauseAllBtn) {
+        pauseAllBtn.onclick = async () => {
+          pauseAllBtn.disabled = true;
+          await api('/api/downloads/pause', { method: 'POST', body: JSON.stringify({ all: true }) });
+          setDownloadNotice('Descargas en pausa');
+          await backgroundPoll();
+        };
+      }
+      const resumeAllBtn = document.getElementById('sebitv-dl-resume-all');
+      if (resumeAllBtn) {
+        resumeAllBtn.onclick = async () => {
+          resumeAllBtn.disabled = true;
+          await api('/api/downloads/resume', { method: 'POST', body: JSON.stringify({ all: true }) });
+          setDownloadNotice('Descargas reanudadas');
+          await backgroundPoll();
+        };
+      }
+      const cancelAllBtn = document.getElementById('sebitv-dl-cancel-all');
+      if (cancelAllBtn) {
+        cancelAllBtn.onclick = async () => {
+          cancelAllBtn.disabled = true;
+          await api('/api/downloads/cancel', { method: 'POST', body: JSON.stringify({ all: true }) });
+          setDownloadNotice('Descargas canceladas');
+          await backgroundPoll();
+        };
+      }
+
+      body.querySelectorAll('[data-dl-row-pause="1"]').forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          btn.disabled = true;
+          await api('/api/downloads/pause', {
+            method: 'POST',
+            body: JSON.stringify({ kind: btn.getAttribute('data-kind'), id: Number(btn.getAttribute('data-id')) }),
+          });
+          await backgroundPoll();
+        };
+      });
+      body.querySelectorAll('[data-dl-row-resume="1"]').forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          btn.disabled = true;
+          await api('/api/downloads/resume', {
+            method: 'POST',
+            body: JSON.stringify({ kind: btn.getAttribute('data-kind'), id: Number(btn.getAttribute('data-id')) }),
+          });
+          await backgroundPoll();
+        };
+      });
+      body.querySelectorAll('[data-dl-row-cancel="1"]').forEach((btn) => {
+        btn.onclick = async (ev) => {
+          ev.stopPropagation();
+          btn.disabled = true;
+          await api('/api/downloads/cancel', {
+            method: 'POST',
+            body: JSON.stringify({ kind: btn.getAttribute('data-kind'), id: Number(btn.getAttribute('data-id')) }),
+          });
+          setDownloadNotice('Descarga cancelada');
+          await backgroundPoll();
+        };
+      });
+
       body.querySelectorAll('[data-dl-open]').forEach((row) => {
         row.onclick = () => {
           const tmdbId = Number(row.getAttribute('data-tmdb'));
@@ -2485,15 +2798,24 @@
               <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">Ver toda la serie</button>
             </div>
           `;
-        } else if (ep.status === 'downloading' || ep.status === 'searching' || ep.status === 'processing') {
+        } else if (
+          ep.status === 'downloading' ||
+          ep.status === 'searching' ||
+          ep.status === 'processing' ||
+          ep.status === 'queued' ||
+          ep.status === 'paused'
+        ) {
           banner.innerHTML = `
             <div style="display:flex;align-items:center;gap:8px;">
-              ${ico('spinner', 'sm sebitv-spin')}
-              <span><strong>Descargando capítulo:</strong> ${Math.round(ep.progress || 0)}% — ${esc(
+              ${ep.status === 'paused' ? ico('pause', 'sm') : ep.status === 'queued' ? ico('clock', 'sm') : ico('spinner', 'sm sebitv-spin')}
+              <span><strong>${ep.status === 'paused' ? 'Descarga en pausa' : ep.status === 'queued' ? 'En cola' : 'Descargando capítulo'}:</strong> ${Math.round(ep.progress || 0)}% — ${esc(
                 ep.status_message || ep.status
               )}.</span>
             </div>
-            <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">Ver progreso</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">Ver progreso</button>
+              <button class="sebitv-pill-btn danger" id="sebitv-nat-cancel-ep">${ico('close', 'sm')}<span>Cancelar</span></button>
+            </div>
           `;
         } else {
           banner.innerHTML = `
@@ -2525,6 +2847,17 @@
         if (delBtn) {
           delBtn.onclick = async () => {
             await api(`/api/media/episode/${ep.id}`, { method: 'DELETE' });
+            window.location.reload();
+          };
+        }
+        const cancelNatBtn = banner.querySelector('#sebitv-nat-cancel-ep');
+        if (cancelNatBtn) {
+          cancelNatBtn.onclick = async () => {
+            cancelNatBtn.disabled = true;
+            await api('/api/downloads/cancel', {
+              method: 'POST',
+              body: JSON.stringify({ kind: 'episode', id: ep.id }),
+            });
             window.location.reload();
           };
         }

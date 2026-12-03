@@ -156,6 +156,54 @@ export class QbitClient {
     }
   }
 
+  async pauseTorrents(hashes) {
+    const list = (Array.isArray(hashes) ? hashes : [hashes])
+      .filter(Boolean)
+      .map((h) => String(h).toLowerCase());
+    if (list.length === 0) return;
+    const joined = [...new Set(list)].join('|');
+    try {
+      // qBittorrent v5.x reemplazó /pause por /stop
+      await this.#request('/api/v2/torrents/stop', {
+        method: 'POST',
+        form: { hashes: joined },
+      });
+    } catch (err) {
+      if (String(err.message).includes('HTTP 404')) {
+        await this.#request('/api/v2/torrents/pause', {
+          method: 'POST',
+          form: { hashes: joined },
+        });
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async resumeTorrents(hashes) {
+    const list = (Array.isArray(hashes) ? hashes : [hashes])
+      .filter(Boolean)
+      .map((h) => String(h).toLowerCase());
+    if (list.length === 0) return;
+    const joined = [...new Set(list)].join('|');
+    try {
+      // qBittorrent v5.x reemplazó /resume por /start
+      await this.#request('/api/v2/torrents/start', {
+        method: 'POST',
+        form: { hashes: joined },
+      });
+    } catch (err) {
+      if (String(err.message).includes('HTTP 404')) {
+        await this.#request('/api/v2/torrents/resume', {
+          method: 'POST',
+          form: { hashes: joined },
+        });
+        return;
+      }
+      throw err;
+    }
+  }
+
   async deleteTorrent(hash, deleteFiles = true) {
     if (!hash) return;
     await this.#request('/api/v2/torrents/delete', {

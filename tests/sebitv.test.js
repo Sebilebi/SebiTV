@@ -2179,3 +2179,242 @@ test('v1.8.1 (Narnia 1 y 2): acepta AVI Dual sin etiquetas ISO, parsea Peerflix,
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.2: Pausar todas, Reanudar todas y Cancelar todas eliminan el 100% de archivos parciales (50%, .!qB, .parts) sin tocar capítulos ya instalados', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-pause-cancel-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  db.setSetting('multiUserMigratedV1', '1');
+
+  const downloadsRoot = path.join(tmpDir, 'downloads');
+  const mediaRoot = path.join(tmpDir, 'library');
+  fs.mkdirSync(downloadsRoot, { recursive: true });
+  fs.mkdirSync(mediaRoot, { recursive: true });
+
+  const pausedCalls = [];
+  const resumedCalls = [];
+  const deletedTorrents = [];
+  const packHash = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555';
+  const movieHash = 'ffff6666aaaa7777bbbb8888cccc9999dddd0000';
+
+  const packFiles = [
+    { index: 0, name: 'Naruto.S01.Pack/Naruto - S01E01.mkv', size: 800e6, progress: 1 },
+    { index: 1, name: 'Naruto.S01.Pack/Naruto - S01E02.mkv', size: 800e6, progress: 0.5 },
+    { index: 2, name: 'Naruto.S01.Pack/Naruto - S01E03.mkv', size: 800e6, progress: 0.25 },
+  ];
+  const movieFiles = [{ index: 0, name: 'Inception.2010.1080p.Castellano.mkv', size: 4e9, progress: 0.5 }];
+
+  const mockQbit = {
+    getTorrentByHash: async (h) => ({ hash: h.toLowerCase(), state: 'pausedDL' }),
+    getTorrentFiles: async (h) => {
+      if (h.toLowerCase() === packHash) return packFiles;
+      if (h.toLowerCase() === movieHash) return movieFiles;
+      return [];
+    },
+    selectOnlyNeededFiles: async () => {},
+    pauseTorrents: async (hashes) => {
+      pausedCalls.push(...hashes);
+    },
+    resumeTorrents: async (hashes) => {
+      resumedCalls.push(...hashes);
+    },
+    deleteTorrent: async (h, deleteFiles) => {
+      deletedTorrents.push({ hash: h.toLowerCase(), deleteFiles });
+    },
+  };
+
+  const { SebiEngine } = await import('../src/engine.js');
+  const engine = new SebiEngine({
+    getConfig: () => ({
+      mediaRoot,
+      jellyfinMediaRoot: '/data/media',
+      downloadsRoot,
+      windowBehind: 1,
+      windowAhead: 1,
+      movieRetentionHours: 48,
+      pollIntervalSeconds: 5,
+    }),
+    db,
+    catalog: {},
+    indexers: {
+      searchTorrentioByImdb: async () => [],
+      searchNyaa: async () => [],
+      searchNyaaNonEnglish: async () => [],
+      searchKnaben: async () => [],
+      searchApibay: async () => [],
+      searchExt: async () => [],
+      searchProwlarr: async () => [],
+    },
+    qbit: mockQbit,
+    jellyfin: {
+      findItemByTmdb: async () => null,
+      notifyMediaUpdated: async () => {},
+      refreshLibraries: async () => {},
+    },
+  });
+
+  try {
+    const show = db.upsertCatalogItem({
+      tmdbId: 46260,
+      mediaType: 'tv',
+      isAnime: true,
+      imdbId: 'tt0409591',
+      title: 'Naruto',
+      originalTitle: 'Naruto',
+      year: 2002,
+      folderPath: path.join(mediaRoot, '_pool', 'anime', 'Naruto (2002)'),
+      searchTitles: ['Naruto'],
+    });
+    db.upsertSeason({ itemId: show.id, seasonNumber: 1, title: 'Temporada 1', episodeCount: 5 });
+    const epIds = [];
+    for (let e = 1; e <= 5; e++) {
+      db.upsertEpisode({ itemId: show.id, seasonNumber: 1, episodeNumber: e, absNumber: e, title: `Cap ${e}` });
+      epIds.push(db.getEpisodeByCoords(show.id, 1, e).id);
+    }
+
+    // Crear en disco la carpeta del pack en /downloads:
+    // - Cap 1 ya instalado (100% hardlinkeado en _pool y en carpeta personal de Sebilebi)
+    // - Cap 2 al 50% parcial + .!qB
+    // - Cap 3 al 25% parcial + .!qB + archivo .parts de libtorrent
+    const packDir = path.join(downloadsRoot, 'Naruto.S01.Pack');
+    fs.mkdirSync(packDir, { recursive: true });
+    const dlEp1 = path.join(packDir, 'Naruto - S01E01.mkv');
+    const dlEp2 = path.join(packDir, 'Naruto - S01E02.mkv');
+    const dlEp2Qb = `${dlEp2}.!qB`;
+    const dlEp3 = path.join(packDir, 'Naruto - S01E03.mkv');
+    const dlParts = path.join(packDir, `.${packHash}.parts`);
+    fs.writeFileSync(dlEp1, 'FULL_VIDEO_EPISODE_1_VALIDATED');
+    fs.writeFileSync(dlEp2, 'HALF_50_PERCENT_PARTIAL_EP2');
+    fs.writeFileSync(dlEp2Qb, 'HALF_50_PERCENT_QB_TEMP_EP2');
+    fs.writeFileSync(dlEp3, 'QUARTER_25_PERCENT_PARTIAL_EP3');
+    fs.writeFileSync(dlParts, 'LIBTORRENT_BOUNDARY_PARTS');
+
+    const poolEp1Dir = path.join(show.folder_path, 'Season 01');
+    fs.mkdirSync(poolEp1Dir, { recursive: true });
+    const poolEp1 = path.join(poolEp1Dir, 'Naruto - S01E01.mkv');
+    fs.linkSync(dlEp1, poolEp1);
+    db.updateEpisodeState(epIds[0], {
+      status: 'available',
+      statusMessage: 'Disponible en Jellyfin',
+      progress: 100,
+      pinned: true,
+      torrentHash: packHash,
+      torrentFileIndex: 0,
+      torrentIsPack: true,
+      filePath: poolEp1,
+    });
+    await engine.linkEpisodeForUser('user-sebilebi', show, db.getEpisodeById(epIds[0]), { notify: false });
+    db.setUserSeasonPinned('user-sebilebi', show.id, 1, true);
+
+    // Cap 2 (50%) y Cap 3 (25%) descargándose; Cap 4 y Cap 5 en cola ('queued')
+    db.updateEpisodeState(epIds[1], {
+      status: 'downloading',
+      statusMessage: 'Descargando 50%',
+      progress: 50,
+      downloadSpeed: 1_500_000,
+      torrentHash: packHash,
+      torrentFileIndex: 1,
+      torrentIsPack: true,
+    });
+    db.setUserEpisodeState('user-sebilebi', epIds[1], show.id, { wanted: true, pinned: true });
+
+    db.updateEpisodeState(epIds[2], {
+      status: 'downloading',
+      statusMessage: 'Descargando 25%',
+      progress: 25,
+      downloadSpeed: 900_000,
+      torrentHash: packHash,
+      torrentFileIndex: 2,
+      torrentIsPack: true,
+    });
+    db.setUserEpisodeState('user-sebilebi', epIds[2], show.id, { wanted: true, pinned: true });
+
+    for (const qId of [epIds[3], epIds[4]]) {
+      db.updateEpisodeState(qId, { status: 'queued', statusMessage: 'En cola', progress: 0 });
+      db.setUserEpisodeState('user-sebilebi', qId, show.id, { wanted: true, pinned: true });
+    }
+
+    // También una película al 50% en descarga
+    const mov = db.upsertCatalogItem({
+      tmdbId: 27205,
+      mediaType: 'movie',
+      isAnime: false,
+      imdbId: 'tt1375666',
+      title: 'Origen',
+      originalTitle: 'Inception',
+      year: 2010,
+      folderPath: path.join(mediaRoot, '_pool', 'movies', 'Origen (2010)'),
+      searchTitles: ['Origen', 'Inception'],
+    });
+    const dlMov = path.join(downloadsRoot, 'Inception.2010.1080p.Castellano.mkv');
+    fs.writeFileSync(`${dlMov}.!qB`, 'MOVIE_50_PERCENT_PARTIAL_DATA');
+    db.updateMovieDownloadState(mov.id, {
+      status: 'downloading',
+      statusMessage: 'Descargando 50%',
+      progress: 50,
+      torrentHash: movieHash,
+      torrentFileIndex: 0,
+    });
+    db.setUserItemState('user-sebilebi', mov.id, { wanted: true });
+
+    // 1. Pausar todas -> pausa torrents activos y congela capítulos en descarga y en cola, sin tocar Cap 1 ('available')
+    const pRes = await engine.pauseAllDownloads({ userId: 'user-sebilebi' });
+    assert.equal(pRes.pausedCount, 5); // Ep 2, 3, 4, 5 + Película
+    assert.equal(db.getEpisodeById(epIds[0]).status, 'available');
+    assert.equal(db.getEpisodeById(epIds[1]).status, 'paused');
+    assert.equal(db.getEpisodeById(epIds[1]).progress, 50);
+    assert.equal(db.getEpisodeById(epIds[3]).status, 'paused');
+    assert.equal(db.getCatalogItemById(mov.id).status, 'paused');
+    assert.ok(pausedCalls.includes(packHash));
+    assert.ok(pausedCalls.includes(movieHash));
+
+    // 2. Reanudar todas -> reanuda Cap 2, Cap 3 y Película en qBittorrent, y devuelve Cap 4 y 5 a cola
+    //    (anulamos #drainQueuedEpisodes simulando queueDrainRunning=true para inspeccionar el estado exacto antes de buscar)
+    engine.queueDrainRunning = true;
+    const rRes = await engine.resumeAllDownloads({ userId: 'user-sebilebi' });
+    assert.equal(rRes.resumedCount, 5);
+    assert.equal(db.getEpisodeById(epIds[1]).status, 'downloading');
+    assert.equal(db.getEpisodeById(epIds[2]).status, 'downloading');
+    assert.equal(db.getEpisodeById(epIds[3]).status, 'queued');
+    assert.equal(db.getCatalogItemById(mov.id).status, 'downloading');
+    assert.ok(resumedCalls.includes(packHash));
+    assert.ok(resumedCalls.includes(movieHash));
+
+    // 3. Cancelación individual del Cap 2 (50%) mientras el Cap 3 (25%) sigue activo en el mismo pack:
+    //    borra el 50% parcial y el .!qB del Cap 2 sin borrar el Cap 3 ni el Cap 1
+    await engine.cancelDownload({ kind: 'episode', id: epIds[1], userId: 'user-sebilebi' });
+    assert.equal(db.getEpisodeById(epIds[1]).status, 'missing');
+    assert.equal(db.getEpisodeById(epIds[1]).progress, 0);
+    assert.equal(fs.existsSync(dlEp2), false);
+    assert.equal(fs.existsSync(dlEp2Qb), false);
+    assert.equal(fs.existsSync(dlEp3), true); // Cap 3 sigue descargándose
+    assert.equal(deletedTorrents.length, 0); // El pack sigue vivo para Cap 3
+
+    // 4. Cancelar todas -> cancela Cap 3 (25%), Cap 4-5 (en cola) y Película (50%):
+    //    - Elimina 100% de archivos residuales en /downloads (.mkv parcial, .!qB, .parts y subcarpeta vacía del pack)
+    //    - Mantiene el Cap 1 YA INSTALADO ('available') 100% intacto y fijado en _pool y en el perfil de Sebilebi
+    const cRes = await engine.cancelAllDownloads({ userId: 'user-sebilebi' });
+    assert.equal(cRes.cancelledCount, 4); // Ep 3, 4, 5 + Película
+    assert.equal(fs.existsSync(dlEp3), false);
+    assert.equal(fs.existsSync(dlParts), false);
+    assert.equal(fs.existsSync(packDir), false); // Carpeta del pack limpia por completo
+    assert.equal(fs.existsSync(`${dlMov}.!qB`), false); // Película al 50% limpia por completo
+    assert.equal(deletedTorrents.length, 2);
+    assert.ok(deletedTorrents.every((d) => d.deleteFiles === true));
+
+    // Verificar que el Cap 1 ya instalado NO se tocó en absoluto
+    const ep1After = db.getEpisodeById(epIds[0]);
+    const sebiEp1Path = engine.getUserEpisodeFilePath('user-sebilebi', show, ep1After);
+    assert.equal(ep1After.status, 'available');
+    assert.equal(fs.existsSync(poolEp1), true);
+    assert.equal(fs.readFileSync(poolEp1, 'utf8'), 'FULL_VIDEO_EPISODE_1_VALIDATED');
+    assert.equal(fs.existsSync(sebiEp1Path), true);
+    assert.equal(db.isEpisodePinnedForUser('user-sebilebi', ep1After), true);
+    assert.equal(db.isEpisodePinnedForUser('user-sebilebi', db.getEpisodeById(epIds[1])), false);
+    assert.equal(db.getActiveEpisodeDownloads().length, 0);
+    assert.equal(db.getActiveMovieDownloads().length, 0);
+  } finally {
+    engine.queueDrainRunning = false;
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
