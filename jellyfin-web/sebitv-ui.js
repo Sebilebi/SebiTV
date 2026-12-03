@@ -15,7 +15,7 @@
     currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'logs' | 'settings'
     detailKey: null, // { mediaType, tmdbId, selectedSeason }
     activeDownloadsCount: 0,
-    isJellyfinAdmin: true,
+    isJellyfinAdmin: false,
     pollTimer: null,
     lastHash: '',
     dlNotice: null,
@@ -336,8 +336,49 @@
     }
   }
 
+  function syncAdminTabsInModal() {
+    if (!state.overlayOpen) return;
+    const navWrap = document.querySelector('#sebitv-overlay .sebitv-nav-tabs');
+    if (!navWrap) return;
+    const existingLogs = document.getElementById('sebitv-nav-logs');
+    const existingCfg = document.getElementById('sebitv-nav-cfg');
+
+    if (state.isJellyfinAdmin === true) {
+      if (!existingLogs) {
+        const logsBtn = document.createElement('button');
+        logsBtn.className = 'sebitv-nav-tab';
+        logsBtn.id = 'sebitv-nav-logs';
+        logsBtn.setAttribute('data-nav', 'logs');
+        logsBtn.innerHTML = `${ico('logs', 'sm')}<span>Logs</span>`;
+        logsBtn.onclick = () => renderLogsInModal();
+        navWrap.appendChild(logsBtn);
+      }
+      if (!existingCfg) {
+        const cfgBtn = document.createElement('button');
+        cfgBtn.className = 'sebitv-nav-tab';
+        cfgBtn.id = 'sebitv-nav-cfg';
+        cfgBtn.setAttribute('data-nav', 'settings');
+        cfgBtn.setAttribute('title', 'Ajustes');
+        cfgBtn.innerHTML = `${ico('settings', 'sm')}<span>Ajustes</span>`;
+        cfgBtn.onclick = () => renderSettingsInModal();
+        navWrap.appendChild(cfgBtn);
+      }
+      updateActiveNavTab(state.currentView);
+    } else {
+      existingLogs?.remove();
+      existingCfg?.remove();
+      if (state.currentView === 'logs' || state.currentView === 'settings') {
+        renderDiscoverInModal();
+      }
+    }
+  }
+
   async function openOverlay(view = 'discover', detailParams = null) {
     state.overlayOpen = true;
+    await syncBrowserJellyfinToken();
+    if ((view === 'logs' || view === 'settings') && state.isJellyfinAdmin !== true) {
+      view = 'discover';
+    }
     state.currentView = view;
     if (detailParams) state.detailKey = detailParams;
 
@@ -364,7 +405,7 @@
               ${ico('devices', 'sm')}<span>Vincular App</span>
             </button>
             ${
-              state.isJellyfinAdmin !== false
+              state.isJellyfinAdmin === true
                 ? `
             <button class="sebitv-nav-tab" id="sebitv-nav-logs" data-nav="logs">
               ${ico('logs', 'sm')}<span>Logs</span>
@@ -462,14 +503,19 @@
       if (!data.configured) {
         body.innerHTML = `
           <div style="text-align:center;padding:30px 10px;">
-            <h3>Activa tu Catálogo Global Gratuito (TMDB)</h3>
+            <h3>Catálogo Global en preparación</h3>
             <p style="color:var(--sebi-muted);max-width:560px;margin:10px auto 20px;">
               ${esc(data.message)}
             </p>
-            <button class="sebitv-pill-btn" id="sebitv-goto-cfg">${ico('settings', 'sm')}<span>Configurar TMDB API Key</span></button>
+            ${
+              state.isJellyfinAdmin === true
+                ? `<button class="sebitv-pill-btn" id="sebitv-goto-cfg">${ico('settings', 'sm')}<span>Configurar TMDB API Key</span></button>`
+                : ''
+            }
           </div>
         `;
-        document.getElementById('sebitv-goto-cfg').onclick = () => renderSettingsInModal();
+        const gotoCfg = document.getElementById('sebitv-goto-cfg');
+        if (gotoCfg) gotoCfg.onclick = () => renderSettingsInModal();
         return;
       }
 
@@ -574,11 +620,28 @@
     return { token, userId };
   }
 
+  let tokenSyncInFlight = null;
   async function syncBrowserJellyfinToken() {
-    try {
-      const { token, userId } = getCurrentJellyfinCredentials();
-      if (token && state.syncedTokenValue !== token) {
+    const { token, userId } = getCurrentJellyfinCredentials();
+    if (!token) {
+      const hadAdmin = state.isJellyfinAdmin;
+      state.isJellyfinAdmin = false;
+      state.tokenSynced = false;
+      state.syncedTokenValue = '';
+      state.currentUserId = '';
+      if (hadAdmin) syncAdminTabsInModal();
+      return;
+    }
+    if (state.syncedTokenValue === token) return;
+    if (tokenSyncInFlight) return tokenSyncInFlight;
+
+    tokenSyncInFlight = (async () => {
+      try {
         const prevUser = state.currentUserId || '';
+        const prevAdmin = state.isJellyfinAdmin;
+        state.isJellyfinAdmin = false;
+        if (prevAdmin) syncAdminTabsInModal();
+
         const res = await api('/api/jellyfin-auth', {
           method: 'POST',
           body: JSON.stringify({ accessToken: token, userId }),
@@ -587,17 +650,20 @@
           state.tokenSynced = true;
           state.syncedTokenValue = token;
           state.currentUserId = res.userId || userId || '';
-          if (typeof res.isAdmin === 'boolean') {
-            state.isJellyfinAdmin = res.isAdmin;
-          }
+          state.isJellyfinAdmin = res.isAdmin === true;
+          syncAdminTabsInModal();
           if (prevUser && state.currentUserId && prevUser !== state.currentUserId) {
             injectHomeDiscoverRows(true);
           }
         }
+      } catch {
+        // Silenciar hasta que el usuario inicie sesión en Jellyfin
+      } finally {
+        tokenSyncInFlight = null;
       }
-    } catch {
-      // Silenciar hasta que el usuario inicie sesión en Jellyfin
-    }
+    })();
+
+    return tokenSyncInFlight;
   }
 
   /* =========================================================================
@@ -635,7 +701,7 @@
               ${ico('pin', 'sm')}<span>${item.pinned ? 'Fijada (No borrar)' : 'Fijar película'}</span>
             </button>
             <button class="sebitv-pill-btn danger" id="sebitv-del-movie">${ico('trash', 'sm')}<span>${
-              state.isJellyfinAdmin !== false ? 'Desinstalar vídeo' : 'Quitar de mi perfil'
+              state.isJellyfinAdmin === true ? 'Desinstalar vídeo' : 'Quitar de mi perfil'
             }</span></button>
           `;
         } else if (item.status === 'cached') {
@@ -825,7 +891,7 @@
                       ep.ownPinned ? '1' : '0'
                     }" title="Fijar para no borrar automáticamente">${ico('pin', 'sm')}</button>
                     <button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="${
-                      state.isJellyfinAdmin !== false ? 'Quitar / Desinstalar archivo' : 'Quitar de mi perfil'
+                      state.isJellyfinAdmin === true ? 'Quitar / Desinstalar archivo' : 'Quitar de mi perfil'
                     }">${ico('trash', 'sm')}</button>
                   `;
                 } else if (ep.status === 'cached') {
@@ -2448,6 +2514,9 @@
   }
 
   async function renderLogsInModal(filterLevel = '') {
+    if (state.isJellyfinAdmin !== true) {
+      return renderDiscoverInModal();
+    }
     state.currentView = 'logs';
     updateActiveNavTab('logs');
     const body = document.getElementById('sebitv-modal-body');
@@ -2525,6 +2594,9 @@
   }
 
   async function renderSettingsInModal() {
+    if (state.isJellyfinAdmin !== true) {
+      return renderDiscoverInModal();
+    }
     state.currentView = 'settings';
     updateActiveNavTab('settings');
     const body = document.getElementById('sebitv-modal-body');
@@ -2674,7 +2746,11 @@
             <div>
               <strong>SebiTV listo:</strong> Añade tu <code>TMDB_API_KEY</code> gratuita para explorar todo el catálogo mundial aquí mismo.
             </div>
-            <button class="sebitv-pill-btn" id="sebitv-banner-cfg">${ico('settings', 'sm')}<span>Configurar TMDB</span></button>
+            ${
+              state.isJellyfinAdmin === true
+                ? `<button class="sebitv-pill-btn" id="sebitv-banner-cfg">${ico('settings', 'sm')}<span>Configurar TMDB</span></button>`
+                : ''
+            }
           </div>
         `;
         wrapper.dataset.loaded = '1';
@@ -2786,7 +2862,7 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">${ico('tv', 'sm')}<span>Gestionar capítulos</span></button>
               <button class="sebitv-pill-btn danger" id="sebitv-nat-del-ep">${ico('trash', 'sm')}<span>${
-                state.isJellyfinAdmin !== false ? 'Desinstalar capítulo' : 'Quitar de mi perfil'
+                state.isJellyfinAdmin === true ? 'Desinstalar capítulo' : 'Quitar de mi perfil'
               }</span></button>
             </div>
           `;
@@ -2895,11 +2971,9 @@
             <button class="sebitv-pill-btn ${item.pinned ? 'pinned' : 'secondary'}" id="sebitv-nat-pin-mov">
               ${ico('pin', 'sm')}<span>${item.pinned ? 'Película Fijada' : 'Fijar Película'}</span>
             </button>
-            ${
-              state.isJellyfinAdmin !== false
-                ? `<button class="sebitv-pill-btn danger" id="sebitv-nat-del-mov">${ico('trash', 'sm')}<span>Desinstalar Película</span></button>`
-                : ''
-            }
+            <button class="sebitv-pill-btn danger" id="sebitv-nat-del-mov">${ico('trash', 'sm')}<span>${
+              state.isJellyfinAdmin === true ? 'Desinstalar Película' : 'Quitar de mi perfil'
+            }</span></button>
           </div>
         `;
         detailContainer.prepend(banner);
@@ -2910,10 +2984,13 @@
           });
           window.location.reload();
         };
-        banner.querySelector('#sebitv-nat-del-mov').onclick = async () => {
-          await api(`/api/media/movie/${item.id}`, { method: 'DELETE' });
-          window.location.hash = '#/home';
-        };
+        const natDelMovBtn = banner.querySelector('#sebitv-nat-del-mov');
+        if (natDelMovBtn) {
+          natDelMovBtn.onclick = async () => {
+            await api(`/api/media/movie/${item.id}`, { method: 'DELETE' });
+            window.location.hash = '#/home';
+          };
+        }
       }
     } catch {
       // Ignorar errores transitorios

@@ -2418,3 +2418,146 @@ test('v1.8.2: Pausar todas, Reanudar todas y Cancelar todas eliminan el 100% de 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.3: Logs y Ajustes solo son visibles y accesibles para cuentas de Jellyfin con permisos de administrador', async () => {
+  const httpMod = await import('node:http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-admin-rbac-test-'));
+  const prevDataDir = process.env.DATA_DIR;
+  const prevMediaRoot = process.env.MEDIA_ROOT;
+  const prevDlRoot = process.env.DOWNLOADS_ROOT;
+  const prevJfUrl = process.env.JELLYFIN_URL;
+
+  const mockJf = httpMod.createServer((req, res) => {
+    const tok = req.headers['x-emby-token'] || '';
+    if (req.url === '/System/Info/Public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: 'srv-1', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (req.url === '/Users/Me') {
+      if (tok === 'tok-admin-sebi') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            Id: '11111111-2222-3333-4444-555555555555',
+            Name: 'Sebilebi',
+            Policy: { IsAdministrator: true, IsDisabled: false },
+          })
+        );
+        return;
+      }
+      if (tok === 'tok-guest-amigo') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            Id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            Name: 'Amigo',
+            Policy: { IsAdministrator: false, IsDisabled: false },
+          })
+        );
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.url === '/Users') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (req.url?.startsWith('/Library/Refresh')) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  process.env.DATA_DIR = path.join(tmpDir, 'config');
+  process.env.MEDIA_ROOT = path.join(tmpDir, 'library');
+  process.env.DOWNLOADS_ROOT = path.join(tmpDir, 'downloads');
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+
+  const app = createSebiApp();
+  app.db.setSetting('multiUserMigratedV1', '1');
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+  try {
+    // 1. Verificar estado por defecto en sebitv-ui.js: isJellyfinAdmin arranca en false y exige === true
+    const uiSource = fs.readFileSync(path.join(process.cwd(), 'jellyfin-web', 'sebitv-ui.js'), 'utf8');
+    assert.match(uiSource, /isJellyfinAdmin:\s*false/);
+    assert.equal(uiSource.includes('state.isJellyfinAdmin !== false'), false);
+
+    // 2. El administrador inicia sesión -> /api/jellyfin-auth devuelve isAdmin: true
+    const adminAuthRes = await fetch(`${baseUrl}/api/jellyfin-auth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: 'tok-admin-sebi', userId: '11111111-2222-3333-4444-555555555555' }),
+    });
+    const adminAuth = await adminAuthRes.json();
+    assert.equal(adminAuth.ok, true);
+    assert.equal(adminAuth.isAdmin, true);
+
+    // 3. Un usuario registrado SIN permisos de administrador inicia sesión -> isAdmin: false (incluso pasando un userId ajeno/antiguo)
+    const guestAuthRes = await fetch(`${baseUrl}/api/jellyfin-auth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessToken: 'tok-guest-amigo', userId: '11111111-2222-3333-4444-555555555555' }),
+    });
+    const guestAuth = await guestAuthRes.json();
+    assert.equal(guestAuth.ok, true);
+    assert.equal(guestAuth.isAdmin, false);
+
+    // 4. Usuario NO administrador recibe HTTP 403 en /api/logs, /api/logs/raw y GET/POST /api/settings
+    for (const ep of ['/api/logs', '/api/logs/raw', '/api/settings']) {
+      const rGuest = await fetch(`${baseUrl}${ep}`, {
+        headers: { 'X-Jellyfin-Token': 'tok-guest-amigo' },
+      });
+      assert.equal(rGuest.status, 403, `Se esperaba 403 para usuario no-admin en ${ep}`);
+
+      const rAnon = await fetch(`${baseUrl}${ep}`);
+      assert.equal(rAnon.status, 403, `Se esperaba 403 sin token en ${ep}`);
+    }
+
+    const postCfgGuest = await fetch(`${baseUrl}/api/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-guest-amigo' },
+      body: JSON.stringify({ windowAhead: 9 }),
+    });
+    assert.equal(postCfgGuest.status, 403);
+
+    // Pero el usuario NO administrador SÍ puede usar normalmente sus Preferencias y Descargas
+    const guestPrefs = await fetch(`${baseUrl}/api/preferences`, {
+      headers: { 'X-Jellyfin-Token': 'tok-guest-amigo' },
+    });
+    assert.equal(guestPrefs.status, 200);
+
+    // 5. El usuario ADMINISTRADOR sí tiene acceso completo (200 OK) a /api/logs, /api/logs/raw y /api/settings
+    for (const ep of ['/api/logs', '/api/logs/raw', '/api/settings']) {
+      const rAdmin = await fetch(`${baseUrl}${ep}`, {
+        headers: { 'X-Jellyfin-Token': 'tok-admin-sebi' },
+      });
+      assert.equal(rAdmin.status, 200, `Se esperaba 200 para admin en ${ep}`);
+    }
+  } finally {
+    app.engine.stop();
+    await new Promise((r) => app.server.close(r));
+    app.db.close();
+    await new Promise((r) => mockJf.close(r));
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+    if (prevMediaRoot === undefined) delete process.env.MEDIA_ROOT;
+    else process.env.MEDIA_ROOT = prevMediaRoot;
+    if (prevDlRoot === undefined) delete process.env.DOWNLOADS_ROOT;
+    else process.env.DOWNLOADS_ROOT = prevDlRoot;
+    if (prevJfUrl === undefined) delete process.env.JELLYFIN_URL;
+    else process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

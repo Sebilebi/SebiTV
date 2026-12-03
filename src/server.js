@@ -51,22 +51,49 @@ export function createSebiApp() {
   const remoteGate = new RemoteAuthGate(db, getConfig, jellyfin);
   const callerAuthCache = new Map(); // token -> { userId, isAdmin, ts }
 
-  const resolveCallerUserId = async (req, url, body = null) => {
-    const rawTok = String(req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || '').trim();
-    const rawUser = String(req.headers['x-jellyfin-user'] || url.searchParams.get('userId') || body?.userId || '').trim();
+  const resolveCallerAuth = async (req, url, body = null) => {
+    const rawTok = String(
+      req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || ''
+    ).trim();
+    const rawUser = String(
+      req.headers['x-jellyfin-user'] || url.searchParams.get('userId') || body?.userId || ''
+    ).trim();
     if (rawTok) {
       const cached = callerAuthCache.get(rawTok);
       if (cached && Date.now() - cached.ts < 60_000) {
-        return cached.userId;
+        return { authenticated: true, userId: cached.userId, isAdmin: cached.isAdmin === true, hasToken: true };
       }
       const verified = await jellyfin.verifyUserToken(rawTok, rawUser);
       if (verified.ok && verified.userId) {
         const norm = SebiDatabase.normalizeUserId(verified.userId);
-        callerAuthCache.set(rawTok, { userId: norm, isAdmin: verified.isAdmin, ts: Date.now() });
-        return norm;
+        const isAdmin = verified.isAdmin === true;
+        callerAuthCache.set(rawTok, { userId: norm, isAdmin, ts: Date.now() });
+        return { authenticated: true, userId: norm, isAdmin, hasToken: true };
       }
+      return { authenticated: false, userId: 'default', isAdmin: false, hasToken: true };
     }
-    return rawUser ? SebiDatabase.normalizeUserId(rawUser) : 'default';
+    return {
+      authenticated: false,
+      userId: rawUser ? SebiDatabase.normalizeUserId(rawUser) : 'default',
+      isAdmin: false,
+      hasToken: false,
+    };
+  };
+
+  const resolveCallerUserId = async (req, url, body = null) => {
+    const auth = await resolveCallerAuth(req, url, body);
+    return auth.userId;
+  };
+
+  const ensureAdminRequest = async (req, res, url, body = null) => {
+    const auth = await resolveCallerAuth(req, url, body);
+    if (auth.authenticated && auth.isAdmin === true) return true;
+    if (!auth.hasToken && !isExternalDomainRequest(req)) {
+      const hasMasterAuth = Boolean(await jellyfin.getToken());
+      if (!hasMasterAuth) return true; // Permitir configuración inicial antes de vincular Jellyfin por primera vez
+    }
+    sendJson(res, 403, { error: 'Acceso restringido exclusivamente a administradores de Jellyfin.' });
+    return false;
   };
 
   const resolveRecommendedPublicHost = (req) => {
@@ -169,12 +196,20 @@ export function createSebiApp() {
       if (req.method === 'POST' && pathname === '/api/jellyfin-auth') {
         const { accessToken, userId } = await readJsonBody(req);
         const result = await jellyfin.saveBrowserToken(accessToken, userId);
-        const ok = typeof result === 'object' ? result.ok : Boolean(result);
-        const isAdmin = typeof result === 'object' ? Boolean(result.isAdmin) : ok;
+        const ok = typeof result === 'object' ? Boolean(result.ok) : Boolean(result);
+        const isAdmin = typeof result === 'object' ? result.isAdmin === true : false;
+        const resolvedUid = typeof result === 'object' && result.userId ? result.userId : '';
+        if (ok && accessToken && resolvedUid) {
+          callerAuthCache.set(String(accessToken).trim(), {
+            userId: resolvedUid,
+            isAdmin,
+            ts: Date.now(),
+          });
+        }
         if (ok && isAdmin) {
           await jellyfin.refreshLibraries();
         }
-        sendJson(res, 200, { ok, isAdmin });
+        sendJson(res, 200, { ok, isAdmin, userId: resolvedUid });
         return;
       }
 
@@ -240,8 +275,9 @@ export function createSebiApp() {
         return;
       }
 
-      // 2. Ajustes dinámicos desde la propia interfaz de Jellyfin
+      // 2. Ajustes dinámicos desde la propia interfaz de Jellyfin (solo administradores de Jellyfin)
       if (req.method === 'GET' && pathname === '/api/settings') {
+        if (!(await ensureAdminRequest(req, res, url))) return;
         const cfg = getConfig();
         sendJson(res, 200, {
           tmdbConfigured: catalog.hasTmdbKey(),
@@ -265,6 +301,7 @@ export function createSebiApp() {
 
       if (req.method === 'POST' && pathname === '/api/settings') {
         const body = await readJsonBody(req);
+        if (!(await ensureAdminRequest(req, res, url, body))) return;
         const allowed = [
           'tmdbApiKey',
           'extCookie',
@@ -995,6 +1032,7 @@ export function createSebiApp() {
       }
 
       if (req.method === 'GET' && pathname === '/api/logs') {
+        if (!(await ensureAdminRequest(req, res, url))) return;
         const limit = Number(url.searchParams.get('limit') || '300');
         const level = url.searchParams.get('level') || null;
         const source = url.searchParams.get('source') || null;
@@ -1010,6 +1048,7 @@ export function createSebiApp() {
       }
 
       if (req.method === 'GET' && pathname === '/api/logs/raw') {
+        if (!(await ensureAdminRequest(req, res, url))) return;
         const lines = Number(url.searchParams.get('lines') || '500');
         const text = logger.readTailLines(lines);
         res.writeHead(200, {

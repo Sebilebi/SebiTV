@@ -65,37 +65,14 @@ export class JellyfinClient {
   async saveBrowserToken(accessToken, userId = '') {
     if (!accessToken) return { ok: false, isAdmin: false };
     try {
-      const cfg = this.getConfig();
-      const headers = {
-        Accept: 'application/json',
-        Authorization: this.#authHeader(accessToken),
-        'X-Emby-Authorization': this.#authHeader(accessToken),
-        'X-Emby-Token': accessToken,
-      };
+      // Verificar siempre contra /Users/Me que la sesión pertenezca a una cuenta registrada activa
+      // y comprobar estrictamente Policy.IsAdministrator === true (nunca asumir admin por defecto)
+      const verified = await this.verifyUserToken(accessToken, userId);
+      if (!verified.ok) return { ok: false, isAdmin: false };
 
-      // Verificar identidad y si la sesión del navegador pertenece a un Administrador de Jellyfin
-      let isAdmin = null;
-      let resolvedUserId = JellyfinClient.normalizeId(userId);
-      let resolvedUserName = '';
-      const userEndpoint = userId ? `/Users/${encodeURIComponent(userId)}` : '/Users/Me';
-      const userRes = await fetch(`${cfg.jellyfinUrl}${userEndpoint}`, {
-        headers,
-        signal: AbortSignal.timeout(6000),
-      }).catch(() => null);
-
-      if (userRes?.ok) {
-        const userObj = await userRes.json().catch(() => null);
-        isAdmin = Boolean(userObj?.Policy?.IsAdministrator);
-        if (userObj?.Id) resolvedUserId = JellyfinClient.normalizeId(userObj.Id);
-        resolvedUserName = userObj?.Name || '';
-      } else {
-        const verifyRes = await fetch(`${cfg.jellyfinUrl}/System/Info`, {
-          headers,
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!verifyRes.ok) return { ok: false, isAdmin: false };
-        isAdmin = true;
-      }
+      const isAdmin = verified.isAdmin === true;
+      const resolvedUserId = JellyfinClient.normalizeId(verified.userId);
+      const resolvedUserName = verified.userName || '';
 
       // Solo sobrescribir el token maestro del motor si el usuario es Administrador (nunca con cuentas de amigos)
       if (isAdmin) {
