@@ -3,6 +3,7 @@ import https from 'node:https';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { logger } from './logger.js';
+import { SebiDatabase } from './db.js';
 
 const PRIVATE_HOST_RE =
   /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|sebitv|jellyfin|qbittorrent|.*\.local|.*\.lan|.*\.internal)$/i;
@@ -124,6 +125,7 @@ export class RemoteAuthGate {
     this.jellyfin = jellyfin;
     this.reverifyCache = new Map(); // jti -> timestamp ms
     this.jfUserActiveCache = new Map(); // jfUserId -> timestamp ms
+    this.pairedTokenCache = new Map(); // tokenHash -> { pairId, jfUserId, ts }
     this.activePairings = new Map(); // pairingId -> pairing object
     this.finalizeTokens = new Map(); // oneTimeToken -> { pairId, cookieHeader, expiresAt }
   }
@@ -427,6 +429,58 @@ export class RemoteAuthGate {
     return active;
   }
 
+  async #resolvePairedAppByAuth(jfAuth) {
+    if (!jfAuth?.token) return null;
+    const tokHash = RemoteAuthGate.sha256Hex(jfAuth.token);
+    const now = Date.now();
+
+    const cached = this.pairedTokenCache.get(tokHash);
+    if (cached && now - cached.ts < 60_000) {
+      const cachedRow = this.db.getPairedAppById(cached.pairId);
+      if (cachedRow) return cachedRow;
+      this.pairedTokenCache.delete(tokHash);
+    }
+
+    let row = this.db.findPairedAppByTokenHash(tokHash);
+    if (!row && this.jellyfin) {
+      // Soportar rotación de AccessToken y DeviceId compuesto (<androidId><userUuid>) en ExoPlayer / OkHttp / MediaHTTPConnection:
+      // Si el token es válido en Jellyfin y pertenece a una cuenta que tiene una App vinculada activa en paired_apps, autorizar y cachear.
+      const byDev = jfAuth.deviceId ? this.db.findPairedAppByDeviceId(jfAuth.deviceId) : null;
+      const verified = await this.jellyfin.verifyUserToken(jfAuth.token, byDev?.jf_user_id || '');
+      if (verified.ok && verified.userId) {
+        const normUid = SebiDatabase.normalizeUserId(verified.userId);
+        if (byDev && SebiDatabase.normalizeUserId(byDev.jf_user_id) === normUid) {
+          row = byDev;
+          this.db.updatePairedAppToken(byDev.id, { tokenHash: tokHash });
+        } else {
+          const userApps = this.db.listPairedApps(normUid);
+          if (userApps.length > 0) {
+            row = userApps[0];
+            if (!row.token_hash) {
+              this.db.updatePairedAppToken(row.id, { tokenHash: tokHash });
+            } else {
+              this.db.touchPairedApp(row.id);
+            }
+          }
+        }
+      }
+    }
+
+    if (!row) return null;
+    if (!(await this.#isJellyfinUserStillActive(row.jf_user_id))) {
+      this.db.deletePairedApp(row.id);
+      this.pairedTokenCache.delete(tokHash);
+      return null;
+    }
+
+    this.pairedTokenCache.set(tokHash, {
+      pairId: row.id,
+      jfUserId: SebiDatabase.normalizeUserId(row.jf_user_id),
+      ts: now,
+    });
+    return row;
+  }
+
   async #checkPairedAppAccess(req, res, url) {
     const secret = this.#getSecret();
     const cookies = parseCookies(req.headers.cookie);
@@ -444,29 +498,27 @@ export class RemoteAuthGate {
         sendGhost404(res, [`__sebitv_app=; ${this.#cookieFlags(req, 0)}`]);
         return 'denied';
       }
+      // Si la petición del WebView ya trae un AccessToken rotado/nuevo, pre-sincronizarlo en caché para ExoPlayer
+      const webViewAuth = RemoteAuthGate.extractJellyfinAuth(req, url);
+      if (webViewAuth.token) {
+        const wHash = RemoteAuthGate.sha256Hex(webViewAuth.token);
+        if (row.token_hash !== wHash) {
+          this.db.updatePairedAppToken(row.id, { tokenHash: wHash });
+        }
+        this.pairedTokenCache.set(wHash, {
+          pairId: row.id,
+          jfUserId: SebiDatabase.normalizeUserId(row.jf_user_id),
+          ts: Date.now(),
+        });
+      }
       return 'allowed';
     }
 
-    // 2. Peticiones nativas del reproductor/SDK (OkHttp, ExoPlayer, AVPlayer, libmpv) con Token o DeviceId
+    // 2. Peticiones nativas del reproductor/SDK (OkHttp, ExoPlayer, AVPlayer, libmpv, MediaHTTPConnection) con Token o api_key
     const jfAuth = RemoteAuthGate.extractJellyfinAuth(req, url);
     if (jfAuth.token) {
-      const tokHash = RemoteAuthGate.sha256Hex(jfAuth.token);
-      let row = this.db.findPairedAppByTokenHash(tokHash);
-      if (!row && jfAuth.deviceId && this.jellyfin) {
-        const byDev = this.db.findPairedAppByDeviceId(jfAuth.deviceId);
-        if (byDev) {
-          const verified = await this.jellyfin.verifyUserToken(jfAuth.token, byDev.jf_user_id);
-          if (verified.ok && verified.userId === byDev.jf_user_id) {
-            this.db.updatePairedAppToken(byDev.id, { tokenHash: tokHash });
-            row = byDev;
-          }
-        }
-      }
+      const row = await this.#resolvePairedAppByAuth(jfAuth);
       if (row) {
-        if (!(await this.#isJellyfinUserStillActive(row.jf_user_id))) {
-          this.db.deletePairedApp(row.id);
-          return 'none';
-        }
         return 'allowed';
       }
     }
@@ -799,7 +851,7 @@ export class RemoteAuthGate {
     return false;
   }
 
-  checkWebSocketAccess(req) {
+  async checkWebSocketAccess(req) {
     if (!isExternalDomainRequest(req)) return true;
     const cfg = this.getConfig();
     if (!this.#resolveAuthentikEndpoints(cfg)) return false;
@@ -815,8 +867,9 @@ export class RemoteAuthGate {
 
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const jfAuth = RemoteAuthGate.extractJellyfinAuth(req, url);
-    if (jfAuth.token && this.db.findPairedAppByTokenHash(RemoteAuthGate.sha256Hex(jfAuth.token))) {
-      return true;
+    if (jfAuth.token) {
+      const row = await this.#resolvePairedAppByAuth(jfAuth);
+      if (row) return true;
     }
     return false;
   }
@@ -876,8 +929,14 @@ export function proxyHttpToJellyfin(req, res, jellyfinUrl) {
 }
 
 export function attachJellyfinWebSocketProxy(server, getConfig, gate) {
-  server.on('upgrade', (req, clientSocket, head) => {
-    if (!gate.checkWebSocketAccess(req)) {
+  server.on('upgrade', async (req, clientSocket, head) => {
+    let allowed = false;
+    try {
+      allowed = await gate.checkWebSocketAccess(req);
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) {
       clientSocket.write('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
       clientSocket.destroy();
       return;

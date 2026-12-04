@@ -179,8 +179,19 @@
   });
 
   window.addEventListener('unhandledrejection', (ev) => {
-    const msg = String(ev.reason?.message || ev.reason || 'Promesa rechazada');
-    if (msg === '[object Response]' || msg.includes('AbortError')) return;
+    if (ev.reason === undefined || ev.reason === null) return;
+    const msg = String(ev.reason?.message || ev.reason || '').trim();
+    if (!msg) return;
+    if (
+      msg === '[object Response]' ||
+      msg.includes('AbortError') ||
+      msg.includes('ActionSheet closed without resolving') ||
+      msg.includes('Dialog closed') ||
+      msg.includes('Loading CSS chunk') ||
+      msg.includes('Loading chunk')
+    ) {
+      return;
+    }
     uiLog('window.unhandledrejection', msg, null, 'ERROR');
   });
 
@@ -941,12 +952,25 @@
                     <button class="sebitv-pill-btn icon-only danger" data-ep-cancel="${ep.id}" title="Cancelar descarga">${ico('close', 'sm')}</button>
                   `;
                 } else {
-                  actionHtml = `
-                    <button class="sebitv-pill-btn" data-ep-dl="1" data-epid="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}">
-                      ${ico('download', 'sm')}<span>Descargar</span>
-                    </button>
-                    <button class="sebitv-pill-btn icon-only secondary" data-ep-pick="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}" title="Explorar versiones e idiomas">${ico('search', 'sm')}</button>
-                  `;
+                  const epAirRaw = String(ep.air_date || ep.airDate || '').trim();
+                  const isFutureEp =
+                    ep.status === 'missing' &&
+                    /^\d{4}-\d{2}-\d{2}$/.test(epAirRaw) &&
+                    Date.parse(`${epAirRaw}T00:00:00Z`) > Date.now() + 2 * 86400 * 1000;
+                  if (isFutureEp) {
+                    actionHtml = `
+                      <span class="sebitv-rule-pill" style="opacity:0.75;" title="Este capítulo aún no se ha estrenado">
+                        ${ico('clock', 'sm')}<span>Próximamente (${esc(epAirRaw)})</span>
+                      </span>
+                    `;
+                  } else {
+                    actionHtml = `
+                      <button class="sebitv-pill-btn" data-ep-dl="1" data-epid="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}">
+                        ${ico('download', 'sm')}<span>Descargar</span>
+                      </button>
+                      <button class="sebitv-pill-btn icon-only secondary" data-ep-pick="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}" title="Explorar versiones e idiomas">${ico('search', 'sm')}</button>
+                    `;
+                  }
                 }
 
                 return `
@@ -3006,8 +3030,11 @@
      ========================================================================= */
   async function backgroundPoll() {
     syncHudVisibility();
+    if (state.pairClaimInProgress) return;
     try {
       await syncBrowserJellyfinToken();
+      const creds = getCurrentJellyfinCredentials();
+      if (!creds.token) return;
       const { active } = await api('/api/downloads/active');
       const count = active?.length || 0;
       const prevCount = state.activeDownloadsCount;
@@ -3087,9 +3114,14 @@
     });
   });
 
-  function boot() {
+  async function boot() {
     injectProfileMenuOption();
-    tryAutoClaimPairedApp();
+    state.pairClaimInProgress = true;
+    try {
+      await tryAutoClaimPairedApp();
+    } finally {
+      state.pairClaimInProgress = false;
+    }
     syncBrowserJellyfinToken();
     setTimeout(onRouteOrDomChange, 800);
     observer.observe(document.body, { childList: true, subtree: true });

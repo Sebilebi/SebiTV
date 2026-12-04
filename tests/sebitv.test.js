@@ -8,7 +8,7 @@ import { extractInfoHashFromMagnet, parseExtSearchHtml, parseNyaaRssXml, parseTo
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent } from '../src/scorer.js';
 import { inspectReleaseLanguages } from '../src/preferences.js';
 import { evaluateMediaStreams } from '../src/media.js';
-import { computeSlidingWindowActions } from '../src/engine.js';
+import { computeSlidingWindowActions, isUnreleasedFutureEpisode } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
 
@@ -2558,6 +2558,262 @@ test('v1.8.3: Logs y Ajustes solo son visibles y accesibles para cuentas de Jell
     else process.env.DOWNLOADS_ROOT = prevDlRoot;
     if (prevJfUrl === undefined) delete process.env.JELLYFIN_URL;
     else process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.4: Reproducción Android ExoPlayer con token rotado/DeviceId compuesto (OsK4r.exe), desambiguación Pokémon 1997, capítulos futuros y cooldown ext.to', async () => {
+  const httpMod = await import('node:http');
+  const { RemoteAuthGate } = await import('../src/remote-gate.js');
+  const { JellyfinClient } = await import('../src/jellyfin.js');
+  const { IndexerHub } = await import('../src/indexers.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v184-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+
+  let usersMeAuthHeaderSawEngine = false;
+  const mockJf = httpMod.createServer((req, res) => {
+    const tok = req.headers['x-emby-token'] || '';
+    if (req.url === '/System/Info/Public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: 'srv-sebi', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (req.url === '/Users/Me') {
+      if (String(req.headers.authorization || '').includes('SebiTV-Engine')) {
+        usersMeAuthHeaderSawEngine = true;
+      }
+      if (tok === 'tok-osk4r-rotated-exoplayer') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            Id: '0687906e10cc4ea98e32ebf6bded9ab6',
+            Name: 'OsK4r.exe',
+            Policy: { IsAdministrator: false, IsDisabled: false },
+          })
+        );
+        return;
+      }
+      if (tok === 'tok-unpaired-stranger') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            Id: '99999999111122223333444455556666',
+            Name: 'NoVinculado',
+            Policy: { IsAdministrator: false, IsDisabled: false },
+          })
+        );
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.url?.startsWith('/Users/0687906e')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: '0687906e10cc4ea98e32ebf6bded9ab6', Policy: { IsDisabled: false } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  try {
+    const getCfg = () => ({
+      jellyfinUrl: `http://127.0.0.1:${jfPort}`,
+      authentikClientId: 'sebitv-client',
+      authentikAuthorizeUrl: 'https://auth.sebilebi.dev/application/o/authorize/',
+      extBaseUrl: `http://127.0.0.1:${jfPort}`,
+      extUserAgent: 'SebiTV-Test',
+      extCookie: '',
+    });
+    const jf = new JellyfinClient(getCfg, db);
+    const gate = new RemoteAuthGate(db, getCfg, jf);
+
+    // 1. Simular vinculación previa de OsK4r.exe (con UUID con guiones y deviceId corto de WebView)
+    db.upsertPairedApp({
+      id: 'a0287a899ceef3cc1e4eaec7',
+      deviceId: 'aecd621dee22cb89',
+      deviceName: 'Redmi+Note+13+Pro',
+      appName: 'Jellyfin for Android',
+      jfUserId: '0687906e-10cc-4ea9-8e32-ebf6bded9ab6',
+      jfUserName: 'OsK4r.exe',
+      tokenHash: RemoteAuthGate.sha256Hex('tok-initial-old-quickconnect'),
+    });
+
+    const makeMockRes = () => ({
+      statusCode: 200,
+      headers: {},
+      writeHead(code, hdrs = {}) {
+        this.statusCode = code;
+        this.headers = hdrs;
+      },
+      end() {},
+    });
+
+    // a) ExoPlayer pide /Items/ep1/PlaybackInfo SIN cookies, con Token rotado y DeviceId compuesto (<androidId><dashedUserId>)
+    const exoPlaybackReq = {
+      method: 'POST',
+      url: '/Items/ep1/PlaybackInfo',
+      headers: {
+        host: 'sebitv.sebilebi.dev',
+        'cf-ray': '12345-MAD',
+        'user-agent': 'Jellyfin Android/2.7.3 (Linux; Android 14; Redmi Note 13 Pro) ExoPlayerLib/2.19.1',
+        authorization:
+          'MediaBrowser Client="Jellyfin Android", Device="Redmi Note 13 Pro", DeviceId="aecd621dee22cb890687906e-10cc-4ea9-8e32-ebf6bded9ab6", Version="2.7.3", Token="tok-osk4r-rotated-exoplayer"',
+      },
+    };
+    const res1 = makeMockRes();
+    const allowExoInfo = await gate.checkHttpAccess(
+      exoPlaybackReq,
+      res1,
+      new URL('https://sebitv.sebilebi.dev/Items/ep1/PlaybackInfo')
+    );
+    assert.equal(allowExoInfo, true, 'ExoPlayer PlaybackInfo debe ser autorizado sin devolver 404');
+    assert.equal(
+      usersMeAuthHeaderSawEngine,
+      false,
+      'verifyUserToken NO debe enviar cabecera SebiTV-Engine que sobrescriba el DeviceName móvil'
+    );
+
+    // b) ExoPlayer / MediaHTTPConnection pide /Videos/ep1/master.m3u8?api_key=... SIN cookies y SIN DeviceId
+    const hlsReq = {
+      method: 'GET',
+      url: '/Videos/ep1/master.m3u8?api_key=tok-osk4r-rotated-exoplayer',
+      headers: {
+        host: 'sebitv.sebilebi.dev',
+        'cf-ray': '12346-MAD',
+        'user-agent': 'Dalvik/2.1.0 (Linux; U; Android 14; Redmi Note 13 Pro)',
+      },
+    };
+    const res2 = makeMockRes();
+    const allowHls = await gate.checkHttpAccess(
+      hlsReq,
+      res2,
+      new URL('https://sebitv.sebilebi.dev/Videos/ep1/master.m3u8?api_key=tok-osk4r-rotated-exoplayer')
+    );
+    assert.equal(allowHls, true, 'Stream HLS/directo con api_key de cuenta vinculada debe pasar');
+
+    // c) WebSocket nativo con api_key rotado sin cookies también pasa
+    const wsOk = await gate.checkWebSocketAccess({
+      url: '/socket?api_key=tok-osk4r-rotated-exoplayer&deviceId=aecd621dee22cb890687906e-10cc-4ea9-8e32-ebf6bded9ab6',
+      headers: { host: 'sebitv.sebilebi.dev', 'cf-ray': '12347-MAD' },
+    });
+    assert.equal(wsOk, true);
+
+    // d) Cuenta sin App vinculada o visitante externo sigue recibiendo Ghost 404 (0 bytes)
+    const strangerReq = {
+      method: 'GET',
+      url: '/Videos/ep1/master.m3u8?api_key=tok-unpaired-stranger',
+      headers: { host: 'sebitv.sebilebi.dev', 'cf-ray': '12348-MAD' },
+    };
+    const resStranger = makeMockRes();
+    const allowStranger = await gate.checkHttpAccess(
+      strangerReq,
+      resStranger,
+      new URL('https://sebitv.sebilebi.dev/Videos/ep1/master.m3u8?api_key=tok-unpaired-stranger')
+    );
+    assert.equal(allowStranger, false);
+    assert.equal(resStranger.statusCode, 404);
+
+    // 2. Desambiguación Pokémon (1997, Indigo League) vs Sun & Moon / Master Journeys / S20v2 + [English-Dubbed]
+    const engDubLang = inspectReleaseLanguages(
+      '[AnimeRG] Pokémon (EP 0001-0059) Indigo League Part 1 [1080p] [English-Dubbed] [Multi-Sub] | 👤 4 ⚙️ NyaaSi | Dubbed / Multi Subs / 🇬🇧'
+    );
+    assert.equal(engDubLang.hasEngDubOnly, true);
+    assert.equal(engDubLang.hasJapaneseAudio, false);
+
+    const pkPool = [
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio 1080p — [DragsterPS] Pokémon Sun & Moon S01 [1080p] [Multi-Audio] [Multi-Subs] | [DragsterPS] Pokémon Sun & Moon S01E02.mkv | 👤 11 ⚙️ NyaaSi | Multi Audio / Multi Subs',
+        seeders: 11,
+        sizeBytes: 1e9,
+      },
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio 1080p — Pokemon.Master.Journeys.The.Series.S01.1080p.NF.WEB-DL-NanDesuKa | S01E02.mkv | 👤 4 ⚙️ NyaaSi',
+        seeders: 4,
+        sizeBytes: 700e6,
+      },
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio 1080p — Pokemon S01-21 Dubbed-Dual Audio | Pokemon Seasons 20-/S20v2/[DragsterPS] Pokémon Sun & Moon S01E02.mkv | 👤 4 ⚙️ NyaaSi | Multi Subs',
+        seeders: 4,
+        sizeBytes: 1e9,
+      },
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio 1080p — [DragsterPS] Pokémon Indigo League [1080p] [Multi-Audio] [Multi-Subs] [v2] | [DragsterPS] Pokémon Indigo League E02.mkv | 👤 5 ⚙️ NyaaSi | Multi Audio / Multi Subs',
+        seeders: 5,
+        sizeBytes: 800e6,
+      },
+    ];
+    const pkRanked = scoreAndFilterCandidates(pkPool, {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: ['Pokémon', 'Pokemon', 'Pocket Monsters'],
+      seasonNumber: 1,
+      episodeNumber: 2,
+      totalRegularSeasons: 25,
+    });
+    assert.equal(pkRanked.length, 1);
+    assert.match(pkRanked[0].title, /Indigo League/);
+
+    // 3. Capítulos futuros aún no estrenados (ej. Black Clover S02E11..S02E26 en 2027) no entran en prefetch ni cola
+    const nowRef = Date.parse('2026-12-04T15:00:00Z');
+    assert.equal(isUnreleasedFutureEpisode({ air_date: '2026-12-05' }, nowRef), false);
+    assert.equal(isUnreleasedFutureEpisode({ air_date: '2027-03-27' }, nowRef), true);
+    const winActions = computeSlidingWindowActions(
+      [
+        { id: 10, season_number: 2, episode_number: 10, status: 'available', air_date: '2026-12-05' },
+        { id: 11, season_number: 2, episode_number: 11, status: 'missing', air_date: '2099-12-12' },
+      ],
+      10,
+      { behind: 1, ahead: 1, isPinnedFn: () => false }
+    );
+    assert.equal(winActions.prefetch.length, 0);
+
+    // 4. Cooldown de 10 min ante reto Cloudflare 403 en ext.to evita inundar los logs con llamadas repetidas
+    let extHits = 0;
+    const mockCf = httpMod.createServer((_req, res) => {
+      extHits++;
+      res.writeHead(403, { 'cf-mitigated': 'challenge', 'Content-Type': 'text/html' });
+      res.end('<html>Just a moment...</html>');
+    });
+    await new Promise((r) => mockCf.listen(0, '127.0.0.1', r));
+    const cfPort = mockCf.address().port;
+    try {
+      let curCookie = '';
+      const hub = new IndexerHub(() => ({
+        extBaseUrl: `http://127.0.0.1:${cfPort}`,
+        extUserAgent: 'SebiTV',
+        extCookie: curCookie,
+      }));
+      await hub.searchExt({ query: 'Black Clover 01', category: 7 });
+      await hub.searchExt({ query: 'Black Clover S01E01', category: 7 });
+      await hub.searchExt({ query: 'Black Clover Castellano', category: 2 });
+      assert.equal(extHits, 1, 'Tras el primer 403 de Cloudflare, las consultas paralelas/sucesivas quedan en pausa sin golpear ext.to');
+      curCookie = 'cf_clearance=nueva_cookie';
+      await hub.searchExt({ query: 'Black Clover 01', category: 7 });
+      assert.equal(extHits, 2, 'Al configurar una nueva cookie en Ajustes se reactiva al instante');
+    } finally {
+      await new Promise((r) => mockCf.close(r));
+    }
+  } finally {
+    db.close();
+    await new Promise((r) => mockJf.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

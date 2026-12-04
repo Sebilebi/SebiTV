@@ -7,6 +7,7 @@ export class JellyfinClient {
     this.db = db;
     this.bootstrapped = false;
     this.provisionedUserIds = new Set();
+    this.cachedPublicInfo = null;
   }
 
   static normalizeId(id = '') {
@@ -573,24 +574,36 @@ export class JellyfinClient {
       signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) throw new Error(`Jellyfin /System/Info/Public devolvió HTTP ${res.status}`);
-    return res.json();
+    const info = await res.json();
+    if (info?.Id) this.cachedPublicInfo = info;
+    return info;
   }
 
   async verifyUserToken(accessToken, userIdHint = '') {
     if (!accessToken) return { ok: false };
     try {
       const cfg = this.getConfig();
+      // Usar exclusivamente X-Emby-Token sin cabecera MediaBrowser Device="SebiTV-Engine",
+      // evitando que Jellyfin sobrescriba el DeviceName/AppVersion real del móvil o navegador del usuario.
       const headers = {
         Accept: 'application/json',
-        Authorization: this.#authHeader(accessToken),
-        'X-Emby-Authorization': this.#authHeader(accessToken),
         'X-Emby-Token': accessToken,
       };
-      const [pubRes, meRes] = await Promise.all([
-        fetch(`${cfg.jellyfinUrl}/System/Info/Public`, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(6000) }),
+      const [pubInfo, meRes] = await Promise.all([
+        this.cachedPublicInfo
+          ? Promise.resolve(this.cachedPublicInfo)
+          : fetch(`${cfg.jellyfinUrl}/System/Info/Public`, {
+              headers: { Accept: 'application/json' },
+              signal: AbortSignal.timeout(6000),
+            })
+              .then((r) => (r.ok ? r.json() : {}))
+              .then((info) => {
+                if (info?.Id) this.cachedPublicInfo = info;
+                return info;
+              })
+              .catch(() => ({})),
         fetch(`${cfg.jellyfinUrl}/Users/Me`, { headers, signal: AbortSignal.timeout(6000) }),
       ]);
-      const pubInfo = pubRes.ok ? await pubRes.json().catch(() => ({})) : {};
       let userObj = meRes.ok ? await meRes.json().catch(() => null) : null;
       if (!userObj && userIdHint) {
         const uRes = await fetch(`${cfg.jellyfinUrl}/Users/${encodeURIComponent(userIdHint)}`, {

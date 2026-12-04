@@ -17,8 +17,14 @@ const SEQUEL_TOKENS = [
   'vigilante',
   'vigilantes',
   'illegals',
+  'horizons',
+  'journeys',
+  'xyz',
   'z',
 ];
+
+const POKEMON_SPINOFF_RE =
+  /\b(sun[\s._-]*(?:&|and)[\s._-]*moon|diamond[\s._-]*(?:&|and)[\s._-]*pearl|black[\s._-]*(?:&|and)[\s._-]*white|advanced[\s._-]*(?:generation|battle|challenge)|best[\s._-]*wishes|master[\s._-]*journeys|ultimate[\s._-]*journeys|xy(?:\s|&|\b))\b/i;
 
 function normalizeText(s = '') {
   return String(s || '')
@@ -74,6 +80,15 @@ export function matchesTitle(releaseTitle, acceptedTitles = []) {
       }
     }
     if (hasConflictingSaga) continue;
+
+    // Desambiguar Pokémon clásico (1997, Indigo League) frente a secuelas independientes indexadas bajo el mismo IMDb (Sun & Moon, XY, Journeys...)
+    if (
+      (normTarget === 'pokemon' || normTarget === 'pocket monsters') &&
+      POKEMON_SPINOFF_RE.test(releaseTitle) &&
+      !acceptedTitles.some((at) => POKEMON_SPINOFF_RE.test(at))
+    ) {
+      continue;
+    }
 
     if (words.length === 1) {
       const w = words[0];
@@ -667,7 +682,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     })();
     const isTrustedRegionalImdbTracker =
       isExactImdbStream &&
-      /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|nyaa|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || '')) &&
+      /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || '')) &&
       matchesDistinctiveAnchor;
 
     if (!isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles)) {
@@ -704,8 +719,17 @@ export function scoreAndFilterCandidates(candidates, context) {
           !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(title)
             ? title.match(/\((19\d{2}|20\d{2})\)/)
             : null;
+        // Detectar subcarpetas de otra temporada dentro de packs multi-temporada en Torrentio (ej. "Pokemon S01-21 | Pokemon Seasons 20-/S20v2/...")
+        const subFolderSeasonMatch = title.match(/\/s0*(\d{1,2})(?:v\d)?\//i);
+        const hasWrongSubFolderSeason =
+          seasonNumber > 0 &&
+          !hasExactLongEpisodeTag &&
+          subFolderSeasonMatch &&
+          Number(subFolderSeasonMatch[1]) !== seasonNumber;
+
         if (
           hasShiftedImdbLongEp ||
+          hasWrongSubFolderSeason ||
           (parenYear && Math.abs(Number(parenYear[1]) - episodeYear) > 1) ||
           (seasonNumber === 0 && ((explicitSeason !== null && explicitSeason > 0) || hasFinalSeason || hasArcNamedSubSeason)) ||
           (seasonNumber > 0 && hasArcNamedSubSeason && seasonNumber < totalRegularSeasons) ||

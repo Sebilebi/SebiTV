@@ -249,7 +249,10 @@ export function inspectReleaseLanguages(rawTitle = '') {
       !/\b(multisub|multi-subs|multi[\s._-]*sub)\b/i.test(t)) ||
       (hasFilenameSpaAudio && flagCount >= 3 && !flagsAreSubtitlesOnly));
 
-  const hasEngDubOnly = /\b(eng(?:lish)?[\s._-]*dub(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(t);
+  const hasDualOrMultiAudioTag = /\b(dual[\s._-]*audio|multi[\s._-]*audio)\b/i.test(t);
+  const hasEngDubOnly =
+    !hasDualOrMultiAudioTag &&
+    /\b(eng(?:lish)?[\s._-]*dub(?:bed)?(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(t);
   const hasJapaneseAudio =
     !hasEngDubOnly &&
     (hasJpFlag ||

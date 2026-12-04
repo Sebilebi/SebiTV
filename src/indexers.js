@@ -352,6 +352,8 @@ export class IndexerHub {
   constructor(getConfig) {
     this.getConfig = getConfig;
     this.lastExtStatus = { ok: null, message: 'Sin probar' };
+    this.extChallengeUntil = 0;
+    this.extChallengeCookieSnap = '';
   }
 
   #extHeaders(extra = {}) {
@@ -370,6 +372,10 @@ export class IndexerHub {
 
   async searchExt({ query, category = null, imdbId = null }) {
     const cfg = this.getConfig();
+    const curCookie = String(cfg.extCookie || '');
+    if (this.extChallengeUntil > Date.now() && curCookie === this.extChallengeCookieSnap) {
+      return [];
+    }
     const url = new URL(`${cfg.extBaseUrl}/browse/`);
     if (query) url.searchParams.set('q', query);
     if (category) url.searchParams.set('cat', String(category));
@@ -389,21 +395,28 @@ export class IndexerHub {
         res.headers.get('cf-mitigated') === 'challenge' ||
         /Just a moment\.\.\.|challenge-platform|cf-turnstile/i.test(body)
       ) {
+        const wasAlreadyCoolingDown =
+          this.extChallengeUntil > Date.now() && curCookie === this.extChallengeCookieSnap;
+        this.extChallengeUntil = Date.now() + 10 * 60_000;
+        this.extChallengeCookieSnap = curCookie;
         this.lastExtStatus = {
           ok: false,
           blockedByChallenge: true,
           message:
             'ext.to solicita verificación Cloudflare en esta IP (usando respaldos automáticos MejorTorrent/Wolfmax/Nyaa/Knaben).',
         };
-        logger.warn('INDEXER', 'ext.challenge', `ext.to bloqueado por Cloudflare para "${query || imdbId}"`, {
-          status: res.status,
-          query,
-          category,
-          imdbId,
-        });
+        if (!wasAlreadyCoolingDown) {
+          logger.warn('INDEXER', 'ext.challenge', `ext.to bloqueado por Cloudflare para "${query || imdbId}" (en pausa 10 min, usando respaldos)`, {
+            status: res.status,
+            query,
+            category,
+            imdbId,
+          });
+        }
         return [];
       }
 
+      this.extChallengeUntil = 0;
       if (!res.ok) {
         this.lastExtStatus = { ok: false, message: `ext.to HTTP ${res.status}` };
         logger.warn('INDEXER', 'ext.http_error', `ext.to devolvió HTTP ${res.status}`, { query, category, imdbId });
@@ -416,7 +429,7 @@ export class IndexerHub {
       return parsed;
     } catch (err) {
       this.lastExtStatus = { ok: false, message: `Error conectando a ext.to: ${err.message}` };
-      logger.error('INDEXER', 'ext.error', `Fallo consultando ext.to: ${err.message}`, { query, category, imdbId });
+      logger.warn('INDEXER', 'ext.error', `Fallo consultando ext.to: ${err.message}`, { query, category, imdbId });
       return [];
     }
   }

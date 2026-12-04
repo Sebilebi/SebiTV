@@ -559,9 +559,10 @@ export class SebiDatabase {
     authentikSub = null,
     authentikUsername = null,
   }) {
+    const normUid = SebiDatabase.normalizeUserId(jfUserId);
     const existing = this.db
-      .prepare('SELECT id FROM paired_apps WHERE device_id = ? AND jf_user_id = ?')
-      .get(deviceId, jfUserId);
+      .prepare("SELECT id FROM paired_apps WHERE device_id = ? AND REPLACE(LOWER(jf_user_id), '-', '') = ?")
+      .get(deviceId, normUid);
     const finalId = existing?.id || id;
     this.db
       .prepare(
@@ -585,7 +586,7 @@ export class SebiDatabase {
         deviceId,
         deviceName,
         appName,
-        jfUserId,
+        normUid,
         jfUserName,
         tokenHash,
         authentikSub,
@@ -622,27 +623,39 @@ export class SebiDatabase {
 
   findPairedAppByDeviceId(deviceId) {
     if (!deviceId) return null;
-    return (
+    const exact =
       this.db
         .prepare('SELECT * FROM paired_apps WHERE device_id = ? ORDER BY last_seen_at DESC LIMIT 1')
-        .get(deviceId) || null
+        .get(deviceId) || null;
+    if (exact) return exact;
+    // Jellyfin for Android concatena <androidId><userUuidConGuiones> como DeviceId nativo en ExoPlayer/OkHttp
+    const all = this.db.prepare('SELECT * FROM paired_apps ORDER BY last_seen_at DESC').all();
+    return (
+      all.find(
+        (r) =>
+          r.device_id &&
+          r.device_id.length >= 8 &&
+          (deviceId.startsWith(r.device_id) || r.device_id.startsWith(deviceId))
+      ) || null
     );
   }
 
   listPairedApps(jfUserId = null) {
     if (jfUserId) {
+      const normUid = SebiDatabase.normalizeUserId(jfUserId);
       return this.db
-        .prepare('SELECT * FROM paired_apps WHERE jf_user_id = ? ORDER BY last_seen_at DESC')
-        .all(jfUserId);
+        .prepare("SELECT * FROM paired_apps WHERE REPLACE(LOWER(jf_user_id), '-', '') = ? ORDER BY last_seen_at DESC")
+        .all(normUid);
     }
     return this.db.prepare('SELECT * FROM paired_apps ORDER BY last_seen_at DESC').all();
   }
 
   deletePairedApp(id, restrictJfUserId = null) {
     if (restrictJfUserId) {
+      const normUid = SebiDatabase.normalizeUserId(restrictJfUserId);
       const res = this.db
-        .prepare('DELETE FROM paired_apps WHERE id = ? AND jf_user_id = ?')
-        .run(id, restrictJfUserId);
+        .prepare("DELETE FROM paired_apps WHERE id = ? AND REPLACE(LOWER(jf_user_id), '-', '') = ?")
+        .run(id, normUid);
       return (res?.changes || 0) > 0;
     }
     const res = this.db.prepare('DELETE FROM paired_apps WHERE id = ?').run(id);

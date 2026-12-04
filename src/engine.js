@@ -47,6 +47,14 @@ function extractDistinctiveSubtitle(title = '') {
   return sub.length >= 6 && sub.split(' ').length >= 2 ? sub : null;
 }
 
+export function isUnreleasedFutureEpisode(ep, nowMs = Date.now()) {
+  const raw = String(ep?.air_date || ep?.airDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
+  const airMs = Date.parse(`${raw}T00:00:00Z`);
+  if (!Number.isFinite(airMs)) return false;
+  return airMs > nowMs + 2 * 86400 * 1000;
+}
+
 /**
  * Calcula los índices de la ventana deslizante [idx - behind .. idx + ahead]
  * y cuáles deben pre-descargarse vs borrarse.
@@ -69,7 +77,7 @@ export function computeSlidingWindowActions(regularEpisodes, currentEpisodeId, {
   const prefetch = [];
   for (let i = idx + 1; i <= maxKeep; i++) {
     const ep = ordered[i];
-    if (ep.status === 'missing') {
+    if (ep.status === 'missing' && !isUnreleasedFutureEpisode(ep)) {
       prefetch.push(ep);
     }
   }
@@ -103,6 +111,8 @@ export class SebiEngine {
     this.noAltSlowKeys = new Set();
     this.episodeInitiatingUser = new Map(); // episodeId -> userId
     this.movieInitiatingUser = new Map(); // itemId -> userId
+    this.autoRetryCounts = new Map(); // 'ep:id' | 'mov:id' -> number
+    this.stateSanitizedOnce = false;
     this.queueDrainRunning = false;
   }
 
@@ -131,6 +141,21 @@ export class SebiEngine {
   }
 
   async tick() {
+    if (!this.stateSanitizedOnce) {
+      this.stateSanitizedOnce = true;
+      try {
+        this.db.db
+          .prepare("UPDATE episodes SET status_message = NULL WHERE status = 'missing' AND status_message LIKE 'Descargando%'")
+          .run();
+        this.db.db
+          .prepare(
+            "UPDATE episodes SET status = 'missing', status_message = NULL WHERE status = 'error' AND air_date > date('now', '+2 days')"
+          )
+          .run();
+      } catch {
+        // ignore sqlite cleanup errors
+      }
+    }
     await this.#migrateLegacySharedLibraryIfNeeded();
     await this.jellyfin.ensureBootstrap();
     this.#drainQueuedEpisodes();
@@ -696,7 +721,11 @@ export class SebiEngine {
     return merged;
   }
 
-  async searchEpisodeCandidates(item, ep, { allLanguages = false, statsOut = null, extraRejectedHashes = [], userId = null } = {}) {
+  async searchEpisodeCandidates(
+    item,
+    ep,
+    { allLanguages = false, ignoreStoredRejected = false, statsOut = null, extraRejectedHashes = [], userId = null } = {}
+  ) {
     const cfg = this.getConfig();
     const preferences = getPreferences(this.db, userId);
     const rawTitles = JSON.parse(item.search_titles_json || '[]');
@@ -726,7 +755,7 @@ export class SebiEngine {
             return [];
           })
       );
-      if (!item.is_anime && typeof this.indexers.searchPeerflixByImdb === 'function') {
+      if (typeof this.indexers.searchPeerflixByImdb === 'function') {
         tasks.push(
           this.indexers
             .searchPeerflixByImdb({
@@ -860,7 +889,10 @@ export class SebiEngine {
 
     const rejectedHashes = allLanguages
       ? []
-      : [...JSON.parse(ep.rejected_hashes_json || '[]'), ...extraRejectedHashes];
+      : [
+          ...(ignoreStoredRejected ? [] : JSON.parse(ep.rejected_hashes_json || '[]')),
+          ...extraRejectedHashes,
+        ];
     const allowExternalSubFallback = Boolean(cfg.subdlApiKey);
     const statsNormal = statsOut || {
       raw: 0,
@@ -975,7 +1007,10 @@ export class SebiEngine {
     return merged;
   }
 
-  async searchMovieCandidates(item, { allLanguages = false, statsOut = null, extraRejectedHashes = [], userId = null } = {}) {
+  async searchMovieCandidates(
+    item,
+    { allLanguages = false, ignoreStoredRejected = false, statsOut = null, extraRejectedHashes = [], userId = null } = {}
+  ) {
     const cfg = this.getConfig();
     const preferences = getPreferences(this.db, userId);
     const rawTitles = JSON.parse(item.search_titles_json || '[]');
@@ -993,7 +1028,7 @@ export class SebiEngine {
             return [];
           })
       );
-      if (!item.is_anime && typeof this.indexers.searchPeerflixByImdb === 'function') {
+      if (typeof this.indexers.searchPeerflixByImdb === 'function') {
         tasks.push(
           this.indexers
             .searchPeerflixByImdb({ imdbId: item.imdb_id, mediaType: 'movie' })
@@ -1078,7 +1113,10 @@ export class SebiEngine {
     const allNormal = batches.flat();
     const rejectedHashes = allLanguages
       ? []
-      : [...JSON.parse(item.rejected_hashes_json || '[]'), ...extraRejectedHashes];
+      : [
+          ...(ignoreStoredRejected ? [] : JSON.parse(item.rejected_hashes_json || '[]')),
+          ...extraRejectedHashes,
+        ];
     const allowExternalSubFallback = Boolean(cfg.subdlApiKey);
     const statsMovie = statsOut || {
       raw: 0,
@@ -1208,12 +1246,37 @@ export class SebiEngine {
 
   async requestEpisodeDownload(
     episodeId,
-    { pin = false, manualCandidate = null, userId = 'default', resetRejected = false, fromQueue = false } = {}
+    {
+      pin = false,
+      manualCandidate = null,
+      userId = 'default',
+      resetRejected = false,
+      fromQueue = false,
+      isAutoRetry = false,
+    } = {}
   ) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const ep = this.db.getEpisodeById(Number(episodeId));
     if (!ep) throw new Error('Episodio no encontrado en SebiTV.');
     const item = this.db.getCatalogItemById(ep.item_id);
+
+    if (!isAutoRetry) {
+      this.autoRetryCounts.delete(`ep:${ep.id}`);
+    }
+
+    // Si el capítulo aún no se ha estrenado (fecha de emisión futura > +2 días) y no es selección manual de Lupa, no lanzar búsqueda falsa
+    if (!manualCandidate && ep.status !== 'available' && isUnreleasedFutureEpisode(ep)) {
+      this.db.updateEpisodeState(ep.id, {
+        status: 'missing',
+        statusMessage: `Próximamente (${ep.air_date})`,
+        progress: 0,
+        downloadSpeed: 0,
+      });
+      if (uid !== 'default') {
+        this.db.setUserEpisodeState(uid, ep.id, item.id, { wanted: false });
+      }
+      return this.db.getEpisodeById(ep.id);
+    }
 
     // Si el archivo físico YA está descargado en _pool para otro usuario -> enlazar al instante (0 s, sin volver a descargar)
     if (ep.status === 'available' && ep.file_path && fs.existsSync(ep.file_path)) {
@@ -1356,8 +1419,13 @@ export class SebiEngine {
         filterStats: searchStats,
       });
       this.db.updateEpisodeState(ep.id, { status: 'error', statusMessage: msg });
+      this.#drainQueuedEpisodes();
       return this.db.getEpisodeById(ep.id);
     }
+
+    const activeRejectedSet = manualCandidate
+      ? new Set()
+      : new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
 
     let lastErr = null;
     for (const cand of candidates.slice(0, 8)) {
@@ -1377,6 +1445,9 @@ export class SebiEngine {
         if (!resolved.infoHash && !resolved.magnet && !resolved.torrentUrl) {
           continue;
         }
+        if (resolved.infoHash && activeRejectedSet.has(resolved.infoHash.toLowerCase())) {
+          continue;
+        }
 
         await this.qbit.addTorrent({
           magnet: resolved.magnet,
@@ -1387,7 +1458,7 @@ export class SebiEngine {
         const hash = resolved.infoHash;
         if (!hash) throw new Error('No se pudo determinar el infoHash del torrent añadido.');
 
-        const files = await this.qbit.waitForFilesMetadata(hash, 14000);
+        const files = await this.qbit.waitForFilesMetadata(hash, 20000);
         const afterMetaEp = this.db.getEpisodeById(ep.id);
         if (!afterMetaEp || afterMetaEp.status === 'missing' || afterMetaEp.status === 'paused') {
           if (this.db.countOtherActiveDownloadsUsingHash(hash, ep.id) === 0) {
@@ -1502,6 +1573,7 @@ export class SebiEngine {
       status: 'error',
       statusMessage: finalMsg,
     });
+    this.#drainQueuedEpisodes();
     return this.db.getEpisodeById(ep.id);
   }
 
@@ -1531,7 +1603,9 @@ export class SebiEngine {
       }
     }
 
-    const episodesToFetch = allSeasonEps.filter((e) => e.status === 'missing' || e.status === 'error');
+    const episodesToFetch = allSeasonEps.filter(
+      (e) => (e.status === 'missing' || e.status === 'error') && !isUnreleasedFutureEpisode(e)
+    );
     for (const ep of allSeasonEps) {
       if (
         uid !== 'default' &&
@@ -1596,7 +1670,9 @@ export class SebiEngine {
       }
     }
 
-    const episodesToFetch = allEps.filter((e) => e.status === 'missing' || e.status === 'error');
+    const episodesToFetch = allEps.filter(
+      (e) => (e.status === 'missing' || e.status === 'error') && !isUnreleasedFutureEpisode(e)
+    );
     for (const ep of allEps) {
       if (
         uid !== 'default' &&
@@ -1635,10 +1711,17 @@ export class SebiEngine {
     return this.getRichCatalogItem(Number(itemId), { userId: uid });
   }
 
-  async requestMovieDownload(tmdbId, { pin = false, manualCandidate = null, userId = 'default', resetRejected = false } = {}) {
+  async requestMovieDownload(
+    tmdbId,
+    { pin = false, manualCandidate = null, userId = 'default', resetRejected = false, isAutoRetry = false } = {}
+  ) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const rich = await this.ensureRegistered('movie', Number(tmdbId));
     const item = this.db.getCatalogItemById(rich.id);
+
+    if (!isAutoRetry) {
+      this.autoRetryCounts.delete(`mov:${item.id}`);
+    }
 
     // Si la película YA está descargada en _pool -> enlazar al instante (0 s, sin volver a descargar)
     if (item.status === 'available' && item.file_path && fs.existsSync(item.file_path)) {
@@ -1715,6 +1798,10 @@ export class SebiEngine {
       return this.getRichCatalogItem(item.id, { userId: uid });
     }
 
+    const activeMovRejectedSet = manualCandidate
+      ? new Set()
+      : new Set(JSON.parse(item.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+
     let lastErr = null;
     for (const cand of candidates.slice(0, 8)) {
       const beforeTryMov = this.db.getCatalogItemById(item.id);
@@ -1729,6 +1816,9 @@ export class SebiEngine {
           seeders: cand.seeders,
         });
         const resolved = await this.indexers.resolvePlayablePayload(cand);
+        if (resolved.infoHash && activeMovRejectedSet.has(resolved.infoHash.toLowerCase())) {
+          continue;
+        }
         await this.qbit.addTorrent({
           magnet: resolved.magnet,
           torrentUrl: resolved.torrentUrl,
@@ -1937,6 +2027,8 @@ export class SebiEngine {
         continue;
       }
 
+      const freshEp = this.db.getEpisodeById(ep.id);
+      if (!freshEp || freshEp.status !== 'downloading') continue;
       this.db.updateEpisodeState(ep.id, {
         progress: pct,
         downloadSpeed: tor.dlspeed || 0,
@@ -2042,6 +2134,8 @@ export class SebiEngine {
         continue;
       }
 
+      const freshMov = this.db.getCatalogItemById(movie.id);
+      if (!freshMov || freshMov.status !== 'downloading') continue;
       this.db.updateMovieDownloadState(movie.id, {
         progress: pct,
         downloadSpeed: tor.dlspeed || 0,
@@ -2099,22 +2193,36 @@ export class SebiEngine {
             srcPath,
           }
         );
-        const rejected = JSON.parse(ep.rejected_hashes_json || '[]');
-        if (ep.torrent_hash) rejected.push(ep.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
         const hashToClean = ep.torrent_hash;
+        const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
+        this.autoRetryCounts.set(`ep:${ep.id}`, retries);
+        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
+          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+        }
+        if (retries > 6) {
+          this.db.updateEpisodeState(ep.id, {
+            status: 'error',
+            statusMessage: probeErr.message,
+            torrentHash: null,
+            torrentFileIndex: null,
+            rejectedHashesJson: JSON.stringify([...rejectedSet]),
+          });
+          this.#drainQueuedEpisodes();
+          return;
+        }
         this.db.updateEpisodeState(ep.id, {
           status: 'missing',
           statusMessage: 'Torrent parcial descartado; probando alternativa...',
           torrentHash: null,
           torrentFileIndex: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
-        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
-          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        }
         await this.requestEpisodeDownload(ep.id, {
           pin: Boolean(ep.pinned),
           userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+          isAutoRetry: true,
         });
         return;
       }
@@ -2176,24 +2284,40 @@ export class SebiEngine {
           rejectedHash: ep.torrent_hash,
           reason: evalResult.reason,
         });
-        const rejected = JSON.parse(ep.rejected_hashes_json || '[]');
-        if (ep.torrent_hash) rejected.push(ep.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
         const hashToClean = ep.torrent_hash;
+        const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
+        this.autoRetryCounts.set(`ep:${ep.id}`, retries);
+
+        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
+          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+        }
+
+        if (retries > 6) {
+          this.db.updateEpisodeState(ep.id, {
+            status: 'error',
+            statusMessage: evalResult.reason,
+            torrentHash: null,
+            torrentFileIndex: null,
+            rejectedHashesJson: JSON.stringify([...rejectedSet]),
+          });
+          this.#drainQueuedEpisodes();
+          return;
+        }
 
         this.db.updateEpisodeState(ep.id, {
           status: 'missing',
           statusMessage: evalResult.reason,
           torrentHash: null,
           torrentFileIndex: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
 
-        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
-          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        }
         await this.requestEpisodeDownload(ep.id, {
           pin: Boolean(ep.pinned),
           userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+          isAutoRetry: true,
         });
         return;
       }
@@ -2219,6 +2343,7 @@ export class SebiEngine {
       rejectedHashesJson: '[]',
     });
     this.episodeInitiatingUser.delete(ep.id);
+    this.autoRetryCounts.delete(`ep:${ep.id}`);
 
     const updatedEp = this.db.getEpisodeById(ep.id);
     const claimingUsers = this.db.getUsersClaimingEpisode(ep.id);
@@ -2235,6 +2360,7 @@ export class SebiEngine {
     });
 
     await this.jellyfin.refreshLibraries();
+    this.#drainQueuedEpisodes();
   }
 
   async #finalizeMovieDownload(movie, movieFile, cfg) {
@@ -2341,19 +2467,31 @@ export class SebiEngine {
           rejectedHash: movie.torrent_hash,
           reason: evalResult.reason,
         });
-        const rejected = JSON.parse(movie.rejected_hashes_json || '[]');
-        if (movie.torrent_hash) rejected.push(movie.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
         const hashToClean = movie.torrent_hash;
+        const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
+        this.autoRetryCounts.set(`mov:${movie.id}`, retries);
+        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+        if (retries > 6) {
+          this.db.updateMovieDownloadState(movie.id, {
+            status: 'error',
+            statusMessage: evalResult.reason,
+            torrentHash: null,
+            rejectedHashesJson: JSON.stringify([...rejectedSet]),
+          });
+          return;
+        }
         this.db.updateMovieDownloadState(movie.id, {
           status: 'virtual',
           statusMessage: evalResult.reason,
           torrentHash: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
-        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         await this.requestMovieDownload(movie.tmdb_id, {
           pin: Boolean(movie.pinned),
           userId: this.movieInitiatingUser.get(movie.id) || 'default',
+          isAutoRetry: true,
         });
         return;
       }
@@ -2702,6 +2840,16 @@ export class SebiEngine {
     (async () => {
       try {
         while (true) {
+          const activeTorrentsCount =
+            this.db.db
+              .prepare(
+                `SELECT COUNT(DISTINCT COALESCE(torrent_hash, 'ep:' || id)) AS cnt
+                 FROM episodes
+                 WHERE status IN ('searching', 'downloading', 'processing')`
+              )
+              .get()?.cnt || 0;
+          if (activeTorrentsCount >= 3) break;
+
           const nextEp = this.db.db
             .prepare(
               `SELECT * FROM episodes

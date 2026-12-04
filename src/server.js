@@ -194,6 +194,7 @@ export function createSebiApp() {
 
       // 1b. Sincronización automática del token de sesión desde el navegador Jellyfin (cero configuración manual)
       if (req.method === 'POST' && pathname === '/api/jellyfin-auth') {
+        const hadMasterTokenBefore = Boolean(db.getSetting('jellyfinAccessToken'));
         const { accessToken, userId } = await readJsonBody(req);
         const result = await jellyfin.saveBrowserToken(accessToken, userId);
         const ok = typeof result === 'object' ? Boolean(result.ok) : Boolean(result);
@@ -206,7 +207,7 @@ export function createSebiApp() {
             ts: Date.now(),
           });
         }
-        if (ok && isAdmin) {
+        if (ok && isAdmin && !hadMasterTokenBefore) {
           await jellyfin.refreshLibraries();
         }
         sendJson(res, 200, { ok, isAdmin, userId: resolvedUid });
@@ -561,7 +562,11 @@ export function createSebiApp() {
           return;
         }
         const item = db.getCatalogItemById(ep.item_id);
-        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages, userId: callerUid });
+        const candidates = await engine.searchEpisodeCandidates(item, ep, {
+          allLanguages,
+          ignoreStoredRejected: ep.status === 'error' || ep.status === 'missing',
+          userId: callerUid,
+        });
         sendJson(res, 200, { episodeId: ep.id, candidates: candidates.slice(0, 120) });
         return;
       }
@@ -576,7 +581,11 @@ export function createSebiApp() {
         }
         const allLanguages = url.searchParams.get('allLanguages') === '1';
         const item = db.getCatalogItemById(ep.item_id);
-        const candidates = await engine.searchEpisodeCandidates(item, ep, { allLanguages, userId: callerUid });
+        const candidates = await engine.searchEpisodeCandidates(item, ep, {
+          allLanguages,
+          ignoreStoredRejected: ep.status === 'error' || ep.status === 'missing',
+          userId: callerUid,
+        });
         sendJson(res, 200, { candidates: candidates.slice(0, 120) });
         return;
       }
@@ -587,7 +596,11 @@ export function createSebiApp() {
         const allLanguages = url.searchParams.get('allLanguages') === '1';
         const rich = await engine.ensureRegistered('movie', Number(movCandMatch[1]));
         const item = db.getCatalogItemById(rich.id);
-        const candidates = await engine.searchMovieCandidates(item, { allLanguages, userId: callerUid });
+        const candidates = await engine.searchMovieCandidates(item, {
+          allLanguages,
+          ignoreStoredRejected: item.status === 'error' || item.status === 'virtual',
+          userId: callerUid,
+        });
         sendJson(res, 200, { candidates: candidates.slice(0, 120) });
         return;
       }
