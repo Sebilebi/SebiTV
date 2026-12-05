@@ -217,15 +217,17 @@ export class SebiEngine {
     const uid = SebiDatabase.normalizeUserId(userId);
     if (uid === 'default' || !item?.file_path || !fs.existsSync(item.file_path)) return null;
     const userDir = this.getUserItemFolderPath(uid, item);
-    writeMovieNfo(userDir, {
-      tmdbId: item.tmdb_id,
-      imdbId: item.imdb_id,
-      title: item.title,
-      originalTitle: item.original_title,
-      year: item.year,
-      overview: item.overview,
-      posterUrl: item.poster_url,
-    });
+    if (!fs.existsSync(path.join(userDir, 'movie.nfo'))) {
+      writeMovieNfo(userDir, {
+        tmdbId: item.tmdb_id,
+        imdbId: item.imdb_id,
+        title: item.title,
+        originalTitle: item.original_title,
+        year: item.year,
+        overview: item.overview,
+        posterUrl: item.poster_url,
+      });
+    }
     const dest = path.join(userDir, path.basename(item.file_path));
     hardlinkOrCopy(item.file_path, dest);
     this.#linkSidecarFiles(item.file_path, dest);

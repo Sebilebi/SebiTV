@@ -3109,3 +3109,118 @@ test('v1.8.5 (Solo Leveling: ReAwakening): bloquea falsos homónimos Wolfmax4k, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.6: Jellyfin 12.4 exige Authorization: MediaBrowser Token="..." (sin Device=SebiTV-Engine), evita recrear hardlinks idénticos y resuelve /api/play-target por usuario', async () => {
+  const httpMod = await import('node:http');
+  const { JellyfinClient } = await import('../src/jellyfin.js');
+  const { hardlinkOrCopy } = await import('../src/media.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v186-test-'));
+  let db = null;
+  let sawAuthHeader = '';
+  let sawUserItemsEndpoint = false;
+
+  const mockJf124 = httpMod.createServer((req, res) => {
+    const auth = String(req.headers.authorization || '');
+    if (req.url === '/System/Info/Public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: 'srv-124', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (req.url === '/Users/Me') {
+      sawAuthHeader = auth;
+      // Comportamiento real de Jellyfin 12.4.0: rechaza X-Emby-Token en solitario (401) y exige Authorization: MediaBrowser Token="..."
+      if (!/^MediaBrowser\s+Token="tok-sebi-124"$/i.test(auth)) {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          Id: '86bcf66f-bd70-4701-b49b-a8457d5287b7',
+          Name: 'Sebilebi',
+          Policy: { IsAdministrator: true, IsDisabled: false },
+        })
+      );
+      return;
+    }
+    if (req.url?.startsWith('/Users/86bcf66fbd704701b49ba8457d5287b7/Items')) {
+      sawUserItemsEndpoint = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          Items: [
+            {
+              Id: 'jf-solo-reawakening-id',
+              Path: '/data/media/users/86bcf66fbd704701b49ba8457d5287b7/movies/Solo Leveling ReAwakening (2024)/Solo Leveling ReAwakening (2024).mp4',
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJf124.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf124.address().port;
+
+  try {
+    db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+    db.setSetting('jellyfinServerApiKey', 'srv-api-key');
+    const jf = new JellyfinClient(
+      () => ({
+        jellyfinUrl: `http://127.0.0.1:${jfPort}`,
+        mediaRoot: path.join(tmpDir, 'library'),
+        jellyfinMediaRoot: '/data/media',
+      }),
+      db
+    );
+
+    const verified = await jf.verifyUserToken('tok-sebi-124');
+    assert.equal(verified.ok, true, 'verifyUserToken debe autenticar contra Jellyfin 12.4.0');
+    assert.equal(verified.isAdmin, true);
+    assert.equal(verified.userName, 'Sebilebi');
+    assert.equal(sawAuthHeader, 'MediaBrowser Token="tok-sebi-124"');
+    assert.equal(sawAuthHeader.includes('SebiTV-Engine'), false, 'No debe incluir Device="SebiTV-Engine"');
+
+    // findPlayableItemByPath consulta /Users/<uid>/Items primero para encontrar la copia aislada del usuario
+    const localMoviePath = path.join(
+      tmpDir,
+      'library',
+      'users',
+      '86bcf66fbd704701b49ba8457d5287b7',
+      'movies',
+      'Solo Leveling ReAwakening (2024)',
+      'Solo Leveling ReAwakening (2024).mp4'
+    );
+    const found = await jf.findPlayableItemByPath(localMoviePath, {
+      maxWaitMs: 1000,
+      strictExactPath: true,
+      userId: '86bcf66f-bd70-4701-b49b-a8457d5287b7',
+    });
+    assert.equal(sawUserItemsEndpoint, true);
+    assert.equal(found?.Id, 'jf-solo-reawakening-id');
+
+    // hardlinkOrCopy es idempotente: no borra ni recrea un hardlink que ya apunta al mismo inodo
+    const srcFile = path.join(tmpDir, 'src.mp4');
+    const dstFile = path.join(tmpDir, 'dst.mp4');
+    fs.writeFileSync(srcFile, 'VIDEO_DATA');
+    hardlinkOrCopy(srcFile, dstFile);
+    const stBefore = fs.statSync(dstFile);
+    hardlinkOrCopy(srcFile, dstFile);
+    const stAfter = fs.statSync(dstFile);
+    assert.equal(stAfter.ino, stBefore.ino);
+    assert.equal(stAfter.ctimeMs, stBefore.ctimeMs);
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    await new Promise((r) => mockJf124.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

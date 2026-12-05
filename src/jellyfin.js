@@ -522,11 +522,12 @@ export class JellyfinClient {
    * Busca en Jellyfin el elemento exacto por ruta de archivo físico (/data/media/.../S04E220.mkv),
    * independientemente de cómo numere Jellyfin las temporadas, esperando si está escaneando.
    */
-  async findPlayableItemByPath(localFilePath, { maxWaitMs = 14000, strictExactPath = false } = {}) {
+  async findPlayableItemByPath(localFilePath, { maxWaitMs = 14000, strictExactPath = false, userId = null } = {}) {
     if (!localFilePath) return null;
     const expectedJfPath = this.toJellyfinPath(localFilePath).replace(/\\/g, '/');
     const mustBeExact = strictExactPath || expectedJfPath.includes('/users/');
     const fileName = expectedJfPath.split('/').pop();
+    const normUid = userId && userId !== 'default' ? JellyfinClient.normalizeId(userId) : null;
     const deadline = Date.now() + maxWaitMs;
     let triggeredScan = false;
 
@@ -537,15 +538,23 @@ export class JellyfinClient {
           IncludeItemTypes: 'Episode,Movie,Video',
           Fields: 'Path,LocationType,MediaSources',
         });
-        const data = await this.#request(`/Items?${qs.toString()}`);
-        const items = data?.Items || [];
-        const exact =
-          items.find((it) => it.Path && it.Path.replace(/\\/g, '/') === expectedJfPath) ||
-          (!mustBeExact
-            ? items.find((it) => it.Path && fileName && it.Path.replace(/\\/g, '/').endsWith(`/${fileName}`))
-            : null);
-        if (exact?.Id) {
-          return exact;
+        const endpoints = normUid ? [`/Users/${encodeURIComponent(normUid)}/Items?${qs.toString()}`, `/Items?${qs.toString()}`] : [`/Items?${qs.toString()}`];
+        for (const ep of endpoints) {
+          let data = null;
+          try {
+            data = await this.#request(ep);
+          } catch {
+            continue;
+          }
+          const items = data?.Items || [];
+          const exact =
+            items.find((it) => it.Path && it.Path.replace(/\\/g, '/') === expectedJfPath) ||
+            (!mustBeExact
+              ? items.find((it) => it.Path && fileName && it.Path.replace(/\\/g, '/').endsWith(`/${fileName}`))
+              : null);
+          if (exact?.Id) {
+            return exact;
+          }
         }
       } catch {
         // Ignorar errores transitorios
@@ -583,11 +592,14 @@ export class JellyfinClient {
     if (!accessToken) return { ok: false };
     try {
       const cfg = this.getConfig();
-      // Usar exclusivamente X-Emby-Token sin cabecera MediaBrowser Device="SebiTV-Engine",
-      // evitando que Jellyfin sobrescriba el DeviceName/AppVersion real del móvil o navegador del usuario.
+      const cleanToken = String(accessToken).replace(/["\r\n]/g, '').trim();
+      if (!cleanToken) return { ok: false };
+      // Jellyfin 12.x exige Authorization: MediaBrowser Token="..." (rechaza X-Emby-Token en solitario con 401),
+      // pero sin Device="SebiTV-Engine" para no sobrescribir nunca el DeviceName/AppVersion real del móvil o navegador.
       const headers = {
         Accept: 'application/json',
-        'X-Emby-Token': accessToken,
+        Authorization: `MediaBrowser Token="${cleanToken}"`,
+        'X-Emby-Token': cleanToken,
       };
       const [pubInfo, meRes] = await Promise.all([
         this.cachedPublicInfo

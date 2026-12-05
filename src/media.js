@@ -829,6 +829,15 @@ export function writeMovieNfo(movieDir, details) {
 export function hardlinkOrCopy(srcPath, destPath) {
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   if (fs.existsSync(destPath)) {
+    try {
+      const stSrc = fs.statSync(srcPath);
+      const stDest = fs.statSync(destPath);
+      if (stSrc.dev === stDest.dev && stSrc.ino === stDest.ino && stSrc.size === stDest.size) {
+        return;
+      }
+    } catch {
+      // Reemplazar si falla stat
+    }
     fs.rmSync(destPath, { force: true });
   }
   try {

@@ -237,6 +237,7 @@ export function createSebiApp() {
             const byPath = await jellyfin.findPlayableItemByPath(targetPath, {
               maxWaitMs: 14000,
               strictExactPath: callerUid !== 'default',
+              userId: callerUid,
             });
             if (byPath?.Id) {
               movJfId = byPath.Id;
@@ -263,6 +264,7 @@ export function createSebiApp() {
           const byPath = await jellyfin.findPlayableItemByPath(targetEpPath, {
             maxWaitMs: 14000,
             strictExactPath: callerUid !== 'default',
+            userId: callerUid,
           });
           if (byPath?.Id) {
             epJfId = byPath.Id;
