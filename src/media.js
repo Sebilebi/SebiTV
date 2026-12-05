@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { DEFAULT_PREFERENCES } from './preferences.js';
+import { DEFAULT_PREFERENCES, inspectReleaseLanguages } from './preferences.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,19 +38,31 @@ const isLatinoLabel = (t, l) =>
 const isCastellanoLabel = (t, l) =>
   l === 'es-es' || /\b(castellano|castilian|espa[ñn]a|spain|european|es-es|esp\b)/i.test(t);
 
-function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubTracks = 0 } = {}) {
+function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubTracks = 0, fileName = '' } = {}) {
   if (!code || code === 'none') return -1;
   if (code === 'any') return audioStreams.length > 0 ? 0 : -1;
+  const fileLang = fileName ? inspectReleaseLanguages(fileName) : null;
   if (code === 'ja') {
     const explicitJa = audioStreams.findIndex(
       (s) => isJapaneseLang(langTag(s)) || /\b(japanese|japon[eé]s|jpn)\b/i.test(titleTag(s))
     );
     if (explicitJa >= 0) return explicitJa;
-    // En releases de anime subtitulado (ej. Erai-raws) con 1 sola pista de audio sin código ISO ('und'/'') y subtítulos presentes, el audio es Japonés original
-    if (isAnime && audioStreams.length === 1 && totalSubTracks > 0) {
+    // En releases de anime (ej. Erai-raws MKV o WEBRip/YTS MP4 con .srt externo) con 1 sola pista de audio sin código ISO ('und'/''), el audio es Japonés original salvo anuncio explícito de otro doblaje
+    const allowUntaggedAnimeJa =
+      isAnime &&
+      audioStreams.length === 1 &&
+      (totalSubTracks > 0 ||
+        (!fileLang?.hasExplicitCastellano && !fileLang?.hasExplicitLatino && !fileLang?.hasEngDubOnly));
+    if (allowUntaggedAnimeJa) {
       const l = langTag(audioStreams[0]);
       const t = titleTag(audioStreams[0]);
-      if ((!l || l === 'und' || l === 'unk') && !isSpanishLang(l) && !isCastellanoLabel(t, l) && !isLatinoLabel(t, l) && !/\b(english|french|german|italian)\b/i.test(t)) {
+      if (
+        (!l || l === 'und' || l === 'unk') &&
+        !isSpanishLang(l) &&
+        !isCastellanoLabel(t, l) &&
+        !isLatinoLabel(t, l) &&
+        !/\b(english|ingl[eé]s|french|german|italian|spanish|espa[ñn]ol|castellano|latino)\b/i.test(t)
+      ) {
         return 0;
       }
     }
@@ -65,8 +77,8 @@ function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubT
     });
     if (idx >= 0) return idx;
     // Rips españoles (simples o Dual Castellano+Inglés en MejorTorrent/Wolfmax/AVI sin metadatos ISO) donde la pista Castellano viene como 'und'/vacía.
-    // En anime con subtítulos embebidos NUNCA asumir que una única pista 'und' es Castellano (es Japonés original).
-    if (isAnime && totalSubTracks > 0) return -1;
+    // En anime con subtítulos embebidos o sin etiqueta Castellano en el archivo, NUNCA asumir que una pista 'und' es Castellano (es Japonés original).
+    if (isAnime && (totalSubTracks > 0 || !fileLang?.hasExplicitCastellano)) return -1;
     const isUntaggedLang = (s) => {
       const l = langTag(s);
       return !l || l === 'und' || l === 'unk';
@@ -155,7 +167,7 @@ function findSubtitleStreamForCode(subStreams, code) {
  */
 export function evaluateMediaStreams(
   streams = [],
-  { isAnime, preferences = DEFAULT_PREFERENCES, manualOverride = false }
+  { isAnime, preferences = DEFAULT_PREFERENCES, manualOverride = false, fileName = '' }
 ) {
   const audioStreams = streams.filter((s) => s.codec_type === 'audio');
   const subStreams = streams.filter((s) => s.codec_type === 'subtitle');
@@ -183,7 +195,11 @@ export function evaluateMediaStreams(
   let matchedAudioCode = null;
 
   for (const code of audioTiers) {
-    const idx = findAudioStreamForCode(audioStreams, code, { isAnime, totalSubTracks: subStreams.length });
+    const idx = findAudioStreamForCode(audioStreams, code, {
+      isAnime,
+      totalSubTracks: subStreams.length,
+      fileName,
+    });
     if (idx >= 0) {
       chosenAudioPos = idx;
       matchedAudioCode = code;
@@ -275,6 +291,7 @@ export function evaluateMediaStreams(
   const castAudioPos = findAudioStreamForCode(audioStreams, 'es-ES', {
     isAnime,
     totalSubTracks: subStreams.length,
+    fileName,
   });
   if (profile.allowSpanishAudioWithoutSubs && (matchedAudioCode === 'es-ES' || castAudioPos >= 0)) {
     return {
@@ -351,6 +368,245 @@ export async function applyMkvTrackDefaults(filePath, evalResult) {
   }
 }
 
+const SRT_TIMING_RE =
+  /^(\d{1,2}:\d{2}:\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2})[,.](\d{3})/;
+const SPANISH_SUB_FILE_RE =
+  /\b(spa|esp|spanish|espa[ñn]ol|castellano|latino|es-es|es-la)\b|\.(?:es|spa)\.(?:srt|ass|ssa|vtt)$/i;
+const FOREIGN_NON_EN_SUB_FILE_RE =
+  /(?:^|[\s._/-])(fre|fra|french|ger|deu|german|ita|italian|por|pt|portuguese|rus|russian|ara|arabic|chi|zho|chinese|kor|korean|tur|turkish|pol|polish|dut|nld|dutch|bul|srp|scc|vie|ind|tha|per|fas|rum|ron|cze|ces|hun|gre|ell|heb|swe|nor|dan|fin|jpn|jap|japanese)(?:$|[\s._/-])/i;
+const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+
+function parseSrtCues(rawText = '') {
+  const normalized = String(rawText || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+  if (!normalized) return [];
+  const blocks = normalized.split(/\n{2,}/);
+  const cues = [];
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trimEnd());
+    const timingIdx = lines.findIndex((l) => SRT_TIMING_RE.test(l.trim()));
+    if (timingIdx < 0) continue;
+    const m = lines[timingIdx].trim().match(SRT_TIMING_RE);
+    const padH = (t) => (t.length === 7 ? `0${t}` : t);
+    const timing = `${padH(m[1])},${m[2]} --> ${padH(m[3])},${m[4]}`;
+    const body = lines
+      .slice(timingIdx + 1)
+      .join('\n')
+      .replace(/\{\\[^}]+\}/g, '')
+      .replace(/<\/?[^>]+>/g, '')
+      .replace(/[ \t]+\n/g, '\n')
+      .trim();
+    if (!body) continue;
+    cues.push({ timing, text: body });
+  }
+  return cues;
+}
+
+function readSubtitleFileUtf8(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const utf8 = buf.toString('utf8');
+  return utf8.includes('\uFFFD') ? buf.toString('latin1') : utf8;
+}
+
+/**
+ * Traduce un archivo SRT (p. ej. English.srt incluido en un WEBRip/YTS sin subtítulos españoles
+ * en OpenSubtitles/SubDL) preservando al 100% los timestamps e índices originales.
+ * ponytail: usa el endpoint gratuito translate.googleapis.com gtx en lotes secuenciales (~15-20s por película);
+ * si el volumen creciese mucho, migrar a DeepL o LibreTranslate local.
+ */
+export async function translateSrtToSpanish(
+  rawSrt = '',
+  { fetchImpl = fetch, sourceLang = 'en', targetLang = 'es', maxChunkChars = 3200, delayMs = 80 } = {}
+) {
+  const cues = parseSrtCues(rawSrt);
+  if (cues.length === 0) return null;
+
+  const chunks = [];
+  let cur = [];
+  let curChars = 0;
+  for (const cue of cues) {
+    const entryLen = cue.text.length + 14;
+    if (cur.length > 0 && (curChars + entryLen > maxChunkChars || cur.length >= 40)) {
+      chunks.push(cur);
+      cur = [];
+      curChars = 0;
+    }
+    cur.push(cue);
+    curChars += entryLen;
+  }
+  if (cur.length > 0) chunks.push(cur);
+
+  const outCues = [];
+  let translatedCount = 0;
+
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const chunk = chunks[ci];
+    const payload = chunk.map((c, j) => `<<<${j}>>>\n${c.text}`).join('\n');
+    let translatedMap = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetchImpl(
+          `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+            sourceLang
+          )}&tl=${encodeURIComponent(targetLang)}&dt=t`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+              'User-Agent': 'Mozilla/5.0',
+            },
+            body: new URLSearchParams({ q: payload }).toString(),
+            signal: AbortSignal.timeout(15000),
+          }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const joined = (Array.isArray(data?.[0]) ? data[0] : []).map((seg) => seg?.[0] || '').join('');
+          const map = new Map();
+          const re = /<<<\s*(\d+)\s*>>>\s*([\s\S]*?)(?=<<<\s*\d+\s*>>>|$)/g;
+          let m;
+          while ((m = re.exec(joined)) !== null) {
+            const idx = Number(m[1]);
+            const txt = m[2].trim();
+            if (idx >= 0 && idx < chunk.length && txt) map.set(idx, txt);
+          }
+          if (map.size > 0) {
+            translatedMap = map;
+            break;
+          }
+        }
+      } catch {
+        // Reintentar una vez ante error transitorio
+      }
+      if (attempt === 0 && delayMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(1200, delayMs * 10)));
+      }
+    }
+
+    for (let j = 0; j < chunk.length; j++) {
+      const trText = translatedMap?.get(j);
+      if (trText) {
+        translatedCount++;
+        outCues.push({ timing: chunk[j].timing, text: trText });
+      } else {
+        outCues.push(chunk[j]);
+      }
+    }
+
+    if (ci + 1 < chunks.length && delayMs > 0) {
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+
+  if (translatedCount / cues.length < 0.5) return null;
+  return `${outCues.map((c, idx) => `${idx + 1}\n${c.timing}\n${c.text}`).join('\n\n')}\n`;
+}
+
+async function fetchOpenSubtitlesV3Spanish({
+  imdbId,
+  seasonNumber,
+  episodeNumber,
+  releaseName = '',
+  fetchImpl = fetch,
+}) {
+  if (!imdbId || !/^tt\d+$/i.test(String(imdbId).trim())) return null;
+  const isTv = seasonNumber !== undefined && seasonNumber !== null;
+  const url = isTv
+    ? `https://opensubtitles-v3.strem.io/subtitles/series/${encodeURIComponent(imdbId)}:${seasonNumber}:${episodeNumber}.json`
+    : `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(imdbId)}.json`;
+
+  try {
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const relLow = String(releaseName || '').toLowerCase();
+    const relTokens = relLow.match(/\b(yts|webrip|web-?dl|bluray|bdrip|world|erai|judas|subsplease)\b/g) || [];
+
+    const spanish = (data?.subtitles || []).filter((s) => {
+      const l = String(s?.lang || '').toLowerCase();
+      if (!isSpanishLang(l)) return false;
+      if (!s?.url) return false;
+      const fn = String(s.subtitleFileName || s.movieReleaseName || '');
+      if (!isTv && ((Number(s.season) > 0 && Number(s.episode) > 0) || /\bs\d{1,2}[\s._-]*e\d{1,3}\b/i.test(fn))) {
+        return false;
+      }
+      return true;
+    });
+    if (spanish.length === 0) return null;
+
+    const scoreEntry = (s) => {
+      const meta = `${s.subtitleFileName || ''} ${s.movieReleaseName || ''} ${s.releaseGroup || ''}`.toLowerCase();
+      let sc = 0;
+      if (isCastellanoLabel(meta, '') && !isLatinoLabel(meta, '')) sc += 40;
+      else if (!isLatinoLabel(meta, '')) sc += 15;
+      for (const tok of relTokens) {
+        if (meta.includes(tok)) sc += 20;
+      }
+      if (/\.srt$/i.test(s.subtitleFileName || '')) sc += 10;
+      return sc;
+    };
+
+    const sorted = [...spanish].sort((a, b) => scoreEntry(b) - scoreEntry(a));
+    for (const chosen of sorted.slice(0, 2)) {
+      try {
+        const subRes = await fetchImpl(chosen.url, { signal: AbortSignal.timeout(12000) });
+        if (!subRes.ok) continue;
+        const text = await subRes.text();
+        if (text.length < 100 || (!text.includes('-->') && !text.includes('[Events]'))) continue;
+        const ext = text.includes('[Events]') ? '.ass' : '.srt';
+        return { content: text, ext };
+      } catch {
+        // Probar siguiente candidato
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractEmbeddedEnglishSrt(sourceVideoPath, streams = []) {
+  if (!sourceVideoPath || !fs.existsSync(sourceVideoPath)) return null;
+  const subStreams = (streams || []).filter((s) => s.codec_type === 'subtitle');
+  if (subStreams.length === 0) return null;
+
+  const textSubs = subStreams
+    .map((s, pos) => ({
+      s,
+      pos,
+      codec: String(s.codec_name || '').toLowerCase(),
+      lang: langTag(s),
+      title: titleTag(s),
+    }))
+    .filter(
+      ({ s, codec, title }) =>
+        TEXT_SUB_CODECS.has(codec) &&
+        !s.disposition?.forced &&
+        !/\b(signs|songs|forced|forzado)\b/i.test(title)
+    );
+  if (textSubs.length === 0) return null;
+
+  const chosen =
+    textSubs.find(({ lang, title }) => isEnglishLang(lang) || /\b(english|eng)\b/i.test(title)) ||
+    textSubs.find(({ lang }) => !lang || lang === 'und') ||
+    null;
+  if (!chosen) return null;
+
+  try {
+    const { stdout } = await execFileAsync(
+      'ffmpeg',
+      ['-y', '-v', 'error', '-i', sourceVideoPath, '-map', `0:s:${chosen.pos}`, '-f', 'srt', 'pipe:1'],
+      { maxBuffer: 20 * 1024 * 1024, timeout: 25000 }
+    );
+    return stdout && stdout.includes('-->') ? stdout : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchExternalSpanishSubtitle({
   subdlApiKey,
   imdbId,
@@ -358,67 +614,171 @@ export async function fetchExternalSpanishSubtitle({
   seasonNumber,
   episodeNumber,
   destVideoPath,
+  releaseName = '',
+  localSubtitleCandidates = [],
+  sourceVideoPath = null,
+  streams = [],
+  fetchImpl = fetch,
 }) {
-  if (!subdlApiKey) return null;
-  const url = new URL('https://api.subdl.com/api/v1/subtitles');
-  url.searchParams.set('api_key', subdlApiKey);
-  if (imdbId) url.searchParams.set('imdb_id', imdbId);
-  else if (tmdbId) url.searchParams.set('tmdb_id', String(tmdbId));
-  if (seasonNumber !== undefined && seasonNumber !== null) {
-    url.searchParams.set('season_number', String(seasonNumber));
-    url.searchParams.set('episode_number', String(episodeNumber));
-    url.searchParams.set('type', 'tv');
-  } else {
-    url.searchParams.set('type', 'movie');
+  const baseNoExt = destVideoPath.slice(0, destVideoPath.length - path.extname(destVideoPath).length);
+
+  // 1. SubDL API (si el usuario configuró API Key en Ajustes)
+  if (subdlApiKey) {
+    const url = new URL('https://api.subdl.com/api/v1/subtitles');
+    url.searchParams.set('api_key', subdlApiKey);
+    if (imdbId) url.searchParams.set('imdb_id', imdbId);
+    else if (tmdbId) url.searchParams.set('tmdb_id', String(tmdbId));
+    if (seasonNumber !== undefined && seasonNumber !== null) {
+      url.searchParams.set('season_number', String(seasonNumber));
+      url.searchParams.set('episode_number', String(episodeNumber));
+      url.searchParams.set('type', 'tv');
+    } else {
+      url.searchParams.set('type', 'movie');
+    }
+    url.searchParams.set('languages', 'ES');
+
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(12000) });
+      if (res.ok) {
+        const data = await res.json();
+        const subs = data?.subtitles || [];
+        if (subs.length > 0) {
+          const sorted = [...subs].sort((a, b) => {
+            const aCast = /castellano|espa[ñn]a|es-es/i.test(`${a.release_name || ''} ${a.comment || ''}`) ? 1 : 0;
+            const bCast = /castellano|espa[ñn]a|es-es/i.test(`${b.release_name || ''} ${b.comment || ''}`) ? 1 : 0;
+            return bCast - aCast;
+          });
+
+          const chosen = sorted[0];
+          if (chosen?.url) {
+            const dlUrl = chosen.url.startsWith('http') ? chosen.url : `https://dl.subdl.com${chosen.url}`;
+            const zipRes = await fetchImpl(dlUrl, { signal: AbortSignal.timeout(15000) });
+            if (zipRes.ok) {
+              const buf = Buffer.from(await zipRes.arrayBuffer());
+              if (buf[0] === 0x50 && buf[1] === 0x4b) {
+                const tmpZip = `${destVideoPath}.subtmp.zip`;
+                fs.writeFileSync(tmpZip, buf);
+                try {
+                  const { stdout } = await execFileAsync('unzip', ['-Z1', tmpZip]);
+                  const subEntry = stdout
+                    .split('\n')
+                    .map((l) => l.trim())
+                    .find((l) => /\.(srt|ass|ssa|vtt)$/i.test(l));
+                  if (subEntry) {
+                    const ext = path.extname(subEntry).toLowerCase();
+                    const finalSubPath = `${baseNoExt}.es.default${ext}`;
+                    const { stdout: subContent } = await execFileAsync('unzip', ['-p', tmpZip, subEntry], {
+                      encoding: 'buffer',
+                      maxBuffer: 20 * 1024 * 1024,
+                    });
+                    fs.writeFileSync(finalSubPath, subContent);
+                    return finalSubPath;
+                  }
+                } finally {
+                  fs.rmSync(tmpZip, { force: true });
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Continuar con OpenSubtitles v3 / subtítulo incluido en torrent
+    }
   }
-  url.searchParams.set('languages', 'ES');
 
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(12000) });
-    if (!res.ok) return null;
-    const data = await res.json();
-    const subs = data?.subtitles || [];
-    if (subs.length === 0) return null;
+  // 2. OpenSubtitles v3 público (sin API Key, por IMDb ID exacto)
+  const osv3 = await fetchOpenSubtitlesV3Spanish({
+    imdbId,
+    seasonNumber,
+    episodeNumber,
+    releaseName,
+    fetchImpl,
+  });
+  if (osv3?.content) {
+    const finalSubPath = `${baseNoExt}.es.default${osv3.ext}`;
+    fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
+    fs.writeFileSync(finalSubPath, osv3.content, 'utf8');
+    return finalSubPath;
+  }
 
-    const sorted = [...subs].sort((a, b) => {
-      const aCast = /castellano|espa[ñn]a|es-es/i.test(`${a.release_name || ''} ${a.comment || ''}`) ? 1 : 0;
-      const bCast = /castellano|espa[ñn]a|es-es/i.test(`${b.release_name || ''} ${b.comment || ''}`) ? 1 : 0;
-      return bCast - aCast;
-    });
+  // 3. Subtítulos incluidos junto al vídeo dentro del torrent (español directo o traducción automática de English.srt)
+  const validLocals = (localSubtitleCandidates || []).filter((p) => {
+    try {
+      const st = fs.statSync(p);
+      return st.isFile() && st.size >= 200 && st.size <= 5 * 1024 * 1024;
+    } catch {
+      return false;
+    }
+  });
 
-    const chosen = sorted[0];
-    if (!chosen?.url) return null;
-    const dlUrl = chosen.url.startsWith('http') ? chosen.url : `https://dl.subdl.com${chosen.url}`;
-    const zipRes = await fetch(dlUrl, { signal: AbortSignal.timeout(15000) });
-    if (!zipRes.ok) return null;
-    const buf = Buffer.from(await zipRes.arrayBuffer());
-    if (buf[0] === 0x50 && buf[1] === 0x4b) {
-      const tmpZip = `${destVideoPath}.subtmp.zip`;
-      fs.writeFileSync(tmpZip, buf);
-      try {
-        const { stdout } = await execFileAsync('unzip', ['-Z1', tmpZip]);
-        const subEntry = stdout
-          .split('\n')
-          .map((l) => l.trim())
-          .find((l) => /\.(srt|ass|ssa|vtt)$/i.test(l));
-        if (!subEntry) return null;
-        const ext = path.extname(subEntry).toLowerCase();
-        const baseNoExt = destVideoPath.slice(0, destVideoPath.length - path.extname(destVideoPath).length);
-        const finalSubPath = `${baseNoExt}.es.default${ext}`;
-        const { stdout: subContent } = await execFileAsync('unzip', ['-p', tmpZip, subEntry], {
-          encoding: 'buffer',
-          maxBuffer: 20 * 1024 * 1024,
-        });
-        fs.writeFileSync(finalSubPath, subContent);
-        return finalSubPath;
-      } finally {
-        fs.rmSync(tmpZip, { force: true });
+  if (validLocals.length > 0) {
+    const directEs = validLocals
+      .filter((p) => SPANISH_SUB_FILE_RE.test(path.basename(p)))
+      .sort((a, b) => (isCastellanoLabel(b, '') ? 1 : 0) - (isCastellanoLabel(a, '') ? 1 : 0))[0];
+    if (directEs) {
+      const ext = path.extname(directEs).toLowerCase() || '.srt';
+      const finalSubPath = `${baseNoExt}.es.default${ext}`;
+      fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
+      fs.copyFileSync(directEs, finalSubPath);
+      return finalSubPath;
+    }
+
+    const scoreEngCandidate = (p) => {
+      const base = path.basename(p).toLowerCase();
+      let sc = 0;
+      if (/\b(eng|english)\b/i.test(base)) sc += 30;
+      if (/\b(sdh|hi|forced|signs|songs)\b|\.(hi|sdh)\./i.test(base)) sc -= 40;
+      if (base.endsWith('.srt')) sc += 15;
+      else if (base.endsWith('.vtt')) sc += 10;
+      return sc;
+    };
+
+    const engLocal = validLocals
+      .filter((p) => !FOREIGN_NON_EN_SUB_FILE_RE.test(path.basename(p)))
+      .sort((a, b) => scoreEngCandidate(b) - scoreEngCandidate(a))[0];
+    if (engLocal) {
+      let rawText = null;
+      if (/\.(ass|ssa)$/i.test(engLocal)) {
+        try {
+          const { stdout } = await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-i', engLocal, '-f', 'srt', 'pipe:1'], {
+            maxBuffer: 20 * 1024 * 1024,
+            timeout: 20000,
+          });
+          rawText = stdout;
+        } catch {
+          rawText = null;
+        }
+      } else {
+        rawText = readSubtitleFileUtf8(engLocal);
+      }
+      if (rawText) {
+        const translated = await translateSrtToSpanish(rawText, { fetchImpl });
+        if (translated) {
+          const finalSubPath = `${baseNoExt}.es.default.srt`;
+          fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
+          fs.writeFileSync(finalSubPath, translated, 'utf8');
+          return finalSubPath;
+        }
       }
     }
-    return null;
-  } catch {
-    return null;
   }
+
+  // 4. Último recurso: extraer pista de subtítulos inglesa embebida (ej. MKV SubsPlease sin Spanish en OpenSubtitles) y traducirla
+  if (sourceVideoPath && streams.length > 0) {
+    const embeddedSrt = await extractEmbeddedEnglishSrt(sourceVideoPath, streams);
+    if (embeddedSrt) {
+      const translated = await translateSrtToSpanish(embeddedSrt, { fetchImpl });
+      if (translated) {
+        const finalSubPath = `${baseNoExt}.es.default.srt`;
+        fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
+        fs.writeFileSync(finalSubPath, translated, 'utf8');
+        return finalSubPath;
+      }
+    }
+  }
+
+  return null;
 }
 
 export function writeTvShowSkeleton(seriesDir, details) {

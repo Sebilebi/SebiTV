@@ -585,7 +585,7 @@ function qualityPreferenceScore(resolution = 'SD', seeders = 1, prefQuality = '1
   return 25;
 }
 
-function matchAudioPreferenceTier(langInfo, prefCode) {
+function matchAudioPreferenceTier(langInfo, prefCode, { isAnime = false, mediaType = 'tv', allowExternalSubFallback = false, isCam = false } = {}) {
   if (!prefCode || prefCode === 'none') return false;
   if (prefCode === 'any') return true;
   if (prefCode === 'es-ES') return langInfo.hasExplicitCastellano;
@@ -596,7 +596,9 @@ function matchAudioPreferenceTier(langInfo, prefCode) {
       (!langInfo.hasEngDubOnly &&
         !langInfo.hasExplicitCastellano &&
         !langInfo.hasExplicitLatino &&
-        (langInfo.hasMultiSub || langInfo.hasSpanishSub))
+        (langInfo.hasMultiSub ||
+          langInfo.hasSpanishSub ||
+          (isAnime && mediaType === 'movie' && allowExternalSubFallback && !isCam)))
     );
   }
   if (prefCode === 'en') return langInfo.hasEnglishAudio;
@@ -669,15 +671,25 @@ export function scoreAndFilterCandidates(candidates, context) {
     }
 
     const isExactImdbStream = Boolean(cand.matchedExactImdbEpisode || matchedByImdb);
+    const ANCHOR_STOP = new Set(['the', 'and', 'for', 'with', 'from', 'los', 'las', 'del', 'con', 'una', 'por', 'para', 'que']);
     const matchesDistinctiveAnchor = (() => {
-      const relWords = new Set(normalizeText(title).split(' ').filter((w) => w.length >= 4));
-      return acceptedTitles.some((at) => {
-        const words = normalizeText(cleanSearchQueryTitle(at))
+      const relWords = new Set(
+        normalizeText(title)
           .split(' ')
-          .filter((w) => w.length >= 4);
-        if (words.length === 0) return false;
-        const longestWord = [...words].sort((a, b) => b.length - a.length)[0];
-        return relWords.has(longestWord);
+          .filter((w) => w.length >= 3 && !ANCHOR_STOP.has(w))
+      );
+      return acceptedTitles.some((at) => {
+        const uniqueWords = [
+          ...new Set(
+            normalizeText(cleanSearchQueryTitle(at))
+              .split(' ')
+              .filter((w) => w.length >= 3 && !ANCHOR_STOP.has(w))
+          ),
+        ];
+        if (uniqueWords.length === 0) return false;
+        const matched = uniqueWords.filter((w) => relWords.has(w));
+        const longestLen = Math.max(...uniqueWords.map((w) => w.length));
+        return matched.length >= Math.min(2, uniqueWords.length) && matched.some((w) => w.length >= Math.min(4, longestLen));
       });
     })();
     const isTrustedRegionalImdbTracker =
@@ -843,18 +855,20 @@ export function scoreAndFilterCandidates(candidates, context) {
         }
       }
 
+      const isCam = CAM_RE.test(title);
+      const audioMatchCtx = { isAnime, mediaType, allowExternalSubFallback, isCam };
       let audioTierScore = 0;
       let matchedAudioCode = null;
-      if (matchAudioPreferenceTier(langInfo, profile.audioPrimary)) {
+      if (matchAudioPreferenceTier(langInfo, profile.audioPrimary, audioMatchCtx)) {
         audioTierScore = 650;
         if (profile.audioPrimary === 'es-ES' && langInfo.hasVerifiedCastellano) {
           audioTierScore += 120;
         }
         matchedAudioCode = profile.audioPrimary;
-      } else if (matchAudioPreferenceTier(langInfo, profile.audioSecondary)) {
+      } else if (matchAudioPreferenceTier(langInfo, profile.audioSecondary, audioMatchCtx)) {
         audioTierScore = 380;
         matchedAudioCode = profile.audioSecondary;
-      } else if (matchAudioPreferenceTier(langInfo, profile.audioOther)) {
+      } else if (matchAudioPreferenceTier(langInfo, profile.audioOther, audioMatchCtx)) {
         audioTierScore = 180;
         matchedAudioCode = profile.audioOther;
       }
@@ -868,6 +882,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       const audioIsAlreadySpanish = matchedAudioCode === 'es-ES' && profile.allowSpanishAudioWithoutSubs;
 
       let subTierScore = 0;
+      let usedExternalSubFallback = false;
       if (profile.subPrimary === 'off' || audioIsAlreadySpanish) {
         subTierScore = 200;
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subPrimary)) {
@@ -881,7 +896,8 @@ export function scoreAndFilterCandidates(candidates, context) {
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subOther)) {
         subTierScore = 100;
       } else if (allowExternalSubFallback) {
-        subTierScore = 60;
+        subTierScore = 40;
+        usedExternalSubFallback = true;
       }
 
       if (subTierScore === 0) {
@@ -900,9 +916,10 @@ export function scoreAndFilterCandidates(candidates, context) {
       }
 
       score += audioTierScore + subTierScore;
+      if (usedExternalSubFallback) score -= 240;
     }
 
-    if (CAM_RE.test(title)) score -= 350;
+    if (CAM_RE.test(title)) score -= 550;
     if (/anidex/i.test(String(cand.source || ''))) score -= 120;
     if (cand.source === 'nyaa.si') score += 30;
     else if (/tokyotosho/i.test(String(cand.source || ''))) score -= 20;

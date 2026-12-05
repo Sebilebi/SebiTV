@@ -201,6 +201,18 @@ export class SebiEngine {
     return path.join(this.getUserItemFolderPath(uid, item), seasonFolder, path.basename(ep.file_path));
   }
 
+  #linkSidecarFiles(srcVideoPath, destVideoPath) {
+    const poolDir = path.dirname(srcVideoPath);
+    const videoName = path.basename(srcVideoPath);
+    const basePrefix = path.basename(srcVideoPath, path.extname(srcVideoPath));
+    if (!fs.existsSync(poolDir)) return;
+    for (const f of fs.readdirSync(poolDir)) {
+      if (f !== videoName && f.startsWith(basePrefix) && /\.(srt|ass|ssa|vtt|sub|idx)$/i.test(f)) {
+        hardlinkOrCopy(path.join(poolDir, f), path.join(path.dirname(destVideoPath), f));
+      }
+    }
+  }
+
   async linkMovieForUser(userId, item, { notify = true } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     if (uid === 'default' || !item?.file_path || !fs.existsSync(item.file_path)) return null;
@@ -216,6 +228,7 @@ export class SebiEngine {
     });
     const dest = path.join(userDir, path.basename(item.file_path));
     hardlinkOrCopy(item.file_path, dest);
+    this.#linkSidecarFiles(item.file_path, dest);
     this.db.setUserItemState(uid, item.id, { linked: true, wanted: false });
     if (notify) {
       await this.jellyfin.notifyMediaUpdated(dest, 'Created');
@@ -257,17 +270,7 @@ export class SebiEngine {
     }
     const dest = this.getUserEpisodeFilePath(uid, item, ep);
     hardlinkOrCopy(ep.file_path, dest);
-
-    // Enlazar también subtítulos externos (.es.default.srt / .ass) si existen junto al vídeo en _pool
-    const poolDir = path.dirname(ep.file_path);
-    const basePrefix = path.basename(ep.file_path, path.extname(ep.file_path));
-    if (fs.existsSync(poolDir)) {
-      for (const f of fs.readdirSync(poolDir)) {
-        if (f.startsWith(basePrefix) && f !== path.basename(ep.file_path)) {
-          hardlinkOrCopy(path.join(poolDir, f), path.join(path.dirname(dest), f));
-        }
-      }
-    }
+    this.#linkSidecarFiles(ep.file_path, dest);
 
     this.db.setUserEpisodeState(uid, ep.id, item.id, { linked: true, wanted: false });
     this.db.setUserItemState(uid, item.id, { linked: true, wanted: false });
@@ -801,8 +804,16 @@ export class SebiEngine {
     }
 
     if (item.is_anime) {
-      const primary = cleanSearchQueryTitle(rawTitles[0] || item.title).replace(/!+/g, '').trim();
-      const esTitle = cleanSearchQueryTitle(item.title).replace(/!+/g, '').trim();
+      const primary = cleanSearchQueryTitle(rawTitles[0] || item.title)
+        .replace(/!+/g, '')
+        .replace(/[:\-–—]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const esTitle = cleanSearchQueryTitle(item.title)
+        .replace(/!+/g, '')
+        .replace(/[:\-–—]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       const epNumPad = pad2(ep.abs_number || ep.episode_number);
       const epNum3 = String(ep.abs_number || ep.episode_number).padStart(3, '0');
 
@@ -893,7 +904,7 @@ export class SebiEngine {
           ...(ignoreStoredRejected ? [] : JSON.parse(ep.rejected_hashes_json || '[]')),
           ...extraRejectedHashes,
         ];
-    const allowExternalSubFallback = Boolean(cfg.subdlApiKey);
+    const allowExternalSubFallback = Boolean(cfg.subdlApiKey || item.imdb_id || item.is_anime);
     const statsNormal = statsOut || {
       raw: 0,
       noSeeds: 0,
@@ -1049,6 +1060,8 @@ export class SebiEngine {
           .replace(/ū/gi, (m) => (m === 'Ū' ? 'Uu' : 'uu'))
           .normalize('NFD')
           .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[:\-–—]+/g, ' ')
+          .replace(/\s+/g, ' ')
           .trim();
         const key = asciiT.toLowerCase();
         if (key && !seenNormQueries.has(key)) {
@@ -1057,13 +1070,14 @@ export class SebiEngine {
         }
         if (topAnimeTitles.length >= 3) break;
       }
-      const esTitle = cleanSearchQueryTitle(item.title);
+      const esTitle = asciiSearchTitle(item.title);
       for (const t of topAnimeTitles) {
         tasks.push(this.indexers.searchNyaa(t));
         tasks.push(this.indexers.searchNyaaNonEnglish(t));
       }
       if (topAnimeTitles[0]) {
         tasks.push(this.indexers.searchKnaben(topAnimeTitles[0]));
+        tasks.push(this.indexers.searchApibay(topAnimeTitles[0]));
       }
       tasks.push(this.indexers.searchKnaben(`${esTitle} Castellano`));
       tasks.push(this.indexers.searchExt({ query: `${topAnimeTitles[0]} MultiSub`, category: 7 }));
@@ -1117,7 +1131,7 @@ export class SebiEngine {
           ...(ignoreStoredRejected ? [] : JSON.parse(item.rejected_hashes_json || '[]')),
           ...extraRejectedHashes,
         ];
-    const allowExternalSubFallback = Boolean(cfg.subdlApiKey);
+    const allowExternalSubFallback = Boolean(cfg.subdlApiKey || item.imdb_id || item.is_anime);
     const statsMovie = statsOut || {
       raw: 0,
       noSeeds: 0,
@@ -1868,10 +1882,20 @@ export class SebiEngine {
           throw sizeErr;
         }
 
+        const companionSubIndices = files
+          .filter(
+            (f) =>
+              f.index !== movieFile.index &&
+              /\.(srt|ass|ssa|vtt)$/i.test(f.name) &&
+              (f.size || 0) > 0 &&
+              (f.size || 0) <= 5 * 1024 * 1024
+          )
+          .map((f) => f.index);
+
         await this.qbit.selectOnlyNeededFiles(
           hash,
           files.map((f) => f.index),
-          [movieFile.index]
+          [movieFile.index, ...companionSubIndices]
         );
 
         this.db.updateMovieDownloadState(item.id, {
@@ -1980,7 +2004,7 @@ export class SebiEngine {
       if (rawProg >= 1 || readyNearComplete) {
         this.stalledTracker.delete(stallKey);
         this.noAltSlowKeys.delete(stallKey);
-        await this.#finalizeEpisodeDownload(ep, targetFile, cfg);
+        await this.#finalizeEpisodeDownload(ep, targetFile, cfg, files);
         continue;
       }
 
@@ -2092,7 +2116,7 @@ export class SebiEngine {
       if (rawProg >= 1 || readyNearComplete) {
         this.stalledTracker.delete(stallKey);
         this.noAltSlowKeys.delete(stallKey);
-        await this.#finalizeMovieDownload(movie, movieFile, cfg);
+        await this.#finalizeMovieDownload(movie, movieFile, cfg, files);
         continue;
       }
 
@@ -2144,7 +2168,7 @@ export class SebiEngine {
     }
   }
 
-  async #finalizeEpisodeDownload(ep, targetFile, cfg) {
+  async #finalizeEpisodeDownload(ep, targetFile, cfg, torrentFiles = []) {
     const item = this.db.getCatalogItemById(ep.item_id);
     logger.info(
       'MEDIA',
@@ -2244,6 +2268,7 @@ export class SebiEngine {
         isAnime: Boolean(item.is_anime),
         preferences,
         manualOverride: Boolean(ep.manual_override),
+        fileName: targetFile.name,
       });
       const detectedTracks = streams
         .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
@@ -2259,8 +2284,22 @@ export class SebiEngine {
         detectedTracks,
       });
 
-      if (!evalResult.valid && evalResult.needsExternalSub && cfg.subdlApiKey) {
+      if (!evalResult.valid && evalResult.needsExternalSub) {
+        this.db.updateEpisodeState(ep.id, {
+          status: 'processing',
+          statusMessage: 'Buscando o traduciendo subtítulos en español...',
+        });
         fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const targetStem = path.basename(targetFile.name, path.extname(targetFile.name)).toLowerCase();
+        const localSubtitleCandidates = (torrentFiles || [])
+          .filter((f) => {
+            if (!/\.(srt|ass|ssa|vtt)$/i.test(f.name)) return false;
+            if (f.progress !== undefined && f.progress < 0.99) return false;
+            if (!ep.torrent_is_pack) return true;
+            return path.basename(f.name).toLowerCase().startsWith(targetStem);
+          })
+          .map((f) => path.join(cfg.downloadsRoot, f.name))
+          .filter((p) => fs.existsSync(p));
         const extSub = await fetchExternalSpanishSubtitle({
           subdlApiKey: cfg.subdlApiKey,
           imdbId: item.imdb_id,
@@ -2268,10 +2307,14 @@ export class SebiEngine {
           seasonNumber: ep.season_number,
           episodeNumber: ep.episode_number,
           destVideoPath: destPath,
+          releaseName: targetFile.name,
+          localSubtitleCandidates,
+          sourceVideoPath: srcPath,
+          streams,
         });
         if (extSub) {
           evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
-          logger.info('MEDIA', 'episode.external_sub_ok', `Subtítulo externo español descargado: ${extSub}`, {
+          logger.info('MEDIA', 'episode.external_sub_ok', `Subtítulo externo español listo: ${extSub}`, {
             episodeId: ep.id,
           });
         }
@@ -2363,7 +2406,7 @@ export class SebiEngine {
     this.#drainQueuedEpisodes();
   }
 
-  async #finalizeMovieDownload(movie, movieFile, cfg) {
+  async #finalizeMovieDownload(movie, movieFile, cfg, torrentFiles = []) {
     this.db.updateMovieDownloadState(movie.id, {
       status: 'processing',
       statusMessage: 'Verificando audio y subtítulos...',
@@ -2437,6 +2480,7 @@ export class SebiEngine {
         isAnime: Boolean(movie.is_anime),
         preferences,
         manualOverride: Boolean(movie.manual_override),
+        fileName: movieFile.name,
       });
       const detectedTracks = streams
         .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
@@ -2450,15 +2494,32 @@ export class SebiEngine {
         evalResult,
         detectedTracks,
       });
-      if (!evalResult.valid && evalResult.needsExternalSub && cfg.subdlApiKey) {
+      if (!evalResult.valid && evalResult.needsExternalSub) {
+        this.db.updateMovieDownloadState(movie.id, {
+          status: 'processing',
+          statusMessage: 'Buscando o traduciendo subtítulos en español...',
+        });
         fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const localSubtitleCandidates = (torrentFiles || [])
+          .filter((f) => /\.(srt|ass|ssa|vtt)$/i.test(f.name) && (f.progress === undefined || f.progress >= 0.99))
+          .map((f) => path.join(cfg.downloadsRoot, f.name))
+          .filter((p) => fs.existsSync(p));
         const extSub = await fetchExternalSpanishSubtitle({
           subdlApiKey: cfg.subdlApiKey,
           imdbId: movie.imdb_id,
           tmdbId: movie.tmdb_id,
           destVideoPath: destPath,
+          releaseName: movieFile.name,
+          localSubtitleCandidates,
+          sourceVideoPath: srcPath,
+          streams,
         });
-        if (extSub) evalResult = { ...evalResult, valid: true };
+        if (extSub) {
+          evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
+          logger.info('MEDIA', 'movie.external_sub_ok', `Subtítulo externo español listo para película: ${extSub}`, {
+            itemId: movie.id,
+          });
+        }
       }
 
       if (!evalResult.valid) {

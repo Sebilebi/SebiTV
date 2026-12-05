@@ -7,8 +7,8 @@ import path from 'node:path';
 import { extractInfoHashFromMagnet, parseExtSearchHtml, parseNyaaRssXml, parseTorrentioStreams } from '../src/indexers.js';
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent } from '../src/scorer.js';
 import { inspectReleaseLanguages } from '../src/preferences.js';
-import { evaluateMediaStreams } from '../src/media.js';
-import { computeSlidingWindowActions, isUnreleasedFutureEpisode } from '../src/engine.js';
+import { evaluateMediaStreams, fetchExternalSpanishSubtitle, translateSrtToSpanish } from '../src/media.js';
+import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
 
@@ -2814,6 +2814,298 @@ test('v1.8.4: Reproducción Android ExoPlayer con token rotado/DeviceId compuest
   } finally {
     db.close();
     await new Promise((r) => mockJf.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.5 (Solo Leveling: ReAwakening): bloquea falsos homónimos Wolfmax4k, sanitiza guiones Nyaa, prioriza 1080p WEBRip sobre TeleSync y genera/enlaza .es.default.srt', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v185-test-'));
+  let db = null;
+
+  try {
+    // 1. Scorer: bloquea "Despertar (Reawakening) (2023)" (Wolfmax4k), prioriza WEBRip-WORLD / YTS.MX sobre TeleSync y Dual-Lat,
+    //    y mantiene a los MultiSub nativos ([Judas]/[Erai-raws]) estrictamente por encima cuando existen
+    const soloPool = [
+      {
+        source: 'imdb:Wolfmax4k',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — Despertar (Reawakening) (2023) [Bluray][Esp] | 👤 2 💾 11.4 GB ⚙️ Wolfmax4k | 🇪🇸',
+        seeders: 2,
+        sizeBytes: 11.4e9,
+      },
+      {
+        source: 'apibay',
+        title: '[Spanish].Solo.Leveling.ReAwakening.2024.1080p.TeleSync.X264.COLLECTiVE',
+        seeders: 10,
+        sizeBytes: 3.47e9,
+      },
+      {
+        source: 'knaben:solidtorrents',
+        title: 'Solo.Leveling.Reawakening.2024.1080P-Dual-Lat.mkv',
+        seeders: 24,
+        sizeBytes: 2.29e9,
+      },
+      {
+        source: 'imdb:YTS',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — Solo.Leveling.ReAwakening.2024.1080p.WEBRip.x264.AAC-[YTS.MX] | 👤 62 💾 1.5 GB ⚙️ YTS',
+        seeders: 62,
+        sizeBytes: 1.5e9,
+      },
+      {
+        source: 'apibay',
+        title: 'Solo Leveling ReAwakening (2024) 1080p WEBRip-WORLD',
+        seeders: 76,
+        sizeBytes: 1.61e9,
+      },
+    ];
+    const soloRanked = scoreAndFilterCandidates(soloPool, {
+      isAnime: true,
+      mediaType: 'movie',
+      acceptedTitles: ['Solo Leveling: ReAwakening', 'Solo Leveling -ReAwakening-', 'Ore dake Level Up na Ken: ReAwakening'],
+      year: 2024,
+      allowExternalSubFallback: true,
+      preferences: { anime: { videoQuality: 'best', allowQualityFallback: true } },
+    });
+    assert.ok(soloRanked.every((c) => !/Despertar/i.test(c.title)), 'No debe colarse Despertar (Reawakening) (2023)');
+    assert.match(soloRanked[0].title, /WEBRip-WORLD/);
+    assert.match(soloRanked[1].title, /YTS\.MX/);
+    assert.ok(soloRanked[0].score - soloRanked.find((c) => /TeleSync/.test(c.title)).score > 300);
+
+    // Si existiera un MultiSub nativo con muchas menos semillas, SIEMPRE gana al fallback de subtítulo externo
+    const withNativeMulti = scoreAndFilterCandidates(
+      [
+        ...soloPool,
+        {
+          source: 'nyaa.si',
+          title: '[Judas] Solo Leveling -ReAwakening- (2024) [1080p][Multi-Subs]',
+          seeders: 4,
+          sizeBytes: 1.8e9,
+        },
+      ],
+      {
+        isAnime: true,
+        mediaType: 'movie',
+        acceptedTitles: ['Solo Leveling: ReAwakening', 'Solo Leveling -ReAwakening-'],
+        year: 2024,
+        allowExternalSubFallback: true,
+        preferences: { anime: { videoQuality: 'best', allowQualityFallback: true } },
+      }
+    );
+    assert.match(withNativeMulti[0].title, /\[Judas\]/);
+
+    // 2. Validador ffprobe: MP4 anime con 1 pista 'und' y 0 subs embebidos -> audio Japonés + needsExternalSub: true (NO falso doblaje Castellano)
+    const worldMp4Eval = evaluateMediaStreams(
+      [
+        { codec_type: 'video' },
+        { codec_type: 'audio', tags: { language: 'und', title: '' } },
+      ],
+      {
+        isAnime: true,
+        fileName: 'Solo.Leveling.ReAwakening.2024.1080p.WEBRip.x264.AAC-WORLD.mp4',
+      }
+    );
+    assert.equal(worldMp4Eval.valid, false);
+    assert.equal(worldMp4Eval.needsExternalSub, true);
+    assert.equal(worldMp4Eval.preferredAudioTrackNumber, 1);
+
+    // En cambio un anime explícitamente Castellano con 1 pista 'und' sigue pasando como doblado sin exigir subs
+    const doraCastEval = evaluateMediaStreams(
+      [
+        { codec_type: 'video' },
+        { codec_type: 'audio', tags: { language: 'und', title: '' } },
+      ],
+      {
+        isAnime: true,
+        fileName: 'Doraemon - Pelicula [Castellano].avi',
+      }
+    );
+    assert.equal(doraCastEval.valid, true);
+    assert.equal(doraCastEval.subKind, 'dubbed-es-ES');
+
+    // 3. Traductor SRT preserva timestamps e índices intactos y fetchExternalSpanishSubtitle usa OpenSubtitles v3 (sin API key) o traduce Subs/English.srt
+    const sampleEnSrt = [
+      '1',
+      '00:00:10,250 --> 00:00:13,500',
+      '<i>Arise.</i>',
+      'My shadow soldiers.',
+      '',
+      '2',
+      '00:00:14,000 --> 00:00:17,800',
+      'Welcome to the Double Dungeon.',
+      '',
+    ].join('\n');
+
+    const mockTranslateFetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('opensubtitles-v3.strem.io')) {
+        return { ok: true, json: async () => ({ subtitles: [{ lang: 'bul', url: 'https://example.com/bg.srt' }] }) };
+      }
+      if (u.includes('translate.googleapis.com')) {
+        const bodyParams = new URLSearchParams(opts?.body || '');
+        const q = bodyParams.get('q') || '';
+        const out = q
+          .replace('Arise.\nMy shadow soldiers.', 'Levántate.\nMis soldados de la sombra.')
+          .replace('Welcome to the Double Dungeon.', 'Bienvenido a la Doble Mazmorra.');
+        return { ok: true, json: async () => [[[out, q]]] };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const trSrt = await translateSrtToSpanish(sampleEnSrt, { fetchImpl: mockTranslateFetch, delayMs: 0 });
+    assert.ok(trSrt);
+    assert.match(trSrt, /^1\n00:00:10,250 --> 00:00:13,500\nLevántate\.\nMis soldados de la sombra\./);
+    assert.match(trSrt, /2\n00:00:14,000 --> 00:00:17,800\nBienvenido a la Doble Mazmorra\./);
+
+    // 3a. Fallback Tier 3: OpenSubtitles v3 sin español -> elige Subs/English.srt (sobre SDH.eng.HI.srt) y genera .es.default.srt
+    const dlDir = path.join(tmpDir, 'downloads', 'SoloLeveling');
+    const subsDir = path.join(dlDir, 'Subs');
+    const poolMovieDir = path.join(tmpDir, 'library', '_pool', 'movies', 'Solo Leveling ReAwakening (2024)');
+    fs.mkdirSync(subsDir, { recursive: true });
+    fs.mkdirSync(poolMovieDir, { recursive: true });
+    const engSrtPath = path.join(subsDir, 'English.srt');
+    const sdhSrtPath = path.join(subsDir, 'SDH.eng.HI.srt');
+    fs.writeFileSync(engSrtPath, `${sampleEnSrt}${'\n3\n00:00:20,000 --> 00:00:25,000\nSung Jinwoo.\n'.repeat(3)}`, 'utf8');
+    fs.writeFileSync(sdhSrtPath, `${sampleEnSrt}[DRAMATIC MUSIC PLAYING]\n`.repeat(3), 'utf8');
+    const destMp4 = path.join(poolMovieDir, 'Solo Leveling ReAwakening (2024).mp4');
+    fs.writeFileSync(destMp4, 'FAKE_MP4');
+
+    const generatedSub = await fetchExternalSpanishSubtitle({
+      subdlApiKey: '',
+      imdbId: 'tt33428606',
+      destVideoPath: destMp4,
+      releaseName: 'Solo.Leveling.ReAwakening.2024.1080p.WEBRip.x264.AAC-WORLD.mp4',
+      localSubtitleCandidates: [sdhSrtPath, engSrtPath],
+      fetchImpl: mockTranslateFetch,
+    });
+    assert.equal(generatedSub, path.join(poolMovieDir, 'Solo Leveling ReAwakening (2024).es.default.srt'));
+    const subBody = fs.readFileSync(generatedSub, 'utf8');
+    assert.match(subBody, /Bienvenido a la Doble Mazmorra/);
+    assert.equal(subBody.includes('DRAMATIC MUSIC'), false, 'Debe preferir English.srt limpio sobre SDH.eng.HI.srt');
+
+    // 3b. Fallback Tier 2: OpenSubtitles v3 con español nativo (sin API key) -> descarga directa sin traducir
+    const destOsv3Mp4 = path.join(poolMovieDir, 'Mugen Train (2020).mp4');
+    const osv3Sub = await fetchExternalSpanishSubtitle({
+      subdlApiKey: '',
+      imdbId: 'tt11032374',
+      destVideoPath: destOsv3Mp4,
+      releaseName: 'Mugen.Train.2020.1080p.WEBRip.YTS.MX.mp4',
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('opensubtitles-v3.strem.io')) {
+          return {
+            ok: true,
+            json: async () => ({
+              subtitles: [
+                {
+                  lang: 'spa',
+                  url: 'https://subs5.strem.io/file/es-castellano',
+                  subtitleFileName: 'Mugen.Train.YTS.Castellano.srt',
+                },
+              ],
+            }),
+          };
+        }
+        return {
+          ok: true,
+          text: async () =>
+            '1\n00:00:05,000 --> 00:00:08,000\n¡Aliento de la Llama!\n\n2\n00:00:09,000 --> 00:00:12,000\nSubtítulo nativo de OpenSubtitles.\n\n3\n00:00:13,000 --> 00:00:16,000\nListo para reproducir.\n',
+        };
+      },
+    });
+    assert.equal(osv3Sub, path.join(poolMovieDir, 'Mugen Train (2020).es.default.srt'));
+    assert.match(fs.readFileSync(osv3Sub, 'utf8'), /Subtítulo nativo de OpenSubtitles/);
+
+    // 4. Engine: sanitiza guiones en Nyaa ("-ReAwakening-"), prioriza .srt acompañantes en qBittorrent y linkMovieForUser enlaza .es.default.srt al usuario
+    db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+    const nyaaQueries = [];
+    const apibayQueries = [];
+    let selectedIndices = null;
+    const engine = new SebiEngine({
+      getConfig: () => ({
+        mediaRoot: path.join(tmpDir, 'library'),
+        downloadsRoot: path.join(tmpDir, 'downloads'),
+        subdlApiKey: '',
+      }),
+      db,
+      catalog: {},
+      indexers: {
+        searchTorrentioByImdb: async () => [],
+        searchPeerflixByImdb: async () => [],
+        searchNyaa: async (q) => {
+          nyaaQueries.push(q);
+          return [];
+        },
+        searchNyaaNonEnglish: async () => [],
+        searchKnaben: async () => [],
+        searchApibay: async (q) => {
+          apibayQueries.push(q);
+          return [
+            {
+              source: 'apibay',
+              infoHash: '8516e303287a5540cf2fe93783d24989846de108',
+              magnet: 'magnet:?xt=urn:btih:8516e303287a5540cf2fe93783d24989846de108',
+              title: 'Solo Leveling ReAwakening (2024) 1080p WEBRip-WORLD',
+              seeders: 76,
+              sizeBytes: 1.61e9,
+            },
+          ];
+        },
+        searchExt: async () => [],
+        searchProwlarr: async () => [],
+        resolvePlayablePayload: async (c) => c,
+      },
+      qbit: {
+        addTorrent: async () => {},
+        waitForFilesMetadata: async () => [
+          { index: 0, name: 'Solo/Solo.mp4', size: 1_611_000_000, progress: 0 },
+          { index: 1, name: 'Solo/info.txt', size: 120, progress: 0 },
+          { index: 2, name: 'Solo/Subs/English.srt', size: 80_000, progress: 0 },
+        ],
+        selectOnlyNeededFiles: async (_hash, _all, needed) => {
+          selectedIndices = needed;
+        },
+      },
+      jellyfin: {
+        notifyMediaUpdated: async () => {},
+        findItemByTmdb: async () => null,
+        ensureUserLibraries: async () => {},
+        refreshLibraries: async () => {},
+      },
+    });
+
+    const item = db.upsertCatalogItem({
+      tmdbId: 1357633,
+      imdbId: 'tt33428606',
+      mediaType: 'movie',
+      isAnime: true,
+      title: 'Solo Leveling: ReAwakening',
+      originalTitle: 'Solo Leveling -ReAwakening-',
+      year: 2024,
+      searchTitles: ['Solo Leveling: ReAwakening', 'Solo Leveling -ReAwakening-'],
+      folderPath: poolMovieDir,
+    });
+
+    const found = await engine.searchMovieCandidates(item);
+    assert.ok(nyaaQueries.length === 1 && nyaaQueries[0] === 'Solo Leveling ReAwakening', `Nyaa query sanitizada: ${nyaaQueries}`);
+    assert.deepEqual(apibayQueries, ['Solo Leveling ReAwakening']);
+    assert.equal(found.length, 1);
+    assert.match(found[0].title, /WEBRip-WORLD/);
+
+    await engine.requestMovieDownload(1357633, { userId: 'usersebi01' });
+    assert.deepEqual(selectedIndices, [0, 2], 'Debe priorizar el MP4 y el .srt acompañante dentro del torrent');
+
+    db.updateMovieDownloadState(item.id, { status: 'available', filePath: destMp4 });
+    const linkedMoviePath = await engine.linkMovieForUser('usersebi01', db.getCatalogItemById(item.id), { notify: false });
+    const linkedSubPath = path.join(path.dirname(linkedMoviePath), 'Solo Leveling ReAwakening (2024).es.default.srt');
+    assert.equal(fs.existsSync(linkedMoviePath), true);
+    assert.equal(fs.existsSync(linkedSubPath), true, 'linkMovieForUser debe enlazar también el .es.default.srt para multi-usuario');
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
