@@ -2,7 +2,7 @@ services:
   # Inicializador rápido (1 seg): crea carpetas con permisos 1000:1000,
   # preconfigura qBittorrent sin pedir contraseña local y copia el plugin web de Jellyfin
   sebitv-init:
-    image: sebitv-local:1.8.6
+    image: sebitv-local:1.8.7
     pull_policy: build
     build:
       context: .
@@ -56,7 +56,7 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
       - JELLYFIN_WEB_DIR=/cache/jellyfin-web-sebitv
-      - SEBITV_WEB_REV=6
+      - SEBITV_WEB_REV=7
     volumes:
       - /srv/media/appdata/jellyfin/config:/config
       - /srv/media/appdata/jellyfin/cache:/cache
@@ -72,7 +72,7 @@ services:
               capabilities: [gpu, compute, utility, video]
 
   sebitv:
-    image: sebitv-local:1.8.6
+    image: sebitv-local:1.8.7
     pull_policy: build
     build:
       context: .
@@ -102,6 +102,8 @@ services:
       - JELLYFIN_USER=${JELLYFIN_USER:-}
       - JELLYFIN_PASS=${JELLYFIN_PASS:-}
       - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - TRACEARR_URL=${TRACEARR_URL:-http://tracearr:3000}
+      - TRACEARR_PORT=${TRACEARR_PORT:-3005}
       - QBIT_URL=${QBIT_URL:-http://qbittorrent:8080}
       - QBIT_USER=${QBIT_USER:-admin}
       - QBIT_PASS=${QBIT_PASS:-}
@@ -125,3 +127,40 @@ services:
     volumes:
       - /srv/media/appdata/sebitv/config:/config
       - /srv/media:/data
+
+  tracearr:
+    image: ghcr.io/connorgallopo/tracearr:supervised
+    container_name: tracearr
+    restart: unless-stopped
+    depends_on:
+      jellyfin:
+        condition: service_started
+    shm_size: 512mb
+    mem_limit: ${TRACEARR_MEM_LIMIT:-2560m}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "${TRACEARR_PORT:-3005}:3000"
+    environment:
+      - TZ=${TZ:-Europe/Madrid}
+      - LOG_LEVEL=${TRACEARR_LOG_LEVEL:-info}
+      - PG_MAX_MEMORY=${TRACEARR_PG_MEMORY:-1024MB}
+    volumes:
+      - tracearr_postgres:/data/postgres
+      - tracearr_redis:/data/redis
+      - tracearr_data:/data/tracearr
+      - tracearr_backups:/data/backup
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+
+volumes:
+  tracearr_postgres:
+  tracearr_redis:
+  tracearr_data:
+  tracearr_backups:

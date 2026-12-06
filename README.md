@@ -58,6 +58,7 @@ Hemos sustituido `seerr`, `maintainerr` y `bazarr` (que no funcionaban sin Sonar
 ## Puertos del nuevo Stack en `192.168.1.164`
 
 * **Jellyfin (Única interfaz que necesitas usar):** `http://192.168.1.164:8096`
+* **Tracearr (Tracker de usuarios, tiempo de visualización, sesiones y descargas de Jellyfin):** `http://192.168.1.164:3005`
 * **API interna de SebiTV (usada automáticamente por Jellyfin):** `http://192.168.1.164:8099/api/health`
 * **qBittorrent WebUI (opcional, todo es automático):** `http://192.168.1.164:8080`
 

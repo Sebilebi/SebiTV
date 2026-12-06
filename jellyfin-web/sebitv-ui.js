@@ -2638,6 +2638,9 @@
           <span class="sebitv-status-chip">${dot(health.qbittorrent?.ok ? 'ok' : 'err')}<span>qBittorrent ${esc(
             health.qbittorrent?.version || ''
           )}</span></span>
+          <span class="sebitv-status-chip">${dot(health.tracearr?.ok ? 'ok' : 'warn')}<span>Tracearr (:${esc(
+            String(health.tracearr?.port || settings.tracearrPort || 3005)
+          )})</span></span>
           <span class="sebitv-status-chip">${dot(health.nyaaEnabled ? 'ok' : '')}<span>Nyaa Anime MultiSub</span></span>
           <span class="sebitv-status-chip">${dot(
             health.extStatus?.ok === true ? 'ok' : health.extStatus?.blockedByChallenge ? 'warn' : ''
@@ -2708,6 +2711,29 @@
         <div style="display:flex;align-items:center;gap:12px;">
           <button class="sebitv-pill-btn" id="sebitv-cfg-save">${ico('check', 'sm')}<span>Guardar Ajustes</span></button>
           <span id="sebitv-cfg-msg" style="font-size:13px;color:var(--sebi-green);"></span>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--sebi-border);margin:18px 0 14px;">
+        <div class="sebitv-section-title" style="margin-bottom:6px;">Estadísticas y Tracker por Usuario (Tracearr)</div>
+        <p style="color:var(--sebi-muted);font-size:12px;margin-top:0;margin-bottom:12px;">
+          Panel de métricas por cuenta (tiempo visto, sesiones activas, dispositivos y descargas en tiempo real vía Tracearr SSE). En LAN abre el puerto <code>:${esc(
+            String(settings.tracearrPort || 3005)
+          )}</code> y conecta Jellyfin usando estos datos:
+        </p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+          <div class="sebitv-form-group" style="flex:1;min-width:200px;margin-bottom:0;">
+            <label>Server URL (Red interna Docker)</label>
+            <input type="text" readonly value="${esc(settings.tracearrJellyfinUrl || 'http://jellyfin:8096')}" onclick="this.select()">
+          </div>
+          <div class="sebitv-form-group" style="flex:1.4;min-width:240px;margin-bottom:0;">
+            <label>API Key de Jellyfin para Tracearr (Autogenerada)</label>
+            <input type="text" readonly value="${esc(settings.tracearrApiKey || 'Inicia sesión como Admin para generarla')}" onclick="this.select()">
+          </div>
+          <a class="sebitv-pill-btn" href="${esc(
+            `${window.location.protocol}//${window.location.hostname}:${settings.tracearrPort || 3005}`
+          )}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;height:38px;">
+            ${ico('open', 'sm')}<span>Abrir Tracearr</span>
+          </a>
         </div>
       `;
 

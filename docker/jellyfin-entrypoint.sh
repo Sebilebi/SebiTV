@@ -49,4 +49,12 @@ if [ -f "${INDEX_FILE}" ]; then
   echo "[SebiTV] Cargador dinámico SebiTV inyectado correctamente en Jellyfin Web."
 fi
 
+# Instalar/actualizar el plugin oficial Tracearr SSE (ABI Jellyfin 12) para sesiones, tiempo de uso y descargas en tiempo real
+if [ -d "${PLUGIN_DIR}/tracearr-sse" ]; then
+  JF_PLUGIN_DIR="${JELLYFIN_DATA_DIR:-/config}/plugins/Tracearr SSE"
+  mkdir -p "${JF_PLUGIN_DIR}"
+  cp -f "${PLUGIN_DIR}/tracearr-sse/"*.dll "${JF_PLUGIN_DIR}/"
+  echo "[SebiTV] Plugin Tracearr SSE sincronizado en ${JF_PLUGIN_DIR}."
+fi
+
 exec /jellyfin/jellyfin "$@"

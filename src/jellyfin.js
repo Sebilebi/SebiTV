@@ -22,9 +22,9 @@ export class JellyfinClient {
     return token ? `${base}, Token="${token}"` : base;
   }
 
-  async #ensureServerApiKey(adminToken) {
+  async #ensureServerApiKey(adminToken, appName = 'SebiTV-Engine', settingKey = 'jellyfinServerApiKey') {
     if (!adminToken) return null;
-    const existingKey = this.db.getSetting('jellyfinServerApiKey');
+    const existingKey = this.db.getSetting(settingKey);
     if (existingKey) return existingKey;
     try {
       const cfg = this.getConfig();
@@ -40,9 +40,9 @@ export class JellyfinClient {
       });
       if (!res.ok) return null;
       let data = await res.json().catch(() => null);
-      let found = (data?.Items || []).find((k) => k.AppName === 'SebiTV-Engine' && k.AccessToken);
+      let found = (data?.Items || []).find((k) => k.AppName === appName && k.AccessToken);
       if (!found) {
-        const createRes = await fetch(`${cfg.jellyfinUrl}/Auth/Keys?app=SebiTV-Engine`, {
+        const createRes = await fetch(`${cfg.jellyfinUrl}/Auth/Keys?app=${encodeURIComponent(appName)}`, {
           method: 'POST',
           headers,
           signal: AbortSignal.timeout(6000),
@@ -50,17 +50,22 @@ export class JellyfinClient {
         if (createRes.ok) {
           res = await fetch(`${cfg.jellyfinUrl}/Auth/Keys`, { headers, signal: AbortSignal.timeout(6000) });
           data = res.ok ? await res.json().catch(() => null) : null;
-          found = (data?.Items || []).find((k) => k.AppName === 'SebiTV-Engine' && k.AccessToken);
+          found = (data?.Items || []).find((k) => k.AppName === appName && k.AccessToken);
         }
       }
       if (found?.AccessToken) {
-        this.db.setSetting('jellyfinServerApiKey', found.AccessToken);
+        this.db.setSetting(settingKey, found.AccessToken);
         return found.AccessToken;
       }
     } catch {
       // Ignorar en entornos mock de test sin /Auth/Keys
     }
     return null;
+  }
+
+  async ensureTracearrApiKey() {
+    const token = await this.getToken();
+    return this.#ensureServerApiKey(token, 'Tracearr', 'tracearrJellyfinApiKey');
   }
 
   async saveBrowserToken(accessToken, userId = '') {
@@ -235,6 +240,7 @@ export class JellyfinClient {
     }
     const token = await this.getToken();
     if (!token) return;
+    await this.#ensureServerApiKey(token, 'Tracearr', 'tracearrJellyfinApiKey');
 
     if (this.db.getSetting('multiUserMigratedV1') !== '1') {
       return;

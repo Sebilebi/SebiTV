@@ -3224,3 +3224,55 @@ test('v1.8.6: Jellyfin 12.4 exige Authorization: MediaBrowser Token="..." (sin D
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.7: Stack incluye contenedor Tracearr + plugin Tracearr SSE y autogenera API Key dedicada en Jellyfin', async () => {
+  const httpMod = await import('node:http');
+  const { JellyfinClient } = await import('../src/jellyfin.js');
+
+  const composeRaw = fs.readFileSync(path.join(process.cwd(), 'docker-compose.yml'), 'utf8');
+  assert.match(composeRaw, /tracearr:\s*\r?\n\s*image:\s*ghcr\.io\/connorgallopo\/tracearr:supervised/);
+  assert.match(composeRaw, /\$\{TRACEARR_PORT:-3005\}:3000/);
+
+  const entrypointRaw = fs.readFileSync(path.join(process.cwd(), 'docker', 'jellyfin-entrypoint.sh'), 'utf8');
+  assert.match(entrypointRaw, /plugins\/Tracearr SSE/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v187-test-'));
+  let db = null;
+  const keys = [{ AppName: 'SebiTV-Engine', AccessToken: 'srv-engine-key' }];
+
+  const mockJf = httpMod.createServer((req, res) => {
+    if (req.url === '/Auth/Keys' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Items: keys }));
+      return;
+    }
+    if (req.url === '/Auth/Keys?app=Tracearr' && req.method === 'POST') {
+      keys.push({ AppName: 'Tracearr', AccessToken: 'tracearr-auto-key-999' });
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  try {
+    db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+    db.setSetting('jellyfinServerApiKey', 'srv-engine-key');
+    const jf = new JellyfinClient(() => ({ jellyfinUrl: `http://127.0.0.1:${jfPort}` }), db);
+    const tracearrKey = await jf.ensureTracearrApiKey();
+    assert.equal(tracearrKey, 'tracearr-auto-key-999');
+    assert.equal(db.getSetting('tracearrJellyfinApiKey'), 'tracearr-auto-key-999');
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    await new Promise((r) => mockJf.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

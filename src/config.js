@@ -19,6 +19,8 @@ export function getBaseConfig() {
     jellyfinUser: (process.env.JELLYFIN_USER || '').trim(),
     jellyfinPass: process.env.JELLYFIN_PASS || '',
     jellyfinApiKey: (process.env.JELLYFIN_API_KEY || '').trim(),
+    tracearrUrl: (process.env.TRACEARR_URL || 'http://tracearr:3000').replace(/\/+$/, ''),
+    tracearrPort: Number.parseInt(process.env.TRACEARR_PORT || '3005', 10),
     qbitUrl: (process.env.QBIT_URL || 'http://qbittorrent:8080').replace(/\/+$/, ''),
     qbitUser: (process.env.QBIT_USER || 'admin').trim(),
     qbitPass: process.env.QBIT_PASS || '',

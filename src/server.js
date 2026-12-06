@@ -162,7 +162,20 @@ export function createSebiApp() {
       // 1. Estado del sistema y espacio libre en disco
       if (req.method === 'GET' && pathname === '/api/health') {
         const cfg = getConfig();
-        const [jfHealth, qbHealth] = await Promise.all([jellyfin.isHealthy(), qbit.isHealthy()]);
+        const checkTracearr = async () => {
+          if (!cfg.tracearrUrl) return { ok: false, port: cfg.tracearrPort };
+          try {
+            const trRes = await fetch(`${cfg.tracearrUrl}/health`, { signal: AbortSignal.timeout(2500) });
+            return { ok: trRes.ok, port: cfg.tracearrPort };
+          } catch {
+            return { ok: false, port: cfg.tracearrPort };
+          }
+        };
+        const [jfHealth, qbHealth, tracearrHealth] = await Promise.all([
+          jellyfin.isHealthy(),
+          qbit.isHealthy(),
+          checkTracearr(),
+        ]);
         let disk = null;
         try {
           const st = fs.statfsSync(cfg.mediaRoot);
@@ -182,6 +195,7 @@ export function createSebiApp() {
           tmdbConfigured: catalog.hasTmdbKey(),
           jellyfin: jfHealth,
           qbittorrent: qbHealth,
+          tracearr: tracearrHealth,
           extStatus: indexers.lastExtStatus,
           nyaaEnabled: cfg.nyaaEnabled,
           prowlarrConfigured: Boolean(cfg.prowlarrUrl && cfg.prowlarrApiKey),
@@ -282,6 +296,7 @@ export function createSebiApp() {
       if (req.method === 'GET' && pathname === '/api/settings') {
         if (!(await ensureAdminRequest(req, res, url))) return;
         const cfg = getConfig();
+        const tracearrApiKey = await jellyfin.ensureTracearrApiKey();
         sendJson(res, 200, {
           tmdbConfigured: catalog.hasTmdbKey(),
           tmdbApiKeyMasked: cfg.tmdbApiKey ? `${cfg.tmdbApiKey.slice(0, 4)}...${cfg.tmdbApiKey.slice(-4)}` : '',
@@ -292,6 +307,9 @@ export function createSebiApp() {
           subdlConfigured: Boolean(cfg.subdlApiKey),
           windowBehind: cfg.windowBehind,
           windowAhead: cfg.windowAhead,
+          tracearrPort: cfg.tracearrPort || 3005,
+          tracearrJellyfinUrl: cfg.jellyfinUrl || 'http://jellyfin:8096',
+          tracearrApiKey: tracearrApiKey || '',
           authentikConfigured: Boolean(cfg.authentikClientId && cfg.authentikAuthorizeUrl),
           authentikClientId: cfg.authentikClientId || '',
           authentikSecretConfigured: Boolean(cfg.authentikClientSecret),

@@ -67,6 +67,21 @@ writeLf('docker/jellyfin-entrypoint.sh', 'jellyfin-entrypoint.sh', 0o755);
 writeLf('jellyfin-web/sebitv-ui.css', 'sebitv-ui.css', 0o644);
 writeLf('jellyfin-web/sebitv-ui.js', 'sebitv-ui.js', 0o644);
 
+// 2b. Copiar binarios del plugin oficial Tracearr SSE para Jellyfin 12 (si están presentes en la imagen)
+const tracearrSseSrcDir = process.env.TRACEARR_SSE_DIR || '/opt/tracearr-sse';
+if (fs.existsSync(tracearrSseSrcDir)) {
+  const tracearrSseDstDir = path.join(pluginOutDir, 'tracearr-sse');
+  fs.mkdirSync(tracearrSseDstDir, { recursive: true });
+  for (const entry of fs.readdirSync(tracearrSseSrcDir)) {
+    if (entry.endsWith('.dll')) {
+      const dstDll = path.join(tracearrSseDstDir, entry);
+      fs.copyFileSync(path.join(tracearrSseSrcDir, entry), dstDll);
+      fs.chmodSync(dstDll, 0o644);
+    }
+  }
+  console.log('[SebiTV Init] Binarios de Tracearr SSE preparados para Jellyfin.');
+}
+
 const configJs = `window.SEBITV_CONFIG = {
   port: ${JSON.stringify(String(SEBITV_PORT))},
   publicUrl: ${JSON.stringify(String(SEBITV_PUBLIC_URL))}
