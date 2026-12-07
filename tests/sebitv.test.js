@@ -3276,3 +3276,333 @@ test('v1.8.7: Stack incluye contenedor Tracearr + plugin Tracearr SSE y autogene
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.8: App Jellyfin iOS (jellyfin-expo) — /system/info/public en minúsculas, promoción HTTP->HTTPS, protección anti-secuestro de Safari y gracia WKWebView/AVPlayer', async () => {
+  const httpMod = await import('node:http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v188-ios-test-'));
+
+  const mockJellyfin = httpMod.createServer((req, res) => {
+    const pLow = (req.url || '/').split('?')[0].toLowerCase();
+    if (pLow === '/system/info/public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          LocalAddress: 'http://172.19.0.2:8096',
+          ServerName: 'SebiTV',
+          Version: '12.4.0',
+          ProductName: 'Jellyfin Server',
+          Id: 'srv-ios-1234',
+        })
+      );
+      return;
+    }
+    if (pLow === '/quickconnect/enabled') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('true');
+      return;
+    }
+    if (pLow === '/quickconnect/initiate' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Secret: 'qc-ios-secret', Code: '123456' }));
+      return;
+    }
+    if (pLow.startsWith('/quickconnect/authorize') && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('true');
+      return;
+    }
+    if (pLow === '/users/authenticatewithquickconnect' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          AccessToken: 'jf-ios-avplayer-token-777',
+          ServerId: 'srv-ios-1234',
+          User: { Id: 'jf-user-moreno', Name: 'Moreno' },
+        })
+      );
+      return;
+    }
+    if (pLow === '/users/me' || pLow === '/users/jf-user-moreno') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          Id: 'jf-user-moreno',
+          Name: 'Moreno',
+          Policy: { IsAdministrator: false, IsDisabled: false },
+        })
+      );
+      return;
+    }
+    if (pLow.startsWith('/videos/')) {
+      res.writeHead(200, { 'Content-Type': 'video/mp2t' });
+      res.end('HLS_SEGMENT_OK');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end('<html><body>JELLYFIN_IOS_OK</body></html>');
+  });
+
+  const mockAuthentik = httpMod.createServer((req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname === '/application/o/token/' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'ak-moreno-tok', token_type: 'Bearer' }));
+      return;
+    }
+    if (u.pathname === '/application/o/userinfo/') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sub: 'ak-sub-moreno', preferred_username: 'Moreno', groups: ['SebiTV'] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJellyfin.listen(0, '127.0.0.1', r));
+  await new Promise((r) => mockAuthentik.listen(0, '127.0.0.1', r));
+  const jfPort = mockJellyfin.address().port;
+  const akPort = mockAuthentik.address().port;
+
+  const prevDataDir = process.env.DATA_DIR;
+  const prevMediaRoot = process.env.MEDIA_ROOT;
+  const prevJfUrl = process.env.JELLYFIN_URL;
+  const prevReverify = process.env.AUTHENTIK_REVERIFY_SECONDS;
+  process.env.DATA_DIR = path.join(tmpDir, 'config');
+  process.env.MEDIA_ROOT = path.join(tmpDir, 'library');
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+  process.env.AUTHENTIK_REVERIFY_SECONDS = '60';
+  fs.mkdirSync(process.env.DATA_DIR, { recursive: true });
+  fs.mkdirSync(process.env.MEDIA_ROOT, { recursive: true });
+
+  const app = createSebiApp();
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const sebiPort = app.server.address().port;
+
+  const rawReq = (urlPath, headers = {}, { method = 'GET', body = null } = {}) =>
+    new Promise((resolve, reject) => {
+      const reqHeaders = { ...headers };
+      if (body !== null) {
+        reqHeaders['Content-Type'] = reqHeaders['Content-Type'] || 'application/json';
+        reqHeaders['Content-Length'] = Buffer.byteLength(body);
+      }
+      const req = httpMod.request(
+        { hostname: '127.0.0.1', port: sebiPort, path: urlPath, method, headers: reqHeaders },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () =>
+            resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') })
+          );
+        }
+      );
+      req.on('error', reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  try {
+    app.db.setSetting('authentikClientId', 'sebitv-client');
+    app.db.setSetting('authentikAuthorizeUrl', 'https://auth.sebilebi.dev/application/o/authorize/');
+    app.db.setSetting('authentikInternalUrl', `http://127.0.0.1:${akPort}`);
+    app.db.setSetting('authentikRequiredGroup', 'sebitv');
+
+    const iosUa = 'Jellyfin/25061501 CFNetwork/1498.700.2 Darwin/23.6.0';
+
+    // 1. Antes de abrir vinculación y sin apps vinculadas: tanto HTTPS como HTTP /system/info/public devuelven 404 fantasma
+    const preHttps = await rawReq('/system/info/public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'https',
+      'User-Agent': iosUa,
+    });
+    assert.equal(preHttps.status, 404);
+    const preHttp = await rawReq('/system/info/public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'http',
+      'User-Agent': iosUa,
+    });
+    assert.equal(preHttp.status, 404);
+
+    // 2. Moreno inicia sesión en Safari iPhone vía Authentik y abre ventana "Vincular App"
+    const s1 = await rawReq('/', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'https',
+      Accept: 'text/html',
+    });
+    const st = new URL(s1.headers.location).searchParams.get('state');
+    const stCookie = s1.headers['set-cookie'][0].split(';')[0];
+    const cb = await rawReq(`/_sebitv_auth/callback?code=ok&state=${encodeURIComponent(st)}`, {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'https',
+      Cookie: stCookie,
+    });
+    const sessCookie = cb.headers['set-cookie'].find((c) => c.startsWith('__sebitv_sess=')).split(';')[0];
+
+    const startRes = await rawReq(
+      '/api/app-pair/start',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '79.117.217.7',
+        'X-Forwarded-Proto': 'https',
+        Cookie: sessCookie,
+      },
+      { method: 'POST', body: JSON.stringify({ accessToken: 'jf-browser-moreno', userId: 'jf-user-moreno' }) }
+    );
+    assert.equal(startRes.status, 200);
+    const pairInfo = JSON.parse(startRes.body);
+
+    // 3. Safari iPhone (que ya tiene __sebitv_sess) NO debe secuestrar su propia ventana de vinculación
+    const safariProbe = JSON.parse(
+      (
+        await rawReq('/api/app-pair/probe', {
+          Host: 'sebitv.sebilebi.dev',
+          'CF-Connecting-IP': '79.117.217.7',
+          'X-Forwarded-Proto': 'https',
+          Cookie: sessCookie,
+        })
+      ).body
+    );
+    assert.equal(safariProbe.pending, false, 'Safari con __sebitv_sess nunca debe consumir la ventana de la App');
+
+    // 4. App oficial de Jellyfin en iPhone (jellyfin-expo) consulta /system/info/public en minúsculas
+    //    - Si el usuario omitió "https://" (normalizeUrl usa http://), responde 301 -> https://
+    const iosHttpProbe = await rawReq('/system/info/public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'http',
+      'User-Agent': iosUa,
+    });
+    assert.equal(iosHttpProbe.status, 301);
+    assert.equal(iosHttpProbe.headers.location, 'https://sebitv.sebilebi.dev/system/info/public');
+
+    //    - Sobre HTTPS, /system/info/public responde 200 con ProductName y LocalAddress reescrita
+    const iosHttpsProbe = await rawReq('/system/info/public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'https',
+      'User-Agent': iosUa,
+    });
+    assert.equal(iosHttpsProbe.status, 200);
+    const pubJson = JSON.parse(iosHttpsProbe.body);
+    assert.equal(pubJson.ProductName, 'Jellyfin Server');
+    assert.equal(pubJson.LocalAddress, 'https://sebitv.sebilebi.dev');
+
+    // 5. El WKWebView de la App iOS (sin __sebitv_sess) reclama sin pasar completeOnServer (usa client QuickConnect)
+    const appProbe = JSON.parse(
+      (
+        await rawReq('/api/app-pair/probe', {
+          Host: 'sebitv.sebilebi.dev',
+          'CF-Connecting-IP': '79.117.217.7',
+          'X-Forwarded-Proto': 'https',
+        })
+      ).body
+    );
+    assert.equal(appProbe.pending, true);
+    assert.equal(appProbe.requirePin, false);
+
+    const claimRes = await rawReq(
+      '/api/app-pair/claim',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '79.117.217.7',
+        'X-Forwarded-Proto': 'https',
+      },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          pairingId: pairInfo.pairingId,
+          deviceId: 'iphone-uuid-moreno-01',
+          deviceName: 'iPhone de Moreno',
+          appName: 'Jellyfin iOS',
+          appVersion: '1.7.0',
+          completeOnServer: false,
+        }),
+      }
+    );
+    assert.equal(claimRes.status, 200);
+    const claimJson = JSON.parse(claimRes.body);
+
+    // 6. Incluso si iOS WKWebView aún no adjunta la cookie del fetch /claim, QuickConnect y confirm-token funcionan,
+    //    mientras cualquier extraño en /web/index.html ya recibe 404 inmediato
+    const strangerNow = await rawReq('/web/index.html', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '91.92.93.94',
+      'X-Forwarded-Proto': 'https',
+    });
+    assert.equal(strangerNow.status, 404);
+
+    const qcExchangeNoCookie = await rawReq(
+      '/users/authenticatewithquickconnect',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '79.117.217.7',
+        'X-Forwarded-Proto': 'https',
+      },
+      { method: 'POST', body: JSON.stringify({ Secret: claimJson.quickConnectSecret }) }
+    );
+    assert.equal(qcExchangeNoCookie.status, 200);
+
+    const confirmNoCookie = await rawReq(
+      '/api/app-pair/confirm-token',
+      {
+        Host: 'sebitv.sebilebi.dev',
+        'CF-Connecting-IP': '79.117.217.7',
+        'X-Forwarded-Proto': 'https',
+      },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          pairId: claimJson.pairId,
+          finalizeToken: claimJson.finalizeToken,
+          jfAccessToken: 'jf-ios-avplayer-token-777',
+          deviceId: 'iphone-uuid-moreno-01',
+        }),
+      }
+    );
+    assert.equal(confirmNoCookie.status, 200);
+
+    const finRes = await rawReq(`/_sebitv_app/finalize?t=${encodeURIComponent(claimJson.finalizeToken)}`, {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '79.117.217.7',
+      'X-Forwarded-Proto': 'https',
+    });
+    assert.equal(finRes.status, 302);
+    const appSetCookie = finRes.headers['set-cookie'].find((c) => c.startsWith('__sebitv_app='));
+    assert.match(appSetCookie, /Expires=/i, 'La cookie persistente debe incluir Expires además de Max-Age para iOS WKWebView');
+
+    // 7. Tras cerrar la ventana: al reabrir la App iOS, /system/info/public en frío y AVPlayer HLS (?ApiKey=) responden 200 OK
+    const coldReopenIos = await rawReq('/system/info/public', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '85.12.34.56',
+      'X-Forwarded-Proto': 'https',
+      'User-Agent': iosUa,
+    });
+    assert.equal(coldReopenIos.status, 200);
+
+    const avPlayerHls = await rawReq('/Videos/mov1/hls1/main/0.ts?ApiKey=jf-ios-avplayer-token-777', {
+      Host: 'sebitv.sebilebi.dev',
+      'CF-Connecting-IP': '85.12.34.56',
+      'X-Forwarded-Proto': 'https',
+      'User-Agent': 'AppleCoreMedia/1.0.0.22D68 (iPhone; U; CPU OS 18_3 like Mac OS X; es_es)',
+    });
+    assert.equal(avPlayerHls.status, 200);
+    assert.equal(avPlayerHls.body, 'HLS_SEGMENT_OK');
+  } finally {
+    app.server.close();
+    app.db.close();
+    mockJellyfin.close();
+    mockAuthentik.close();
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+    if (prevMediaRoot === undefined) delete process.env.MEDIA_ROOT;
+    else process.env.MEDIA_ROOT = prevMediaRoot;
+    if (prevJfUrl === undefined) delete process.env.JELLYFIN_URL;
+    else process.env.JELLYFIN_URL = prevJfUrl;
+    if (prevReverify === undefined) delete process.env.AUTHENTIK_REVERIFY_SECONDS;
+    else process.env.AUTHENTIK_REVERIFY_SECONDS = prevReverify;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -166,21 +166,23 @@ export class RemoteAuthGate {
     const authHdr = `${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`;
     const tokenMatch = authHdr.match(/Token="([^"]+)"/i);
     const devMatch = authHdr.match(/DeviceId="([^"]+)"/i);
+    let qsToken = '';
+    let qsDevId = '';
+    for (const [k, v] of url.searchParams.entries()) {
+      const kl = k.toLowerCase();
+      if (!qsToken && (kl === 'api_key' || kl === 'apikey')) qsToken = v;
+      if (!qsDevId && kl === 'deviceid') qsDevId = v;
+    }
     const token =
       (tokenMatch && tokenMatch[1]) ||
       String(req.headers['x-emby-token'] || req.headers['x-mediabrowser-token'] || '').trim() ||
-      url.searchParams.get('api_key') ||
-      url.searchParams.get('ApiKey') ||
-      '';
-    const deviceId =
-      (devMatch && devMatch[1]) ||
-      url.searchParams.get('deviceId') ||
-      url.searchParams.get('DeviceId') ||
-      '';
+      qsToken;
+    const deviceId = (devMatch && devMatch[1]) || qsDevId;
     const ua = String(req.headers['user-agent'] || '');
     const isNativeJellyfinUa =
-      /\b(Jellyfin|Finamp|Swiftfin|Findroid|Streamyfin|okhttp|CFNetwork|Dalvik|QtWebEngine|mpv|ExoPlayer| Lavf)\b/i.test(ua) ||
-      /MediaBrowser/i.test(authHdr);
+      /\b(Jellyfin|Finamp|Swiftfin|Findroid|Streamyfin|okhttp|CFNetwork|Darwin|AppleCoreMedia|Dalvik|QtWebEngine|mpv|ExoPlayer|Lavf)\b/i.test(
+        ua
+      ) || /MediaBrowser/i.test(authHdr);
     return { token: token.trim(), deviceId: deviceId.trim(), isNativeJellyfinUa };
   }
 
@@ -268,6 +270,11 @@ export class RemoteAuthGate {
 
   probeAppPairing(req) {
     this.#pruneExpiredPairings();
+    // Un navegador ya autenticado vía Authentik (__sebitv_sess) no es una App nativa aislada;
+    // evitar que Safari/Chrome en otra pestaña consuma la ventana destinada a la App móvil.
+    if (this.getBrowserAuthentikSession(req)) {
+      return { pending: false };
+    }
     const now = Date.now();
     const activeList = [...this.activePairings.values()]
       .filter((p) => !p.claimed && now < p.expiresAt)
@@ -523,44 +530,58 @@ export class RemoteAuthGate {
       }
     }
 
-    // 3. Sonda inicial en frío de la App ya vinculada (/System/Info/Public) antes de adjuntar el Token
+    const pLower = url.pathname.toLowerCase();
+
+    // 3. Sonda inicial en frío de la App ya vinculada (/System/Info/Public o /system/info/public en iOS/Expo) antes de adjuntar el Token
     const isPublicHandshakePath =
-      url.pathname === '/System/Info/Public' ||
-      url.pathname === '/Branding/Configuration' ||
-      url.pathname === '/QuickConnect/Enabled';
+      pLower === '/system/info/public' ||
+      pLower === '/branding/configuration' ||
+      pLower === '/quickconnect/enabled';
     if (isPublicHandshakePath && req.method === 'GET') {
       if (jfAuth.deviceId && this.db.findPairedAppByDeviceId(jfAuth.deviceId)) {
         return 'allowed';
       }
-      if (url.pathname === '/System/Info/Public' && jfAuth.isNativeJellyfinUa && this.db.countPairedApps() > 0) {
+      if (pLower === '/system/info/public' && jfAuth.isNativeJellyfinUa && this.db.countPairedApps() > 0) {
         return 'allowed';
       }
     }
 
-    // 4. Ventana temporal de 3 minutos tras pulsar "Vincular App" (solo rutas de arranque/login, se cierra al reclamar)
+    // 4. Ventana temporal de 3 minutos tras pulsar "Vincular App" (rutas case-insensitive de arranque/login, se cierra al reclamar)
     this.#pruneExpiredPairings();
     const nowTs = Date.now();
     const hasUnclaimedPairing = [...this.activePairings.values()].some((p) => !p.claimed && nowTs < p.expiresAt);
     if (hasUnclaimedPairing) {
-      const pName = url.pathname;
       const isBootstrapAllowedPath =
-        pName === '/' ||
-        pName === '/index.html' ||
-        pName === '/web' ||
-        pName.startsWith('/web/') ||
-        pName === '/System/Info/Public' ||
-        pName.startsWith('/Branding/') ||
-        pName.startsWith('/QuickConnect/') ||
-        pName === '/Users/Public' ||
-        pName === '/Users/AuthenticateWithQuickConnect' ||
-        pName.startsWith('/Localization/') ||
-        pName === '/ui/sebitv-ui.js' ||
-        pName === '/ui/sebitv-ui.css' ||
-        pName.startsWith('/api/app-pair/') ||
-        pName === '/api/logs/ui';
+        pLower === '/' ||
+        pLower === '/index.html' ||
+        pLower === '/web' ||
+        pLower.startsWith('/web/') ||
+        pLower === '/system/info/public' ||
+        pLower.startsWith('/branding/') ||
+        pLower.startsWith('/quickconnect/') ||
+        pLower === '/users/public' ||
+        pLower === '/users/authenticatewithquickconnect' ||
+        pLower.startsWith('/localization/') ||
+        pLower === '/favicon.ico' ||
+        pLower === '/manifest.json' ||
+        pLower.startsWith('/apple-touch-icon') ||
+        pLower === '/ui/sebitv-ui.js' ||
+        pLower === '/ui/sebitv-ui.css' ||
+        pLower.startsWith('/api/app-pair/') ||
+        pLower === '/api/logs/ui';
       if (isBootstrapAllowedPath) {
         return 'allowed';
       }
+    }
+
+    // 4b. Gracia post-reclamación (en iOS WKWebView la cookie HttpOnly del fetch /claim puede tardar hasta /_sebitv_app/finalize):
+    //     permitir solo el canje QuickConnect y confirm-token (protegidos por secretos efímeros) mientras existan finalizeTokens activos.
+    if (
+      req.method === 'POST' &&
+      this.finalizeTokens.size > 0 &&
+      (pLower === '/users/authenticatewithquickconnect' || pLower === '/api/app-pair/confirm-token')
+    ) {
+      return 'allowed';
     }
 
     return 'none';
@@ -577,11 +598,14 @@ export class RemoteAuthGate {
 
   #isSecureReq(req) {
     const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    return proto === 'https' || Boolean(req.headers['cf-ray']);
+    if (proto) return proto === 'https';
+    return Boolean(req.headers['cf-ray']);
   }
 
   #cookieFlags(req, maxAgeSec) {
-    const parts = ['Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`];
+    const expiresAt =
+      maxAgeSec > 0 ? new Date(Date.now() + maxAgeSec * 1000).toUTCString() : 'Thu, 01 Jan 1970 00:00:00 GMT';
+    const parts = ['Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAgeSec}`, `Expires=${expiresAt}`];
     if (this.#isSecureReq(req)) parts.push('Secure');
     return parts.join('; ');
   }

@@ -129,6 +129,17 @@ export function createSebiApp() {
     if (isExternal) {
       const allowed = await remoteGate.checkHttpAccess(req, res, url);
       if (!allowed) return;
+      // Si un cliente autorizado (ej. App Jellyfin iOS al escribir el host sin "https://") entra por HTTP,
+      // redirigir a HTTPS solo tras pasar el gate (visitantes no autorizados siempre reciben 404 de 0 bytes).
+      const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+      if (fwdProto === 'http' && (req.method === 'GET' || req.method === 'HEAD') && req.headers.host) {
+        res.writeHead(301, {
+          Location: `https://${req.headers.host}${req.url || '/'}`,
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
     }
 
     if (req.method === 'OPTIONS') {
@@ -1096,10 +1107,10 @@ export function createSebiApp() {
       // Si la petición autorizada viene por dominio/proxy unificado y no es /api/* ni /ui/*, enrutar en streaming a Jellyfin (:8096)
       if (!pathname.startsWith('/api/') && !pathname.startsWith('/ui/')) {
         if (isExternal) {
-          if (req.method === 'GET' && pathname === '/System/Info/Public') {
+          if (req.method === 'GET' && pathname.toLowerCase() === '/system/info/public') {
             const pubInfo = await jellyfin.getPublicServerInfo();
             const proto =
-              String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() ||
+              String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() ||
               (req.headers['cf-ray'] ? 'https' : 'http');
             sendJson(res, 200, {
               ...pubInfo,

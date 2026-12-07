@@ -2361,7 +2361,7 @@
 
     let probe;
     try {
-      const res = await fetch(`${API_BASE}/api/app-pair/probe`, { cache: 'no-store' });
+      const res = await fetch(`${API_BASE}/api/app-pair/probe`, { cache: 'no-store', credentials: 'include' });
       if (!res.ok) return;
       probe = await res.json();
     } catch {
@@ -2386,11 +2386,20 @@
         fallbackDevId = `sebitv-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
         localStorage.setItem('sebitv_device_id', fallbackDevId);
       }
+      const safeDecode = (val) => {
+        const s = String(val || '').trim();
+        if (!s) return '';
+        try {
+          return decodeURIComponent(s);
+        } catch {
+          return s;
+        }
+      };
       return {
         deviceId: nh?.deviceId?.() || ac?.deviceId?.() || fallbackDevId,
-        deviceName: nh?.deviceName?.() || ac?.deviceName?.() || navigator.platform || 'Móvil',
-        appName: nh?.appName?.() || ac?.appName?.() || 'Jellyfin App',
-        appVersion: nh?.appVersion?.() || ac?.appVersion?.() || '1.0.0',
+        deviceName: safeDecode(nh?.deviceName?.() || ac?.deviceName?.()) || navigator.platform || 'Móvil',
+        appName: safeDecode(nh?.appName?.() || ac?.appName?.()) || 'Jellyfin App',
+        appVersion: safeDecode(nh?.appVersion?.() || ac?.appVersion?.()) || '1.0.0',
       };
     };
 
@@ -2425,10 +2434,19 @@
           finalAccessToken = authResult?.AccessToken || apiClient.accessToken?.() || finalAccessToken;
           finalUserId = authResult?.User?.Id || apiClient.getCurrentUserId?.() || finalUserId;
         } catch {
-          // Si fallase quickConnect en cliente, usar intercambio directo contra Jellyfin
+          // Si fallase quickConnect en cliente, usar intercambio directo contra Jellyfin con cabecera MediaBrowser y cookies
+          const cleanHdr = (s) => String(s || '').replace(/["\r\n]/g, '').trim() || 'Jellyfin';
+          const mbHdr = `MediaBrowser Client="${cleanHdr(meta.appName)}", Device="${cleanHdr(
+            meta.deviceName
+          )}", DeviceId="${cleanHdr(meta.deviceId)}", Version="${cleanHdr(meta.appVersion)}"`;
           const exRes = await fetch(`${window.location.origin}/Users/AuthenticateWithQuickConnect`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: mbHdr,
+              'X-Emby-Authorization': mbHdr,
+            },
+            credentials: 'include',
             body: JSON.stringify({ Secret: claimData.quickConnectSecret }),
           });
           const exData = await exRes.json().catch(() => ({}));
@@ -2448,6 +2466,7 @@
             parsed.Servers.push(srv);
           }
           srv.ManualAddress = window.location.origin;
+          srv.LocalAddress = srv.LocalAddress || window.location.origin;
           if (finalServerId) srv.Id = finalServerId;
           srv.UserId = finalUserId;
           srv.AccessToken = finalAccessToken;
