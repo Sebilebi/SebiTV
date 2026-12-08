@@ -266,7 +266,9 @@ export function inspectReleaseLanguages(rawTitle = '') {
     !hasJpFlag &&
     !hasExplicitCastellano &&
     !hasExplicitLatino &&
-    (isEnglishSceneWebDl || /\b(yts|yify|galaxyrg\w*|galaxytv|psa|rarbg|qxr|vyndros|tigole|rmteam|megusta|ezx)\b/i.test(t));
+    (isEnglishSceneWebDl ||
+      /\b(yts|yify|uindex\.org|galaxyrg\w*|galaxytv|psa|rarbg|qxr|vyndros|tigole|rmteam|megusta|ezx)\b/i.test(t) ||
+      /-world(?:\b|\[|\s|\||$)/i.test(t));
 
   const hasEnglishAudio =
     !isMultiSubWithoutMultiAudio &&

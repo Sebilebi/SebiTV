@@ -692,18 +692,16 @@ export class IndexerHub {
   }
 
   async resolvePlayablePayload(candidate) {
-    if (candidate.magnet) {
+    if (candidate.magnet || candidate.torrentUrl) {
       return {
-        magnet: candidate.magnet,
-        infoHash: candidate.infoHash || extractInfoHashFromMagnet(candidate.magnet),
+        magnet: candidate.magnet || null,
+        torrentUrl: candidate.torrentUrl || null,
+        infoHash: candidate.infoHash || extractInfoHashFromMagnet(candidate.magnet || ''),
       };
     }
     if (candidate.source === 'ext.to' && candidate.extId) {
       const magnet = await this.resolveExtMagnet(candidate);
       return { magnet, infoHash: extractInfoHashFromMagnet(magnet) };
-    }
-    if (candidate.torrentUrl) {
-      return { torrentUrl: candidate.torrentUrl, infoHash: candidate.infoHash };
     }
     throw new Error('No se pudo resolver magnet ni archivo .torrent del candidato seleccionado.');
   }

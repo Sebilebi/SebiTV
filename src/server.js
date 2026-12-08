@@ -450,7 +450,7 @@ export function createSebiApp() {
         const tmdbId = Number(tmdbIdStr);
         const existing = db.getCatalogItemByTmdb(tmdbId, mediaType);
         if (existing) {
-          if (Number(existing.catalog_schema_ver || 1) < 4) {
+          if (Number(existing.catalog_schema_ver || 1) < 6) {
             await engine.ensureRegistered(mediaType, tmdbId, { forceRefresh: true });
           }
           const item = await engine.getRichCatalogItem(existing.id, { userId: callerUid });

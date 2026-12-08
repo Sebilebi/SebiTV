@@ -6,6 +6,7 @@ import {
   writeTvShowSkeleton,
   writeMovieNfo,
   probeMediaStreams,
+  validateMovieDuration,
   evaluateMediaStreams,
   applyMkvTrackDefaults,
   fetchExternalSpanishSubtitle,
@@ -495,7 +496,10 @@ export class SebiEngine {
 
   async ensureRegistered(mediaType, tmdbId, { forceRefresh = false } = {}) {
     const existing = this.db.getCatalogItemByTmdb(Number(tmdbId), mediaType);
-    const needsSchemaUpgrade = existing && Number(existing.catalog_schema_ver || 1) < 5;
+    const needsSchemaUpgrade =
+      existing &&
+      Number(existing.catalog_schema_ver || 1) < 6 &&
+      typeof this.catalog?.getFullDetails === 'function';
     if (existing && !forceRefresh && !needsSchemaUpgrade) {
       if (!existing.jellyfin_id) {
         const jf = await this.jellyfin.findItemByTmdb(existing.tmdb_id, existing.media_type);
@@ -1869,8 +1873,58 @@ export class SebiEngine {
               ) && !realFileInfo.hasExplicitCastellano;
             if (isRevealedEngScene || (realFileInfo.hasExplicitLatino && !realFileInfo.hasExplicitCastellano)) {
               await this.qbit.deleteTorrent(hash, true);
+              if (hash) {
+                activeMovRejectedSet.add(hash.toLowerCase());
+                this.db.updateMovieDownloadState(item.id, {
+                  rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
+                });
+              }
               throw new Error(`Película descartada por idioma no Castellano (${movieFile.name}).`);
             }
+          }
+        }
+
+        if (!manualCandidate && item.is_anime) {
+          const animePref = getPreferences(this.db, uid).anime;
+          const candLang = inspectReleaseLanguages(`${cand.title || ''} | ${movieFile.name || ''}`);
+          const hasVerifiedAnimeOrJa =
+            candLang.hasJapaneseAudio ||
+            candLang.hasMultiAudio ||
+            candLang.hasMultiSub ||
+            /nyaa/i.test(String(cand.source || ''));
+          const subFiles = files.filter((f) => /\.(srt|ass|ssa|vtt)$/i.test(f.name));
+          const hasEnglishSdhSub = subFiles.some((f) => {
+            const n = String(f.name || '');
+            const hasSdhOrHi = /(?:^|[\s._/-])(?:sdh|hi)(?:[\s._/-]|\.)/i.test(n);
+            const hasEng = /(?:^|[\s._/-])(?:eng|english)(?:[\s._/-]|\.)/i.test(n);
+            const isForeignOther =
+              /(?:^|[\s._/-])(?:spa|esp|spanish|espa[ñn]ol|jpn|jap|japanese|fre|fra|french|ger|deu|german|ita|italian|por|portuguese|latino)(?:[\s._/-]|\.)/i.test(
+                n
+              );
+            return hasSdhOrHi && (hasEng || !isForeignOther);
+          });
+          const hasNonEnglishSub = subFiles.some((f) =>
+            /(?:^|[\s._/-])(?:spa|esp|spanish|espa[ñn]ol|jpn|jap|japanese|fre|fra|french|ger|deu|german|ita|italian|por|portuguese|latino)(?:[\s._/-]|\.)/i.test(
+              f.name
+            )
+          );
+          if (animePref.audioPrimary === 'ja' && !hasVerifiedAnimeOrJa && hasEnglishSdhSub && !hasNonEnglishSub) {
+            await this.qbit.deleteTorrent(hash, true);
+            if (hash) {
+              activeMovRejectedSet.add(hash.toLowerCase());
+              this.db.updateMovieDownloadState(item.id, {
+                rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
+              });
+            }
+            logger.warn(
+              'QBIT',
+              'movie.wrong_content_rejected',
+              `Película anime descartada en metadatos (0 MB): fuente inglesa con subtítulo SDH/HI (${movieFile.name})`,
+              { itemId: item.id, hash, movieFile: movieFile.name, subFiles: subFiles.map((f) => f.name) }
+            );
+            throw new Error(
+              `Película descartada: fuente inglesa con subtítulo SDH/HI (${movieFile.name}), posible película errónea o solo doblaje inglés.`
+            );
           }
         }
 
@@ -2144,18 +2198,19 @@ export class SebiEngine {
           hash: movie.torrent_hash,
           dlSpeedKb: Math.round(dlSpeed / 1024),
         });
-        const rejected = JSON.parse(movie.rejected_hashes_json || '[]');
-        rejected.push(movie.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
         const oldHash = movie.torrent_hash;
         this.db.updateMovieDownloadState(movie.id, {
           status: 'virtual',
           torrentHash: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
         await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
         await this.requestMovieDownload(movie.tmdb_id, {
           pin: Boolean(movie.pinned),
           userId: this.movieInitiatingUser.get(movie.id) || 'default',
+          isAutoRetry: true,
         });
         continue;
       }
@@ -2429,36 +2484,58 @@ export class SebiEngine {
       if (!streams || !streams.some((s) => s.codec_type === 'video')) {
         throw new Error('El contenedor de vídeo no tiene pista de vídeo legible (cabecera incompleta).');
       }
-      if (
-        !movie.manual_override &&
-        Number(streams.durationSeconds) > 0 &&
-        Number(streams.durationSeconds) < 2100
-      ) {
-        throw new Error(
-          `Archivo descartado por tener duración de episodio TV (${Math.round(streams.durationSeconds / 60)} min < 35 min).`
-        );
+      if (!movie.manual_override) {
+        const durCheck = validateMovieDuration(streams.durationSeconds, movie.runtime_minutes);
+        if (!durCheck.valid) {
+          const durErr = new Error(durCheck.reason);
+          durErr.reasonCode = durCheck.code;
+          throw durErr;
+        }
       }
     } catch (probeErr) {
       if (probeErr?.code !== 'ENOENT') {
+        const isRuntimeMismatch = probeErr?.reasonCode === 'runtime_mismatch';
         logger.warn(
           'MEDIA',
-          'movie.corrupt_file',
-          `Película descargada corrupta o con cabecera incompleta (${probeErr.message}). Descartando y probando siguiente candidato...`,
-          { itemId: movie.id, rejectedHash: movie.torrent_hash, srcPath }
+          isRuntimeMismatch ? 'movie.runtime_mismatch' : 'movie.corrupt_file',
+          isRuntimeMismatch
+            ? `${probeErr.message} Descartando y probando siguiente candidato...`
+            : `Película descargada corrupta o con cabecera incompleta (${probeErr.message}). Descartando y probando siguiente candidato...`,
+          {
+            itemId: movie.id,
+            rejectedHash: movie.torrent_hash,
+            srcPath,
+            durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
+            expectedRuntimeMin: movie.runtime_minutes ?? null,
+          }
         );
-        const rejected = JSON.parse(movie.rejected_hashes_json || '[]');
-        if (movie.torrent_hash) rejected.push(movie.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
         const hashToClean = movie.torrent_hash;
+        const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
+        this.autoRetryCounts.set(`mov:${movie.id}`, retries);
+        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+        if (retries > 6) {
+          this.db.updateMovieDownloadState(movie.id, {
+            status: 'error',
+            statusMessage: probeErr.message,
+            torrentHash: null,
+            rejectedHashesJson: JSON.stringify([...rejectedSet]),
+          });
+          return;
+        }
         this.db.updateMovieDownloadState(movie.id, {
           status: 'virtual',
-          statusMessage: 'Torrent parcial descartado; probando alternativa...',
+          statusMessage: isRuntimeMismatch
+            ? 'Archivo de otra película descartado; probando alternativa...'
+            : 'Torrent parcial descartado; probando alternativa...',
           torrentHash: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
-        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         await this.requestMovieDownload(movie.tmdb_id, {
           pin: Boolean(movie.pinned),
           userId: this.movieInitiatingUser.get(movie.id) || 'default',
+          isAutoRetry: true,
         });
         return;
       }
@@ -2493,6 +2570,8 @@ export class SebiEngine {
         }));
       logger.info('MEDIA', 'movie.ffprobe', `Resultado ffprobe para película "${movie.title}": valid=${evalResult.valid}`, {
         itemId: movie.id,
+        durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
+        expectedRuntimeMin: movie.runtime_minutes ?? null,
         evalResult,
         detectedTracks,
       });
@@ -2602,6 +2681,7 @@ export class SebiEngine {
       rejectedHashesJson: '[]',
     });
     this.movieInitiatingUser.delete(movie.id);
+    this.autoRetryCounts.delete(`mov:${movie.id}`);
 
     const updatedMovie = this.db.getCatalogItemById(movie.id);
     const claimingUsers = this.db.getUsersClaimingItem(movie.id);
@@ -3187,6 +3267,7 @@ export class SebiEngine {
 
       const oldHash = movie.torrent_hash;
       this.movieInitiatingUser.delete(movie.id);
+      this.autoRetryCounts.delete(`mov:${movie.id}`);
       if (oldHash) {
         this.stalledTracker.delete(`mov:${movie.id}:${oldHash.toLowerCase()}`);
         this.noAltSlowKeys.delete(`mov:${movie.id}:${oldHash.toLowerCase()}`);

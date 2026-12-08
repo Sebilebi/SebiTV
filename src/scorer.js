@@ -598,7 +598,7 @@ function matchAudioPreferenceTier(langInfo, prefCode, { isAnime = false, mediaTy
         !langInfo.hasExplicitLatino &&
         (langInfo.hasMultiSub ||
           langInfo.hasSpanishSub ||
-          (isAnime && mediaType === 'movie' && allowExternalSubFallback && !isCam)))
+          (isAnime && mediaType === 'movie' && allowExternalSubFallback && !isCam && !langInfo.hasEnglishAudio)))
     );
   }
   if (prefCode === 'en') return langInfo.hasEnglishAudio;
@@ -788,13 +788,23 @@ export function scoreAndFilterCandidates(candidates, context) {
         exactOvaMatch = Boolean(epCheck.exactOvaMatch);
       }
     } else {
-      // En películas: bloquear capítulos o temporadas de series ("S02", "2nd Season", "- 09 [1080p]", "Batch", "Mugen Train Arc") y archivos diminutos
+      // En películas: bloquear capítulos o temporadas de series ("S02", "2nd Season", "- 09 [1080p]", "solo-leveling-09-1080p", "Batch", "Mugen Train Arc") y archivos diminutos
       const hasExplicitMovieToken = /\b(movie|pel[ií]cula|film|gekijou?[\s-]*ban|theatrical)\b/i.test(title);
-      const hasStandaloneAnimeEpisodeDash =
-        !hasExplicitMovieToken &&
-        /\s-\s*(?:0[1-9]|[1-9]\d{0,2})(?:v\d)?(?=\s*(?:\[|\(|\b(?:1080p|720p|2160p|cr\b|web|aac|avc|hevc)))/i.test(
-          title
-        );
+      const standaloneDashEpMatch = !hasExplicitMovieToken
+        ? title.match(
+            /(?:\s-\s*|(?<=[a-z0-9])-)(\d{1,3})(?:v\d)?(?=(?:\s*[\[(]|[\s._-]+(?:2160p|1080p|720p|480p|cr\b|web|bd|bluray|aac|avc|hevc|x26[45]|lat|cast|jap|sub)))/i
+          )
+        : null;
+      const standaloneEpNum = standaloneDashEpMatch ? Number(standaloneDashEpMatch[1]) : NaN;
+      const hasStandaloneAnimeEpisodeDash = Boolean(
+        standaloneDashEpMatch &&
+          Number.isFinite(standaloneEpNum) &&
+          standaloneEpNum >= 1 &&
+          ![264, 265, 480, 576, 720].includes(standaloneEpNum) &&
+          !acceptedTitles.some((at) =>
+            new RegExp(`\\b0*${standaloneEpNum}(?!\\d)`, 'i').test(cleanSearchQueryTitle(at))
+          )
+      );
       if (
         /\b(s0*[1-9]\d?(?:[\s._-]*e\d{1,3}|\b)|\d{1,2}x\d{1,3}|temporada\s*\d+|cap(?:itulo)?\.?\s*\d{2,4}|\bova\b|\boad\b|season\s*\d+|(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|final)\s+season|\bbatch\b|\bcompleta\b|\bmugen\s+train\s+arc\b)\b/i.test(
           title
@@ -817,7 +827,7 @@ export function scoreAndFilterCandidates(candidates, context) {
 
       const isSpanishRegionalMovieTracker =
         cand.matchedExactImdbEpisode &&
-        /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || ''));
+        /\b(mejortorrent|wolfmax|dontorrent|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || ''));
       if (!isSpanishRegionalMovieTracker && !matchesMovieDistinctiveSubtitle(title, acceptedTitles, year)) {
         stats.episodeOrYearMismatch++;
         continue;

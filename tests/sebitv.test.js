@@ -2868,9 +2868,8 @@ test('v1.8.5 (Solo Leveling: ReAwakening): bloquea falsos homónimos Wolfmax4k, 
       preferences: { anime: { videoQuality: 'best', allowQualityFallback: true } },
     });
     assert.ok(soloRanked.every((c) => !/Despertar/i.test(c.title)), 'No debe colarse Despertar (Reawakening) (2023)');
-    assert.match(soloRanked[0].title, /WEBRip-WORLD/);
-    assert.match(soloRanked[1].title, /YTS\.MX/);
-    assert.ok(soloRanked[0].score - soloRanked.find((c) => /TeleSync/.test(c.title)).score > 300);
+    assert.match(soloRanked[0].title, /WEBRip-WORLD|YTS\.MX/);
+    assert.ok(soloRanked[0].score > soloRanked.find((c) => /TeleSync/.test(c.title)).score);
 
     // Si existiera un MultiSub nativo con muchas menos semillas, SIEMPRE gana al fallback de subtítulo externo
     const withNativeMulti = scoreAndFilterCandidates(
@@ -3100,6 +3099,226 @@ test('v1.8.5 (Solo Leveling: ReAwakening): bloquea falsos homónimos Wolfmax4k, 
     const linkedSubPath = path.join(path.dirname(linkedMoviePath), 'Solo Leveling ReAwakening (2024).es.default.srt');
     assert.equal(fs.existsSync(linkedMoviePath), true);
     assert.equal(fs.existsSync(linkedSubPath), true, 'linkMovieForUser debe enlazar también el .es.default.srt para multi-usuario');
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.9: Protección anti-película errónea (runtime TMDB, filtro SDH/HI inglés en metadatos, bloqueo -09-1080p, grupo -WORLD y prioridad .torrentUrl)', async () => {
+  const { validateMovieDuration } = await import('../src/media.js');
+  const { IndexerHub } = await import('../src/indexers.js');
+
+  // 1. Validación de duración contra runtime TMDB/AniList
+  //    Caso real Solo Leveling: ReAwakening (116 min) vs Reawakening 2024 live-action (89 min) -> rechazado
+  const fakeReawakening = validateMovieDuration(89 * 60, 116);
+  assert.equal(fakeReawakening.valid, false);
+  assert.equal(fakeReawakening.code, 'runtime_mismatch');
+
+  //    Episodio TV de 24 min -> rechazado
+  const tvEp = validateMovieDuration(24 * 60, 116);
+  assert.equal(tvEp.valid, false);
+  assert.equal(tvEp.code, 'tv_episode_duration');
+
+  //    Película errónea mucho más larga (170 min vs 90 min esperados) -> rechazado
+  const tooLong = validateMovieDuration(170 * 60, 90);
+  assert.equal(tooLong.valid, false);
+  assert.equal(tooLong.code, 'runtime_mismatch');
+
+  //    Casos legítimos: speedup PAL 4% (111 min vs 116), créditos recortados (106 min vs 116) y LOTR Extendida (263 vs 201) -> aceptados
+  assert.equal(validateMovieDuration(111 * 60, 116).valid, true);
+  assert.equal(validateMovieDuration(106 * 60, 116).valid, true);
+  assert.equal(validateMovieDuration(263 * 60, 201).valid, true);
+
+  // 2. Clasificación -WORLD / UIndex sin falsos positivos en títulos con "World"
+  const worldLang = inspectReleaseLanguages('Solo Leveling ReAwakening (2024) 1080p WEBRip-WORLD');
+  assert.equal(worldLang.hasEnglishAudio, true);
+  const jurassicLang = inspectReleaseLanguages('Jurassic World (2015) [1080p] [Castellano]');
+  assert.equal(jurassicLang.hasExplicitCastellano, true);
+  assert.equal(jurassicLang.hasEnglishAudio, false);
+  const mhaWorldLang = inspectReleaseLanguages('[Judas] My Hero Academia World Heroes Mission (2021) [1080p][Multi-Subs]');
+  assert.equal(mhaWorldLang.hasJapaneseAudio, true);
+  assert.equal(mhaWorldLang.hasEnglishAudio, false);
+
+  // 3. Scorer películas: bloquea slug de episodio TV "-09-1080p" (Cinecalidad) y mantiene películas numeradas ("Spider-Man 2", "Jujutsu Kaisen 0")
+  const cinecalidadEp = scoreAndFilterCandidates(
+    [
+      {
+        source: 'imdb:Cinecalidad',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — solo-leveling-09-1080p-lat-cast-jap-subs | 👤 4 💾 11.16 GB ⚙️ Cinecalidad | 🇲🇽',
+        seeders: 4,
+        sizeBytes: 11.16e9,
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'movie',
+      acceptedTitles: ['Solo Leveling: ReAwakening', 'Solo Leveling -ReAwakening-'],
+      year: 2024,
+      allowExternalSubFallback: true,
+    }
+  );
+  assert.equal(cinecalidadEp.length, 0, 'Nunca debe aceptar solo-leveling-09-1080p como película');
+
+  const numberedMovieOk = scoreAndFilterCandidates(
+    [
+      {
+        source: 'imdb:MejorTorrent',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — spider-man-2-1080p-castellano | 👤 15 💾 3.5 GB ⚙️ MejorTorrent | 🇪🇸',
+        seeders: 15,
+        sizeBytes: 3.5e9,
+      },
+    ],
+    {
+      isAnime: false,
+      mediaType: 'movie',
+      acceptedTitles: ['Spider-Man 2'],
+      year: 2004,
+    }
+  );
+  assert.equal(numberedMovieOk.length, 1, 'Películas con número en el título (Spider-Man 2) deben seguir pasando');
+
+  // 4. resolvePlayablePayload conserva torrentUrl junto a magnet para metadatos instantáneos en Nyaa
+  const hub = new IndexerHub(() => ({}));
+  const resolvedNyaa = await hub.resolvePlayablePayload({
+    source: 'nyaa.si',
+    infoHash: '4d0e3f8c1083dd7acffcbbba0f60786b6e5dd5bd',
+    magnet: 'magnet:?xt=urn:btih:4d0e3f8c1083dd7acffcbbba0f60786b6e5dd5bd',
+    torrentUrl: 'https://nyaa.si/download/1910165.torrent',
+  });
+  assert.equal(resolvedNyaa.torrentUrl, 'https://nyaa.si/download/1910165.torrent');
+  assert.equal(resolvedNyaa.magnet, 'magnet:?xt=urn:btih:4d0e3f8c1083dd7acffcbbba0f60786b6e5dd5bd');
+
+  // 5. Engine: rechazo instantáneo (0 MB) en metadatos para fuentes inglesas con Subs/SDH.eng.HI.srt (Solo Leveling WORLD/YTS)
+  //    y aceptación normal para anime YTS real multi-sub (The Boy and the Heron) + persistencia de runtime_minutes
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v189-test-'));
+  let db = null;
+  try {
+    db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+    const deletedHashes = [];
+    const engine = new SebiEngine({
+      getConfig: () => ({
+        mediaRoot: path.join(tmpDir, 'library'),
+        downloadsRoot: path.join(tmpDir, 'downloads'),
+        subdlApiKey: '',
+      }),
+      db,
+      catalog: {},
+      indexers: {
+        searchTorrentioByImdb: async () => [],
+        searchPeerflixByImdb: async () => [],
+        searchNyaa: async () => [],
+        searchNyaaNonEnglish: async () => [],
+        searchKnaben: async () => [
+          {
+            source: 'knaben:thepiratebay',
+            infoHash: '8516e303287a5540cf2fe93783d24989846de108',
+            magnet: 'magnet:?xt=urn:btih:8516e303287a5540cf2fe93783d24989846de108',
+            title: 'Solo Leveling ReAwakening (2024) 1080p WEBRip-WORLD',
+            seeders: 90,
+            sizeBytes: 1.61e9,
+          },
+          {
+            source: 'knaben:yts',
+            infoHash: '3eff131d6e4327b26b66523471a5a1ab822d9d12',
+            magnet: 'magnet:?xt=urn:btih:3eff131d6e4327b26b66523471a5a1ab822d9d12',
+            title: 'Solo Leveling ReAwakening (2024) 1080p WEBRip x264 -YTS',
+            seeders: 66,
+            sizeBytes: 1.61e9,
+          },
+        ],
+        searchApibay: async () => [],
+        searchExt: async () => [],
+        searchProwlarr: async () => [],
+        resolvePlayablePayload: async (c) => c,
+      },
+      qbit: {
+        addTorrent: async () => {},
+        waitForFilesMetadata: async (hash) => {
+          if (hash === '8516e303287a5540cf2fe93783d24989846de108' || hash === '3eff131d6e4327b26b66523471a5a1ab822d9d12') {
+            return [
+              { index: 0, name: 'Solo/Solo.Leveling.ReAwakening.2024.1080p.WEBRip-WORLD.mp4', size: 1_611_270_000, progress: 0 },
+              { index: 1, name: 'Solo/Subs/English.srt', size: 80_000, progress: 0 },
+              { index: 2, name: 'Solo/Subs/SDH.eng.HI.srt', size: 85_000, progress: 0 },
+            ];
+          }
+          return [
+            { index: 0, name: 'Heron/The.Boy.And.The.Heron.2023.1080p.WEBRip-[YTS.MX].mp4', size: 2_453_000_000, progress: 0 },
+            { index: 1, name: 'Heron/Subs/English.eng.srt', size: 90_000, progress: 0 },
+            { index: 2, name: 'Heron/Subs/Latin America Spanish.spa.srt', size: 60_000, progress: 0 },
+          ];
+        },
+        selectOnlyNeededFiles: async () => {},
+        deleteTorrent: async (hash) => {
+          deletedHashes.push(hash);
+        },
+      },
+      jellyfin: {
+        notifyMediaUpdated: async () => {},
+        findItemByTmdb: async () => null,
+        ensureUserLibraries: async () => {},
+        refreshLibraries: async () => {},
+      },
+    });
+
+    const soloItem = db.upsertCatalogItem({
+      tmdbId: 1357633,
+      imdbId: 'tt33428606',
+      mediaType: 'movie',
+      isAnime: true,
+      title: 'Solo Leveling: ReAwakening',
+      originalTitle: 'Solo Leveling -ReAwakening-',
+      year: 2024,
+      runtimeMinutes: 116,
+      searchTitles: ['Solo Leveling: ReAwakening', 'Solo Leveling -ReAwakening-'],
+      folderPath: path.join(tmpDir, 'library', '_pool', 'movies', 'Solo Leveling ReAwakening (2024)'),
+    });
+    assert.equal(soloItem.runtime_minutes, 116);
+    assert.equal(soloItem.catalog_schema_ver, 6);
+
+    const soloRes = await engine.requestMovieDownload(1357633, { userId: 'usersebi01' });
+    assert.equal(soloRes.status, 'error', 'No debe descargar las copias falsas inglesas con SDH.eng.HI.srt');
+    assert.match(soloRes.status_message, /SDH\/HI/i);
+    assert.deepEqual(deletedHashes, [
+      '8516e303287a5540cf2fe93783d24989846de108',
+      '3eff131d6e4327b26b66523471a5a1ab822d9d12',
+    ]);
+    const savedRejected = JSON.parse(db.getCatalogItemById(soloItem.id).rejected_hashes_json || '[]');
+    assert.ok(savedRejected.includes('8516e303287a5540cf2fe93783d24989846de108'));
+    assert.ok(savedRejected.includes('3eff131d6e4327b26b66523471a5a1ab822d9d12'));
+
+    // Control positivo: anime YTS legítimo con subtítulos multi-idioma (sin SDH exclusivo inglés) SÍ se descarga
+    const heronItem = db.upsertCatalogItem({
+      tmdbId: 508883,
+      imdbId: 'tt6587046',
+      mediaType: 'movie',
+      isAnime: true,
+      title: 'El chico y la garza',
+      originalTitle: 'The Boy and the Heron',
+      year: 2023,
+      runtimeMinutes: 124,
+      searchTitles: ['The Boy and the Heron', 'El chico y la garza'],
+      folderPath: path.join(tmpDir, 'library', '_pool', 'movies', 'El chico y la garza (2023)'),
+    });
+    engine.indexers.searchKnaben = async () => [
+      {
+        source: 'knaben:yts',
+        infoHash: '89ea71ae8741a83e43c4880d15e30767cd494ee4',
+        magnet: 'magnet:?xt=urn:btih:89ea71ae8741a83e43c4880d15e30767cd494ee4',
+        title: 'The Boy and the Heron (2023) 1080p WEBRip x264 -YTS',
+        seeders: 90,
+        sizeBytes: 2.45e9,
+      },
+    ];
+    const heronRes = await engine.requestMovieDownload(508883, { userId: 'usersebi01' });
+    assert.equal(heronRes.status, 'downloading', 'Un anime legítimo en YTS sin SDH inglés exclusivo debe descargarse');
+    assert.equal(heronItem.runtime_minutes, 124);
   } finally {
     try {
       db?.close();

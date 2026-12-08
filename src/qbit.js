@@ -67,25 +67,37 @@ export class QbitClient {
   }
 
   async addTorrent({ magnet, torrentUrl, savePath = '/data/downloads', category = 'sebitv' }) {
-    const urls = magnet || torrentUrl;
-    if (!urls) throw new Error('Se requiere magnet o torrentUrl para añadir a qBittorrent.');
+    const primaryUrl = torrentUrl || magnet;
+    if (!primaryUrl) throw new Error('Se requiere magnet o torrentUrl para añadir a qBittorrent.');
+
+    const tryAdd = async (urls) => {
+      try {
+        await this.#request('/api/v2/torrents/add', {
+          method: 'POST',
+          form: {
+            urls,
+            savepath: savePath,
+            category,
+            sequentialDownload: 'false',
+            firstLastPiecePrio: 'true',
+          },
+        });
+      } catch (err) {
+        // En qBittorrent v5.x, HTTP 409 significa que ese mismo infoHash ya está añadido en el cliente
+        if (!String(err.message).includes('HTTP 409')) {
+          throw err;
+        }
+      }
+    };
 
     try {
-      await this.#request('/api/v2/torrents/add', {
-        method: 'POST',
-        form: {
-          urls,
-          savepath: savePath,
-          category,
-          sequentialDownload: 'false',
-          firstLastPiecePrio: 'true',
-        },
-      });
+      await tryAdd(primaryUrl);
     } catch (err) {
-      // En qBittorrent v5.x, HTTP 409 significa que ese mismo infoHash ya está añadido en el cliente
-      if (!String(err.message).includes('HTTP 409')) {
-        throw err;
+      if (torrentUrl && magnet && primaryUrl === torrentUrl) {
+        await tryAdd(magnet);
+        return;
       }
+      throw err;
     }
   }
 

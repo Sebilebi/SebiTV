@@ -80,6 +80,7 @@ export class CatalogService {
             seasonYear
             format
             episodes
+            duration
             description(asHtml: false)
             coverImage { extraLarge large }
             bannerImage
@@ -369,6 +370,7 @@ export class CatalogService {
 
     // Si es anime, enriquecemos con los títulos Romaji e Inglés exactos de AniList respetando formato (TV vs MOVIE) y año
     let anilistId = null;
+    let anilistDuration = null;
     if (isAnime) {
       const aniMatches = await this.queryAniListSearch(enTitle || title, 8);
       const validAni = aniMatches
@@ -382,6 +384,7 @@ export class CatalogService {
       const match = validAni[0] || null;
       if (match) {
         anilistId = match.id;
+        if (Number(match.duration) > 0) anilistDuration = Math.round(Number(match.duration));
         // Para Anime, Romaji e Inglés van primero porque así nombran los releases Erai-raws y ToonsHub
         const animePriority = new Set();
         if (match.title?.romaji && !isTvSeasonSpecificAlias(match.title.romaji)) {
@@ -599,6 +602,9 @@ export class CatalogService {
       }
     }
 
+    const tmdbRuntime = Number(data.runtime) > 0 ? Math.round(Number(data.runtime)) : null;
+    const runtimeMinutes = type === 'movie' ? tmdbRuntime || anilistDuration || null : null;
+
     return {
       tmdbId: data.id,
       mediaType: type,
@@ -611,6 +617,7 @@ export class CatalogService {
       enTitle,
       searchTitles: [...searchTitleSet].slice(0, 6),
       year,
+      runtimeMinutes,
       rating: data.vote_average ? Number(data.vote_average.toFixed(1)) : null,
       overview: data.overview || '',
       posterUrl: tmdbImage(data.poster_path, 'w500'),

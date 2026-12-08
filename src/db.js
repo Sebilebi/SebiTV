@@ -30,8 +30,9 @@ export class SebiDatabase {
         original_title TEXT,
         search_titles_json TEXT NOT NULL DEFAULT '[]',
         related_movies_json TEXT NOT NULL DEFAULT '[]',
-        catalog_schema_ver INTEGER NOT NULL DEFAULT 4,
+        catalog_schema_ver INTEGER NOT NULL DEFAULT 6,
         year INTEGER,
+        runtime_minutes INTEGER,
         poster_url TEXT,
         backdrop_url TEXT,
         overview TEXT,
@@ -171,6 +172,7 @@ export class SebiDatabase {
       "ALTER TABLE catalog_items ADD COLUMN related_movies_json TEXT NOT NULL DEFAULT '[]'",
       'ALTER TABLE catalog_items ADD COLUMN catalog_schema_ver INTEGER NOT NULL DEFAULT 1',
       'ALTER TABLE catalog_items ADD COLUMN torrent_file_index INTEGER',
+      'ALTER TABLE catalog_items ADD COLUMN runtime_minutes INTEGER',
     ]) {
       try {
         this.db.exec(sql);
@@ -259,9 +261,9 @@ export class SebiDatabase {
       .prepare(
         `INSERT INTO catalog_items (
           tmdb_id, media_type, is_anime, anilist_id, imdb_id, tvdb_id,
-          title, original_title, search_titles_json, related_movies_json, catalog_schema_ver, year, poster_url, backdrop_url,
+          title, original_title, search_titles_json, related_movies_json, catalog_schema_ver, year, runtime_minutes, poster_url, backdrop_url,
           overview, folder_path, jellyfin_id, pinned, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 5, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 6, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
           is_anime = excluded.is_anime,
           anilist_id = COALESCE(excluded.anilist_id, catalog_items.anilist_id),
@@ -271,8 +273,9 @@ export class SebiDatabase {
           original_title = excluded.original_title,
           search_titles_json = excluded.search_titles_json,
           related_movies_json = excluded.related_movies_json,
-          catalog_schema_ver = 5,
+          catalog_schema_ver = 6,
           year = excluded.year,
+          runtime_minutes = COALESCE(excluded.runtime_minutes, catalog_items.runtime_minutes),
           poster_url = excluded.poster_url,
           backdrop_url = excluded.backdrop_url,
           overview = excluded.overview,
@@ -292,6 +295,7 @@ export class SebiDatabase {
         JSON.stringify(item.searchTitles || []),
         JSON.stringify(item.relatedMovies || []),
         item.year ?? null,
+        Number(item.runtimeMinutes) > 0 ? Math.round(Number(item.runtimeMinutes)) : null,
         item.posterUrl ?? null,
         item.backdropUrl ?? null,
         item.overview ?? null,

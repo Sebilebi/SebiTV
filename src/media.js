@@ -317,6 +317,40 @@ export function evaluateMediaStreams(
   };
 }
 
+export function validateMovieDuration(durationSeconds, expectedRuntimeMinutes = null) {
+  const sec = Number(durationSeconds || 0);
+  if (!Number.isFinite(sec) || sec <= 0) return { valid: true };
+  const actualMin = sec / 60;
+  const expectedMin = Number(expectedRuntimeMinutes || 0);
+
+  if ((!expectedMin || expectedMin >= 45) && sec < 2100) {
+    return {
+      valid: false,
+      code: 'tv_episode_duration',
+      reason: `Archivo descartado por tener duración de episodio TV (${Math.round(actualMin)} min < 35 min).`,
+    };
+  }
+
+  if (expectedMin >= 50) {
+    if (actualMin < expectedMin * 0.84 && expectedMin - actualMin >= 14) {
+      return {
+        valid: false,
+        code: 'runtime_mismatch',
+        reason: `Archivo descartado: duración real (${Math.round(actualMin)} min) no concuerda con la película esperada (${Math.round(expectedMin)} min); posible archivo de otra película.`,
+      };
+    }
+    if (actualMin > expectedMin * 1.35 && actualMin - expectedMin >= 30) {
+      return {
+        valid: false,
+        code: 'runtime_mismatch',
+        reason: `Archivo descartado: duración real (${Math.round(actualMin)} min) excede demasiado la esperada (${Math.round(expectedMin)} min); posible archivo erróneo.`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 export async function probeMediaStreams(filePath) {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v',
