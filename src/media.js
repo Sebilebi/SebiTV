@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DEFAULT_PREFERENCES, inspectReleaseLanguages } from './preferences.js';
@@ -364,7 +365,375 @@ export async function probeMediaStreams(filePath) {
   const parsed = JSON.parse(stdout || '{}');
   const streams = parsed.streams || [];
   streams.durationSeconds = Number(parsed?.format?.duration || 0);
+  streams.formatName = String(parsed?.format?.format_name || '').toLowerCase();
+  streams.probeScore = Number(parsed?.format?.probe_score || 0);
   return streams;
+}
+
+export function assertValidProbedVideo(streams) {
+  if (!streams || !streams.some((s) => s.codec_type === 'video')) {
+    throw new Error('El contenedor de vídeo no tiene pista de vídeo legible (cabecera incompleta).');
+  }
+  const hasAudio = streams.some((s) => s.codec_type === 'audio');
+  if (
+    Number(streams.probeScore || 0) > 0 &&
+    Number(streams.probeScore) <= 10 &&
+    !Number(streams.durationSeconds || 0) &&
+    !hasAudio
+  ) {
+    throw new Error(
+      `Contenedor de vídeo ilegible o no válido (${streams.formatName || 'desconocido'}, confianza ${streams.probeScore}, sin audio ni duración).`
+    );
+  }
+}
+
+const ARCHIVE_VIDEO_EXT_RE = /\.(mkv|mp4|avi|webm|m4v|ts)$/i;
+const ARCHIVE_SUB_EXT_RE = /\.(srt|ass|ssa|vtt)$/i;
+const ARCHIVE_IGNORE_VIDEO_RE = /\b(sample|trailer|extras?|teaser|preview)\b/i;
+const MULTI_PART_NAME_RE = /\b(?:cd|part|parte|disc|disco|pt)[\s._-]*0*\d+\b/i;
+
+export function inspectArchiveMagic(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(8);
+    const n = fs.readSync(fd, buf, 0, 8, 0);
+    if (n >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]))) {
+      return 'rar5';
+    }
+    if (n >= 7 && buf.subarray(0, 7).equals(Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]))) {
+      return 'rar4';
+    }
+    if (n >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05) && (buf[3] === 0x04 || buf[3] === 0x06)) {
+      return 'zip';
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
+
+function naturalPartSort(a, b) {
+  return path.basename(a).localeCompare(path.basename(b), undefined, { numeric: true, sensitivity: 'base' });
+}
+
+function collectExtractedMediaFiles(rootDir) {
+  const videoFiles = [];
+  const subtitleFiles = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '__MACOSX' || entry.name.startsWith('._')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        if (ARCHIVE_VIDEO_EXT_RE.test(entry.name) && !ARCHIVE_IGNORE_VIDEO_RE.test(entry.name)) {
+          videoFiles.push(full);
+        } else if (ARCHIVE_SUB_EXT_RE.test(entry.name)) {
+          const st = fs.statSync(full);
+          if (st.size >= 100 && st.size <= 10 * 1024 * 1024) {
+            subtitleFiles.push(full);
+          }
+        }
+      }
+    }
+  };
+  walk(rootDir);
+  videoFiles.sort(naturalPartSort);
+  subtitleFiles.sort(naturalPartSort);
+  return { videoFiles, subtitleFiles };
+}
+
+/**
+ * Extrae archivos sin compresión (method 0x30 = Store) de un archivo RAR4 usando Node puro,
+ * habitual en trackers españoles clásicos que empaquetan películas/partes en RAR renombrado a .avi.
+ */
+export function extractRar4StoredFiles(archivePath, outDir) {
+  const fd = fs.openSync(archivePath, 'r');
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    let pos = 7;
+    const entries = [];
+    const probeBuf = Buffer.alloc(16);
+
+    while (pos + 7 <= fileSize) {
+      const got = fs.readSync(fd, probeBuf, 0, 16, pos);
+      if (got < 7) break;
+      const type = probeBuf[2];
+      const flags = probeBuf.readUInt16LE(3);
+      const headSize = probeBuf.readUInt16LE(5);
+      if (headSize < 7 || pos + headSize > fileSize) break;
+
+      let addSize = 0n;
+      if (type === 0x74) {
+        if (flags & 0x0004) {
+          throw new Error('El archivo RAR está protegido con contraseña.');
+        }
+        if (flags & 0x0003) {
+          return { needsExternalExtractor: true, videoFiles: [], subtitleFiles: [] };
+        }
+        const hb = Buffer.alloc(headSize);
+        if (fs.readSync(fd, hb, 0, headSize, pos) < headSize) break;
+
+        let packSize = BigInt(hb.readUInt32LE(7));
+        let unpSize = BigInt(hb.readUInt32LE(11));
+        const method = hb[25];
+        const nameSize = hb.readUInt16LE(26);
+        let nameOff = 32;
+        if (flags & 0x0100) {
+          if (headSize < 40) break;
+          packSize += BigInt(hb.readUInt32LE(32)) << 32n;
+          unpSize += BigInt(hb.readUInt32LE(36)) << 32n;
+          nameOff = 40;
+        }
+        addSize = packSize;
+        const isDir = (flags & 0x00e0) === 0x00e0;
+        if (!isDir) {
+          if (method !== 0x30) {
+            return { needsExternalExtractor: true, videoFiles: [], subtitleFiles: [] };
+          }
+          const rawName = hb.subarray(nameOff, Math.min(headSize, nameOff + nameSize)).toString('utf8');
+          const safeBase = sanitizeFileName(path.basename(rawName.replace(/\\/g, '/')));
+          const dataPos = pos + headSize;
+          const packNum = Number(packSize);
+          if (safeBase && dataPos + packNum <= fileSize) {
+            entries.push({ safeBase, dataPos, size: packNum });
+          }
+        }
+      } else if (flags & 0x8000) {
+        addSize = BigInt(probeBuf.readUInt32LE(7));
+      }
+
+      pos += headSize + Number(addSize);
+      if (type === 0x7b) break;
+    }
+
+    const videoFiles = [];
+    const subtitleFiles = [];
+    const copyBuf = Buffer.alloc(4 * 1024 * 1024);
+    let idx = 0;
+
+    for (const entry of entries) {
+      const isVideo = ARCHIVE_VIDEO_EXT_RE.test(entry.safeBase) && !ARCHIVE_IGNORE_VIDEO_RE.test(entry.safeBase);
+      const isSub = ARCHIVE_SUB_EXT_RE.test(entry.safeBase) && entry.size >= 100 && entry.size <= 10 * 1024 * 1024;
+      if (!isVideo && !isSub) continue;
+
+      let targetPath = path.join(outDir, entry.safeBase);
+      if (fs.existsSync(targetPath)) {
+        idx++;
+        const ext = path.extname(entry.safeBase);
+        const stem = entry.safeBase.slice(0, entry.safeBase.length - ext.length);
+        targetPath = path.join(outDir, `${stem}_${idx}${ext}`);
+      }
+      const wfd = fs.openSync(targetPath, 'w');
+      try {
+        let left = entry.size;
+        let cur = entry.dataPos;
+        while (left > 0) {
+          const toRead = Math.min(copyBuf.length, left);
+          const readBytes = fs.readSync(fd, copyBuf, 0, toRead, cur);
+          if (readBytes <= 0) break;
+          fs.writeSync(wfd, copyBuf, 0, readBytes);
+          cur += readBytes;
+          left -= readBytes;
+        }
+      } finally {
+        fs.closeSync(wfd);
+      }
+      if (isVideo) videoFiles.push(targetPath);
+      else subtitleFiles.push(targetPath);
+    }
+
+    videoFiles.sort(naturalPartSort);
+    subtitleFiles.sort(naturalPartSort);
+    return { needsExternalExtractor: false, videoFiles, subtitleFiles };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export async function concatVideoPartsLossless(partPaths, outputMkvPath) {
+  const listPath = `${outputMkvPath}.concat.txt`;
+  const listContent = partPaths
+    .map((p) => `file '${String(p).replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+    .join('\n');
+  fs.writeFileSync(listPath, `${listContent}\n`, 'utf8');
+  try {
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-v',
+        'error',
+        '-fflags',
+        '+genpts',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        listPath,
+        '-map',
+        '0',
+        '-c',
+        'copy',
+        outputMkvPath,
+      ],
+      { maxBuffer: 10 * 1024 * 1024, timeout: 10 * 60 * 1000 }
+    );
+  } finally {
+    fs.rmSync(listPath, { force: true });
+  }
+  return outputMkvPath;
+}
+
+/**
+ * Si un archivo descargado (incluso renombrado a .avi/.mkv) resulta ser un contenedor RAR/ZIP,
+ * lo extrae en un directorio temporal en el mismo volumen y, si contiene varias partes (Parte1+Parte2 / CD1+CD2),
+ * las concatena sin recodificar en un único .mkv listo para Jellyfin.
+ */
+export async function preparePlayableVideoFile(
+  srcPath,
+  { workRoot = null, onStage = null, concatImpl = concatVideoPartsLossless } = {}
+) {
+  const archiveType = inspectArchiveMagic(srcPath);
+  if (!archiveType) {
+    return {
+      playablePath: srcPath,
+      extracted: false,
+      archiveType: null,
+      mergedParts: 0,
+      extractedSubtitlePaths: [],
+      cleanup: () => {},
+    };
+  }
+
+  const baseDir = workRoot && fs.existsSync(workRoot) ? workRoot : path.dirname(srcPath);
+  const workDir = path.join(baseDir, `.sebitv-extract-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.mkdirSync(workDir, { recursive: true });
+  const cleanup = () => {
+    try {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  };
+
+  try {
+    onStage?.('Extrayendo vídeo empaquetado...');
+    let videoFiles = [];
+    let subtitleFiles = [];
+    let needsExternal = archiveType !== 'rar4';
+
+    if (archiveType === 'rar4') {
+      const r = extractRar4StoredFiles(srcPath, workDir);
+      needsExternal = r.needsExternalExtractor;
+      videoFiles = r.videoFiles;
+      subtitleFiles = r.subtitleFiles;
+    }
+
+    if (needsExternal) {
+      const extractCmds =
+        archiveType === 'zip'
+          ? [
+              ['unzip', ['-oq', srcPath, '-d', workDir]],
+              ['bsdtar', ['-xf', srcPath, '-C', workDir]],
+            ]
+          : [
+              ['bsdtar', ['-xf', srcPath, '-C', workDir]],
+              ['7z', ['x', '-y', `-o${workDir}`, srcPath]],
+              ['unrar', ['x', '-o+', '-p-', srcPath, `${workDir}${path.sep}`]],
+            ];
+      let extractedOk = false;
+      let lastErr = null;
+      for (const [cmd, args] of extractCmds) {
+        try {
+          await execFileAsync(cmd, args, { maxBuffer: 10 * 1024 * 1024, timeout: 5 * 60 * 1000 });
+          extractedOk = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (err?.code === 'ENOENT') continue;
+          throw new Error(`No se pudo descomprimir el archivo ${archiveType.toUpperCase()}: ${err.message}`);
+        }
+      }
+      if (!extractedOk) {
+        throw new Error(
+          `El archivo está comprimido en formato ${archiveType.toUpperCase()} y no hay descompresor compatible (${lastErr?.message || 'sin herramienta'}).`
+        );
+      }
+      const collected = collectExtractedMediaFiles(workDir);
+      videoFiles = collected.videoFiles;
+      subtitleFiles = collected.subtitleFiles;
+    }
+
+    if (videoFiles.length === 0) {
+      throw new Error(`El archivo ${archiveType.toUpperCase()} no contiene ningún vídeo reproducible.`);
+    }
+
+    if (videoFiles.length === 1) {
+      return {
+        playablePath: videoFiles[0],
+        extracted: true,
+        archiveType,
+        mergedParts: 0,
+        extractedSubtitlePaths: subtitleFiles,
+        cleanup,
+      };
+    }
+
+    const sized = videoFiles.map((p) => ({ path: p, size: fs.statSync(p).size }));
+    const maxSize = Math.max(...sized.map((x) => x.size));
+    const explicitParts = sized.filter(
+      (x) => MULTI_PART_NAME_RE.test(path.basename(x.path)) && x.size > 0 && x.size >= maxSize * 0.15
+    );
+    const comparableParts = sized.filter((x) => x.size >= Math.max(100 * 1024 * 1024, maxSize * 0.25));
+    const partsToMerge =
+      explicitParts.length >= 2
+        ? explicitParts.map((x) => x.path)
+        : comparableParts.length >= 2 && comparableParts.length <= 4
+          ? comparableParts.map((x) => x.path)
+          : null;
+
+    if (!partsToMerge) {
+      const largest = [...sized].sort((a, b) => b.size - a.size)[0].path;
+      return {
+        playablePath: largest,
+        extracted: true,
+        archiveType,
+        mergedParts: 0,
+        extractedSubtitlePaths: subtitleFiles,
+        cleanup,
+      };
+    }
+
+    onStage?.(`Uniendo ${partsToMerge.length} partes de vídeo sin recodificar...`);
+    const mergedMkvPath = path.join(workDir, 'merged.mkv');
+    await concatImpl(partsToMerge, mergedMkvPath);
+    // Borrar inmediatamente las partes intermedias para liberar espacio en el volumen compartido antes de enlazar
+    for (const p of videoFiles) {
+      fs.rmSync(p, { force: true });
+    }
+    return {
+      playablePath: mergedMkvPath,
+      extracted: true,
+      archiveType,
+      mergedParts: partsToMerge.length,
+      extractedSubtitlePaths: subtitleFiles,
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 export async function applyMkvTrackDefaults(filePath, evalResult) {

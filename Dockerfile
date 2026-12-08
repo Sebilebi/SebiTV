@@ -1,10 +1,12 @@
 FROM node:24-alpine
 
-# ffmpeg incluye ffprobe para validar pistas de audio/subtítulos reales
+# ffmpeg incluye ffprobe para validar pistas de audio/subtítulos reales y unir partes sin recodificar
 # mkvtoolnix incluye mkvpropedit para marcar pistas por defecto sin recodificar
-# unzip extrae el plugin oficial Tracearr SSE para Jellyfin 12
+# unzip extrae el plugin oficial Tracearr SSE para Jellyfin 12 y archivos ZIP
+# libarchive-tools (bsdtar) sirve de respaldo para RAR comprimidos / RAR5
 RUN apk add --no-cache \
     ffmpeg \
+    libarchive-tools \
     mkvtoolnix \
     tzdata \
     unzip

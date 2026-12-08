@@ -5,9 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { extractInfoHashFromMagnet, parseExtSearchHtml, parseNyaaRssXml, parseTorrentioStreams } from '../src/indexers.js';
-import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent } from '../src/scorer.js';
+import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
 import { inspectReleaseLanguages } from '../src/preferences.js';
-import { evaluateMediaStreams, fetchExternalSpanishSubtitle, translateSrtToSpanish } from '../src/media.js';
+import {
+  assertValidProbedVideo,
+  evaluateMediaStreams,
+  extractRar4StoredFiles,
+  fetchExternalSpanishSubtitle,
+  inspectArchiveMagic,
+  preparePlayableVideoFile,
+  translateSrtToSpanish,
+} from '../src/media.js';
 import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
@@ -4153,6 +4161,171 @@ test('v1.8.10: eliminación inmediata de torrents completados (sin semilla), bor
     assert.equal(db.getEpisodeById(ep10.id).status, 'missing');
   } finally {
     db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function buildTestRar4Archive(entries = []) {
+  const chunks = [
+    Buffer.from([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]), // RAR4 signature
+    Buffer.from([0xcf, 0x90, 0x73, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), // MAIN_HEAD
+  ];
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const dataBuf = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data || '');
+    const headSize = 32 + nameBuf.length;
+    const hdr = Buffer.alloc(headSize);
+    hdr[2] = 0x74; // FILE_HEAD
+    const flags = (e.encrypted ? 0x0004 : 0) | 0x80c0;
+    hdr.writeUInt16LE(flags, 3);
+    hdr.writeUInt16LE(headSize, 5);
+    hdr.writeUInt32LE(dataBuf.length, 7);
+    hdr.writeUInt32LE(dataBuf.length, 11);
+    hdr[15] = 0x02; // Win32
+    hdr[24] = 20; // UNP_VER
+    hdr[25] = e.method ?? 0x30; // Store
+    hdr.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(hdr, 32);
+    chunks.push(hdr, dataBuf);
+  }
+  chunks.push(Buffer.from([0xc4, 0x3d, 0x7b, 0x00, 0x40, 0x07, 0x00])); // ENDARC
+  return Buffer.concat(chunks);
+}
+
+test('v1.8.11: Detección y extracción de RAR4 disfrazado de .avi (caso Narnia Parte1+Parte2), unión sin recodificar, bloqueo probe_score bajo y fallback .rar en películas', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-rar-extract-test-'));
+  try {
+    // 1. Archivo normal AVI no dispara desempaquetado
+    const plainAvi = path.join(tmpDir, 'normal.avi');
+    fs.writeFileSync(plainAvi, Buffer.from('RIFF\x00\x00\x00\x00AVI LIST'));
+    assert.equal(inspectArchiveMagic(plainAvi), null);
+    const plainRes = await preparePlayableVideoFile(plainAvi, { workRoot: tmpDir });
+    assert.equal(plainRes.extracted, false);
+    assert.equal(plainRes.playablePath, plainAvi);
+
+    // 2. RAR4 Store renombrado a .avi con Parte2 antes que Parte1 (debe ordenar Parte1 -> Parte2), subtítulo .srt y sample ignorado
+    const part1Data = Buffer.from('RIFF_PART1_VIDEO_PAYLOAD_0001');
+    const part2Data = Buffer.from('RIFF_PART2_VIDEO_PAYLOAD_0002');
+    const subData = Buffer.from('1\n00:00:01,000 --> 00:00:04,000\nHola Narnia desde subtítulo interno con longitud suficiente para pasar validación.\n');
+    const fakeAviRar = path.join(tmpDir, 'LAs cronicas del Narnia.El leon, la bruja y el armario.avi');
+    fs.writeFileSync(
+      fakeAviRar,
+      buildTestRar4Archive([
+        {
+          name: 'Las.Cronicas.De.Narnia.El.Leon.La.Bruja.Y.El.Armario.Parte2.Spanish.Dual.XviD.AC3.HDRip..avi',
+          data: part2Data,
+        },
+        { name: 'sample.avi', data: Buffer.from('SAMPLE_IGNORE') },
+        {
+          name: 'Las.Cronicas.De.Narnia.El.Leon.La.Bruja.Y.El.Armario.Parte1.Spanish.Dual.XviD.AC3.HDRip..avi',
+          data: part1Data,
+        },
+        { name: 'subtitulo.es.srt', data: subData },
+      ])
+    );
+
+    assert.equal(inspectArchiveMagic(fakeAviRar), 'rar4');
+    const stages = [];
+    let mergedInputs = null;
+    const prepared = await preparePlayableVideoFile(fakeAviRar, {
+      workRoot: tmpDir,
+      onStage: (m) => stages.push(m),
+      concatImpl: async (parts, outMkv) => {
+        mergedInputs = parts.map((p) => ({ base: path.basename(p), content: fs.readFileSync(p, 'utf8') }));
+        fs.writeFileSync(outMkv, Buffer.concat([part1Data, part2Data]));
+        return outMkv;
+      },
+    });
+    assert.equal(prepared.extracted, true);
+    assert.equal(prepared.archiveType, 'rar4');
+    assert.equal(prepared.mergedParts, 2);
+    assert.ok(prepared.playablePath.endsWith('merged.mkv'));
+    assert.equal(mergedInputs.length, 2);
+    assert.match(mergedInputs[0].base, /Parte1/i);
+    assert.match(mergedInputs[1].base, /Parte2/i);
+    assert.equal(mergedInputs[0].content, part1Data.toString('utf8'));
+    assert.equal(mergedInputs[1].content, part2Data.toString('utf8'));
+    assert.equal(prepared.extractedSubtitlePaths.length, 1);
+    assert.ok(stages.some((s) => /Extrayendo/i.test(s)));
+    assert.ok(stages.some((s) => /Uniendo 2 partes/i.test(s)));
+
+    // Las partes intermedias se eliminan tras la unión y cleanup() elimina el directorio temporal completo
+    const extractDir = path.dirname(prepared.playablePath);
+    assert.equal(fs.readdirSync(extractDir).filter((f) => f.endsWith('.avi')).length, 0);
+    prepared.cleanup();
+    assert.equal(fs.existsSync(extractDir), false);
+
+    // 3. RAR4 Store con un único vídeo interno -> devuelve directamente el vídeo sin invocar concat
+    const singleRar = path.join(tmpDir, 'single-movie.avi');
+    fs.writeFileSync(
+      singleRar,
+      buildTestRar4Archive([{ name: 'Pelicula.Castellano.mkv', data: Buffer.from('SINGLE_MKV_CONTENT') }])
+    );
+    let concatCalled = false;
+    const singlePrep = await preparePlayableVideoFile(singleRar, {
+      workRoot: tmpDir,
+      concatImpl: async () => {
+        concatCalled = true;
+      },
+    });
+    assert.equal(concatCalled, false);
+    assert.equal(singlePrep.extracted, true);
+    assert.equal(singlePrep.mergedParts, 0);
+    assert.ok(singlePrep.playablePath.endsWith('Pelicula.Castellano.mkv'));
+    singlePrep.cleanup();
+
+    // 4. RAR4 cifrado con contraseña -> lanza error limpio y no deja carpeta temporal
+    const encRar = path.join(tmpDir, 'encrypted.avi');
+    fs.writeFileSync(
+      encRar,
+      buildTestRar4Archive([{ name: 'secret.avi', data: Buffer.from('ENCRYPTED'), encrypted: true }])
+    );
+    await assert.rejects(() => preparePlayableVideoFile(encRar, { workRoot: tmpDir }), /contrase[ñn]a/i);
+    assert.equal(
+      fs.readdirSync(tmpDir).filter((f) => f.startsWith('.sebitv-extract-')).length,
+      0,
+      'No deben quedar carpetas temporales tras error'
+    );
+
+    // 5. RAR4 con método comprimido (!= 0x30) solicita extractor externo (bsdtar/7z/unrar)
+    const compRar = path.join(tmpDir, 'compressed.rar');
+    fs.writeFileSync(
+      compRar,
+      buildTestRar4Archive([{ name: 'movie.avi', data: Buffer.from('COMPRESSED'), method: 0x33 }])
+    );
+    const compCheck = extractRar4StoredFiles(compRar, tmpDir);
+    assert.equal(compCheck.needsExternalExtractor, true);
+
+    // 6. assertValidProbedVideo bloquea falsos positivos tipo m4v con probe_score <= 10 sin audio ni duración
+    const bogusM4v = [{ codec_type: 'video', codec_name: 'mpeg4' }];
+    bogusM4v.durationSeconds = 0;
+    bogusM4v.formatName = 'm4v';
+    bogusM4v.probeScore = 5;
+    assert.throws(() => assertValidProbedVideo(bogusM4v), /ilegible o no v[áa]lido/i);
+
+    const validMkv = [
+      { codec_type: 'video', codec_name: 'mpeg4' },
+      { codec_type: 'audio', codec_name: 'ac3' },
+    ];
+    validMkv.durationSeconds = 8220;
+    validMkv.formatName = 'matroska,webm';
+    validMkv.probeScore = 100;
+    assert.doesNotThrow(() => assertValidProbedVideo(validMkv));
+
+    // 7. selectMovieFileFromTorrent acepta un único .rar/.zip grande como fallback si no hay vídeos sueltos
+    const rarOnlyFiles = [
+      { index: 0, name: 'Leeme.txt', size: 1200 },
+      { index: 1, name: 'Narnia.2005.Castellano.rar', size: 2_360_000_000 },
+    ];
+    assert.equal(selectMovieFileFromTorrent(rarOnlyFiles)?.index, 1);
+
+    // Rechaza archivos divididos multi-volumen (.part01.rar + .part02.rar) para no descargar volúmenes incompletos
+    const multiVolFiles = [
+      { index: 0, name: 'Narnia.part01.rar', size: 700_000_000 },
+      { index: 1, name: 'Narnia.part02.rar', size: 700_000_000 },
+    ];
+    assert.equal(selectMovieFileFromTorrent(multiVolFiles), null);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

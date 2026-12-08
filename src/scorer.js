@@ -1183,6 +1183,8 @@ export function selectEpisodeFileFromTorrent(
   return null;
 }
 
+const ARCHIVE_MOVIE_EXT_RE = /\.(rar|zip)$/i;
+
 export function selectMovieFileFromTorrent(files = [], hintFileIndex = null) {
   if (Number.isInteger(hintFileIndex)) {
     const exactHint = files.find((f) => f.index === hintFileIndex && VIDEO_EXT_RE.test(f.name));
@@ -1191,6 +1193,14 @@ export function selectMovieFileFromTorrent(files = [], hintFileIndex = null) {
   const videoFiles = files.filter(
     (f) => VIDEO_EXT_RE.test(f.name) && !/\b(sample|trailer|extras?)\b/i.test(f.name)
   );
-  if (videoFiles.length === 0) return null;
-  return [...videoFiles].sort((a, b) => (b.size || 0) - (a.size || 0))[0];
+  if (videoFiles.length > 0) {
+    return [...videoFiles].sort((a, b) => (b.size || 0) - (a.size || 0))[0];
+  }
+  // Respaldo: torrents clásicos que contienen un único archivo .rar/.zip autónomo grande con la película dentro (excluyendo multi-volumen .partXX.rar / .r00)
+  const hasSplitVolumes = files.some((f) => /\.part\d+\.rar$|\.r\d{2}$/i.test(f.name));
+  if (!hasSplitVolumes) {
+    const archiveFiles = files.filter((f) => ARCHIVE_MOVIE_EXT_RE.test(f.name) && (f.size || 0) >= 350_000_000);
+    if (archiveFiles.length === 1) return archiveFiles[0];
+  }
+  return null;
 }

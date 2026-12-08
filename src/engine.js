@@ -6,6 +6,8 @@ import {
   writeTvShowSkeleton,
   writeMovieNfo,
   probeMediaStreams,
+  assertValidProbedVideo,
+  preparePlayableVideoFile,
   validateMovieDuration,
   evaluateMediaStreams,
   applyMkvTrackDefaults,
@@ -1611,6 +1613,7 @@ export class SebiEngine {
         logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           episodeId: ep.id,
           source: cand.source,
+          infoHash: cand.infoHash || null,
           title: cand.title,
           seeders: cand.seeders,
           isPack: cand.isPack,
@@ -1730,6 +1733,7 @@ export class SebiEngine {
         lastErr = err;
         logger.warn('QBIT', 'torrent.candidate_failed', `Candidato descartado "${cand.title}": ${err.message}`, {
           episodeId: ep.id,
+          infoHash: cand.infoHash || null,
           candidateTitle: cand.title,
           error: err.message,
         });
@@ -1986,6 +1990,7 @@ export class SebiEngine {
         logger.info('QBIT', 'movie.try_candidate', `Probando candidato película "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           itemId: item.id,
           source: cand.source,
+          infoHash: cand.infoHash || null,
           title: cand.title,
           seeders: cand.seeders,
         });
@@ -2124,6 +2129,7 @@ export class SebiEngine {
         lastErr = err;
         logger.warn('QBIT', 'movie.candidate_failed', `Candidato película descartado "${cand.title}": ${err.message}`, {
           itemId: item.id,
+          infoHash: cand.infoHash || null,
           candidateTitle: cand.title,
           error: err.message,
         });
@@ -2413,227 +2419,260 @@ export class SebiEngine {
       return;
     }
 
-    let streams = [];
+    let prepared = null;
     try {
-      streams = await probeMediaStreams(srcPath);
-      if (!streams || !streams.some((s) => s.codec_type === 'video')) {
-        throw new Error('El contenedor de vídeo no tiene pista de vídeo legible (cabecera incompleta).');
-      }
-    } catch (probeErr) {
-      if (probeErr?.code !== 'ENOENT') {
-        logger.warn(
-          'MEDIA',
-          'episode.corrupt_file',
-          `Archivo descargado corrupto o con cabecera MKV incompleta (${probeErr.message}). Descartando torrent parcial y probando siguiente candidato...`,
-          {
-            episodeId: ep.id,
-            rejectedHash: ep.torrent_hash,
-            srcPath,
-          }
-        );
-        const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-        if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
-        const hashToClean = ep.torrent_hash;
-        const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
-        this.autoRetryCounts.set(`ep:${ep.id}`, retries);
-        if (
-          hashToClean &&
-          this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
-          this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
-        ) {
-          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        }
-        if (retries > 6) {
+      let streams = [];
+      let effectiveSrcPath = srcPath;
+      try {
+        prepared = await preparePlayableVideoFile(srcPath, {
+          workRoot: cfg.downloadsRoot,
+          onStage: (statusMessage) => {
+            this.db.updateEpisodeState(ep.id, { status: 'processing', statusMessage });
+          },
+        });
+        effectiveSrcPath = prepared.playablePath;
+        if (prepared.extracted) {
+          logger.info(
+            'MEDIA',
+            'archive.extracted',
+            `Archivo ${prepared.archiveType.toUpperCase()} desempaquetado para episodio${
+              prepared.mergedParts > 1 ? ` (${prepared.mergedParts} partes unidas sin recodificar)` : ''
+            }: ${path.basename(effectiveSrcPath)}`,
+            {
+              episodeId: ep.id,
+              archiveType: prepared.archiveType,
+              mergedParts: prepared.mergedParts,
+              srcPath,
+              playablePath: effectiveSrcPath,
+            }
+          );
           this.db.updateEpisodeState(ep.id, {
-            status: 'error',
-            statusMessage: probeErr.message,
+            status: 'processing',
+            statusMessage: 'Verificando pistas de audio y subtítulos...',
+          });
+        }
+        streams = await probeMediaStreams(effectiveSrcPath);
+        assertValidProbedVideo(streams);
+      } catch (probeErr) {
+        if (probeErr?.code !== 'ENOENT') {
+          logger.warn(
+            'MEDIA',
+            'episode.corrupt_file',
+            `Archivo descargado corrupto o con cabecera MKV incompleta (${probeErr.message}). Descartando torrent parcial y probando siguiente candidato...`,
+            {
+              episodeId: ep.id,
+              rejectedHash: ep.torrent_hash,
+              srcPath,
+            }
+          );
+          const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+          if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
+          const hashToClean = ep.torrent_hash;
+          const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
+          this.autoRetryCounts.set(`ep:${ep.id}`, retries);
+          if (
+            hashToClean &&
+            this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
+            this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
+          ) {
+            await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+          }
+          if (retries > 6) {
+            this.db.updateEpisodeState(ep.id, {
+              status: 'error',
+              statusMessage: probeErr.message,
+              torrentHash: null,
+              torrentFileIndex: null,
+              rejectedHashesJson: JSON.stringify([...rejectedSet]),
+            });
+            this.#drainQueuedEpisodes();
+            return;
+          }
+          this.db.updateEpisodeState(ep.id, {
+            status: 'missing',
+            statusMessage: 'Torrent parcial descartado; probando alternativa...',
             torrentHash: null,
             torrentFileIndex: null,
             rejectedHashesJson: JSON.stringify([...rejectedSet]),
           });
-          this.#drainQueuedEpisodes();
+          await this.requestEpisodeDownload(ep.id, {
+            pin: Boolean(ep.pinned),
+            userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+            isAutoRetry: true,
+          });
           return;
         }
-        this.db.updateEpisodeState(ep.id, {
-          status: 'missing',
-          statusMessage: 'Torrent parcial descartado; probando alternativa...',
-          torrentHash: null,
-          torrentFileIndex: null,
-          rejectedHashesJson: JSON.stringify([...rejectedSet]),
-        });
-        await this.requestEpisodeDownload(ep.id, {
-          pin: Boolean(ep.pinned),
-          userId: this.episodeInitiatingUser.get(ep.id) || 'default',
-          isAutoRetry: true,
-        });
-        return;
-      }
-      streams = [];
-    }
-
-    const ext = path.extname(srcPath) || '.mkv';
-    const seasonFolder =
-      ep.season_number === 0 ? 'Season 00' : `Season ${pad2(ep.season_number)}`;
-    const safeShow = sanitizeFileName(item.title);
-    const destFileName = `${safeShow} - S${pad2(ep.season_number)}E${pad2(ep.episode_number)}${ext}`;
-    const destPath = path.join(item.folder_path, seasonFolder, destFileName);
-
-    const initUid = this.episodeInitiatingUser.get(ep.id) || null;
-    const preferences = getPreferences(this.db, initUid);
-    let evalResult = { valid: true, totalAudioTracks: 0, totalSubTracks: 0 };
-    if (streams.length > 0) {
-      evalResult = evaluateMediaStreams(streams, {
-        isAnime: Boolean(item.is_anime),
-        preferences,
-        manualOverride: Boolean(ep.manual_override),
-        fileName: targetFile.name,
-      });
-      const detectedTracks = streams
-        .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
-        .map((s) => ({
-          type: s.codec_type,
-          lang: s.tags?.language || '',
-          title: s.tags?.title || '',
-        }));
-
-      logger.info('MEDIA', 'episode.ffprobe', `Resultado ffprobe para S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: valid=${evalResult.valid}`, {
-        episodeId: ep.id,
-        evalResult,
-        detectedTracks,
-      });
-
-      if (!evalResult.valid && evalResult.needsExternalSub) {
-        this.db.updateEpisodeState(ep.id, {
-          status: 'processing',
-          statusMessage: 'Buscando o traduciendo subtítulos en español...',
-        });
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        const targetStem = path.basename(targetFile.name, path.extname(targetFile.name)).toLowerCase();
-        const localSubtitleCandidates = (torrentFiles || [])
-          .filter((f) => {
-            if (!/\.(srt|ass|ssa|vtt)$/i.test(f.name)) return false;
-            if (f.progress !== undefined && f.progress < 0.99) return false;
-            if (!ep.torrent_is_pack) return true;
-            return path.basename(f.name).toLowerCase().startsWith(targetStem);
-          })
-          .map((f) => path.join(cfg.downloadsRoot, f.name))
-          .filter((p) => fs.existsSync(p));
-        const extSub = await fetchExternalSpanishSubtitle({
-          subdlApiKey: cfg.subdlApiKey,
-          imdbId: item.imdb_id,
-          tmdbId: item.tmdb_id,
-          seasonNumber: ep.season_number,
-          episodeNumber: ep.episode_number,
-          destVideoPath: destPath,
-          releaseName: targetFile.name,
-          localSubtitleCandidates,
-          sourceVideoPath: srcPath,
-          streams,
-        });
-        if (extSub) {
-          evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
-          logger.info('MEDIA', 'episode.external_sub_ok', `Subtítulo externo español listo: ${extSub}`, {
-            episodeId: ep.id,
-          });
-        }
+        streams = [];
       }
 
-      if (!evalResult.valid) {
-        // Rechazar torrent que incumple idioma/subtítulos y probar automáticamente el siguiente candidato
-        logger.warn('MEDIA', 'episode.stream_rejected', `Torrent descartado tras ffprobe (${evalResult.reason}). Reintentando con siguiente candidato...`, {
+      const ext = path.extname(effectiveSrcPath) || '.mkv';
+      const seasonFolder =
+        ep.season_number === 0 ? 'Season 00' : `Season ${pad2(ep.season_number)}`;
+      const safeShow = sanitizeFileName(item.title);
+      const destFileName = `${safeShow} - S${pad2(ep.season_number)}E${pad2(ep.episode_number)}${ext}`;
+      const destPath = path.join(item.folder_path, seasonFolder, destFileName);
+
+      const initUid = this.episodeInitiatingUser.get(ep.id) || null;
+      const preferences = getPreferences(this.db, initUid);
+      let evalResult = { valid: true, totalAudioTracks: 0, totalSubTracks: 0 };
+      if (streams.length > 0) {
+        evalResult = evaluateMediaStreams(streams, {
+          isAnime: Boolean(item.is_anime),
+          preferences,
+          manualOverride: Boolean(ep.manual_override),
+          fileName: targetFile.name,
+        });
+        const detectedTracks = streams
+          .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
+          .map((s) => ({
+            type: s.codec_type,
+            lang: s.tags?.language || '',
+            title: s.tags?.title || '',
+          }));
+
+        logger.info('MEDIA', 'episode.ffprobe', `Resultado ffprobe para S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: valid=${evalResult.valid}`, {
           episodeId: ep.id,
-          rejectedHash: ep.torrent_hash,
-          reason: evalResult.reason,
+          evalResult,
+          detectedTracks,
         });
-        const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-        if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
-        const hashToClean = ep.torrent_hash;
-        const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
-        this.autoRetryCounts.set(`ep:${ep.id}`, retries);
 
-        if (
-          hashToClean &&
-          this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
-          this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
-        ) {
-          await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+        if (!evalResult.valid && evalResult.needsExternalSub) {
+          this.db.updateEpisodeState(ep.id, {
+            status: 'processing',
+            statusMessage: 'Buscando o traduciendo subtítulos en español...',
+          });
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const targetStem = path.basename(targetFile.name, path.extname(targetFile.name)).toLowerCase();
+          const localSubtitleCandidates = [
+            ...(prepared?.extractedSubtitlePaths || []),
+            ...(torrentFiles || [])
+              .filter((f) => {
+                if (!/\.(srt|ass|ssa|vtt)$/i.test(f.name)) return false;
+                if (f.progress !== undefined && f.progress < 0.99) return false;
+                if (!ep.torrent_is_pack) return true;
+                return path.basename(f.name).toLowerCase().startsWith(targetStem);
+              })
+              .map((f) => path.join(cfg.downloadsRoot, f.name)),
+          ].filter((p) => fs.existsSync(p));
+          const extSub = await fetchExternalSpanishSubtitle({
+            subdlApiKey: cfg.subdlApiKey,
+            imdbId: item.imdb_id,
+            tmdbId: item.tmdb_id,
+            seasonNumber: ep.season_number,
+            episodeNumber: ep.episode_number,
+            destVideoPath: destPath,
+            releaseName: targetFile.name,
+            localSubtitleCandidates,
+            sourceVideoPath: effectiveSrcPath,
+            streams,
+          });
+          if (extSub) {
+            evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
+            logger.info('MEDIA', 'episode.external_sub_ok', `Subtítulo externo español listo: ${extSub}`, {
+              episodeId: ep.id,
+            });
+          }
         }
 
-        if (retries > 6) {
+        if (!evalResult.valid) {
+          // Rechazar torrent que incumple idioma/subtítulos y probar automáticamente el siguiente candidato
+          logger.warn('MEDIA', 'episode.stream_rejected', `Torrent descartado tras ffprobe (${evalResult.reason}). Reintentando con siguiente candidato...`, {
+            episodeId: ep.id,
+            rejectedHash: ep.torrent_hash,
+            reason: evalResult.reason,
+          });
+          const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+          if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
+          const hashToClean = ep.torrent_hash;
+          const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
+          this.autoRetryCounts.set(`ep:${ep.id}`, retries);
+
+          if (
+            hashToClean &&
+            this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
+            this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
+          ) {
+            await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+          }
+
+          if (retries > 6) {
+            this.db.updateEpisodeState(ep.id, {
+              status: 'error',
+              statusMessage: evalResult.reason,
+              torrentHash: null,
+              torrentFileIndex: null,
+              rejectedHashesJson: JSON.stringify([...rejectedSet]),
+            });
+            this.#drainQueuedEpisodes();
+            return;
+          }
+
           this.db.updateEpisodeState(ep.id, {
-            status: 'error',
+            status: 'missing',
             statusMessage: evalResult.reason,
             torrentHash: null,
             torrentFileIndex: null,
             rejectedHashesJson: JSON.stringify([...rejectedSet]),
           });
-          this.#drainQueuedEpisodes();
+
+          await this.requestEpisodeDownload(ep.id, {
+            pin: Boolean(ep.pinned),
+            userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+            isAutoRetry: true,
+          });
           return;
         }
+      }
 
-        this.db.updateEpisodeState(ep.id, {
-          status: 'missing',
-          statusMessage: evalResult.reason,
-          torrentHash: null,
-          torrentFileIndex: null,
-          rejectedHashesJson: JSON.stringify([...rejectedSet]),
-        });
-
-        await this.requestEpisodeDownload(ep.id, {
-          pin: Boolean(ep.pinned),
-          userId: this.episodeInitiatingUser.get(ep.id) || 'default',
-          isAutoRetry: true,
-        });
+      const latestEpBeforeLink = this.db.getEpisodeById(ep.id);
+      if (!latestEpBeforeLink || latestEpBeforeLink.status === 'missing') {
         return;
       }
-    }
 
-    const latestEpBeforeLink = this.db.getEpisodeById(ep.id);
-    if (!latestEpBeforeLink || latestEpBeforeLink.status === 'missing') {
-      return;
-    }
-
-    hardlinkOrCopy(srcPath, destPath);
-    if (streams.length > 0) {
-      await applyMkvTrackDefaults(destPath, evalResult);
-    }
-
-    this.db.updateEpisodeState(ep.id, {
-      status: 'available',
-      statusMessage: 'Disponible en Jellyfin',
-      progress: 100,
-      downloadSpeed: 0,
-      filePath: destPath,
-      jellyfinEpisodeId: null,
-      rejectedHashesJson: '[]',
-    });
-    this.episodeInitiatingUser.delete(ep.id);
-    this.autoRetryCounts.delete(`ep:${ep.id}`);
-
-    const updatedEp = this.db.getEpisodeById(ep.id);
-    const claimingUsers = this.db.getUsersClaimingEpisode(ep.id);
-    for (const claimUid of claimingUsers) {
-      if (claimUid !== 'default') {
-        await this.linkEpisodeForUser(claimUid, item, updatedEp, { notify: true });
+      hardlinkOrCopy(effectiveSrcPath, destPath);
+      if (streams.length > 0) {
+        await applyMkvTrackDefaults(destPath, evalResult);
       }
+
+      this.db.updateEpisodeState(ep.id, {
+        status: 'available',
+        statusMessage: 'Disponible en Jellyfin',
+        progress: 100,
+        downloadSpeed: 0,
+        filePath: destPath,
+        jellyfinEpisodeId: null,
+        rejectedHashesJson: '[]',
+      });
+      this.episodeInitiatingUser.delete(ep.id);
+      this.autoRetryCounts.delete(`ep:${ep.id}`);
+
+      const updatedEp = this.db.getEpisodeById(ep.id);
+      const claimingUsers = this.db.getUsersClaimingEpisode(ep.id);
+      for (const claimUid of claimingUsers) {
+        if (claimUid !== 'default') {
+          await this.linkEpisodeForUser(claimUid, item, updatedEp, { notify: true });
+        }
+      }
+
+      // Eliminar de qBittorrent en cuanto termine (el archivo ya está seguro por hardlink en _pool y en los perfiles)
+      await this.#cleanupCompletedTorrentHash(ep.torrent_hash, torrentFiles, {
+        excludeEpisodeId: ep.id,
+        itemId: ep.item_id,
+        seasonNumber: ep.season_number,
+        isPack: Boolean(ep.torrent_is_pack),
+      });
+
+      logger.success('ENGINE', 'episode.available', `Capítulo listo para reproducir: ${destPath}`, {
+        episodeId: ep.id,
+        destPath,
+        linkedUsers: claimingUsers.length,
+      });
+
+      await this.jellyfin.refreshLibraries();
+      this.#drainQueuedEpisodes();
+    } finally {
+      prepared?.cleanup?.();
     }
-
-    // Eliminar de qBittorrent en cuanto termine (el archivo ya está seguro por hardlink en _pool y en los perfiles)
-    await this.#cleanupCompletedTorrentHash(ep.torrent_hash, torrentFiles, {
-      excludeEpisodeId: ep.id,
-      itemId: ep.item_id,
-      seasonNumber: ep.season_number,
-      isPack: Boolean(ep.torrent_is_pack),
-    });
-
-    logger.success('ENGINE', 'episode.available', `Capítulo listo para reproducir: ${destPath}`, {
-      episodeId: ep.id,
-      destPath,
-      linkedUsers: claimingUsers.length,
-    });
-
-    await this.jellyfin.refreshLibraries();
-    this.#drainQueuedEpisodes();
   }
 
   async #finalizeMovieDownload(movie, movieFile, cfg, torrentFiles = []) {
@@ -2651,232 +2690,265 @@ export class SebiEngine {
       return;
     }
 
-    let streams = [];
+    let prepared = null;
     try {
-      streams = await probeMediaStreams(srcPath);
-      if (!streams || !streams.some((s) => s.codec_type === 'video')) {
-        throw new Error('El contenedor de vídeo no tiene pista de vídeo legible (cabecera incompleta).');
-      }
-      if (!movie.manual_override) {
-        const durCheck = validateMovieDuration(streams.durationSeconds, movie.runtime_minutes);
-        if (!durCheck.valid) {
-          const durErr = new Error(durCheck.reason);
-          durErr.reasonCode = durCheck.code;
-          throw durErr;
-        }
-      }
-    } catch (probeErr) {
-      if (probeErr?.code !== 'ENOENT') {
-        const isRuntimeMismatch = probeErr?.reasonCode === 'runtime_mismatch';
-        logger.warn(
-          'MEDIA',
-          isRuntimeMismatch ? 'movie.runtime_mismatch' : 'movie.corrupt_file',
-          isRuntimeMismatch
-            ? `${probeErr.message} Descartando y probando siguiente candidato...`
-            : `Película descargada corrupta o con cabecera incompleta (${probeErr.message}). Descartando y probando siguiente candidato...`,
-          {
-            itemId: movie.id,
-            rejectedHash: movie.torrent_hash,
-            srcPath,
-            durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
-            expectedRuntimeMin: movie.runtime_minutes ?? null,
-          }
-        );
-        const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
-        const hashToClean = movie.torrent_hash;
-        const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
-        this.autoRetryCounts.set(`mov:${movie.id}`, retries);
-        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        if (retries > 6) {
+      let streams = [];
+      let effectiveSrcPath = srcPath;
+      try {
+        prepared = await preparePlayableVideoFile(srcPath, {
+          workRoot: cfg.downloadsRoot,
+          onStage: (statusMessage) => {
+            this.db.updateMovieDownloadState(movie.id, { status: 'processing', statusMessage });
+          },
+        });
+        effectiveSrcPath = prepared.playablePath;
+        if (prepared.extracted) {
+          logger.info(
+            'MEDIA',
+            'archive.extracted',
+            `Archivo ${prepared.archiveType.toUpperCase()} desempaquetado para película "${movie.title}"${
+              prepared.mergedParts > 1 ? ` (${prepared.mergedParts} partes unidas sin recodificar)` : ''
+            }: ${path.basename(effectiveSrcPath)}`,
+            {
+              itemId: movie.id,
+              archiveType: prepared.archiveType,
+              mergedParts: prepared.mergedParts,
+              srcPath,
+              playablePath: effectiveSrcPath,
+            }
+          );
           this.db.updateMovieDownloadState(movie.id, {
-            status: 'error',
-            statusMessage: probeErr.message,
+            status: 'processing',
+            statusMessage: 'Verificando audio y subtítulos...',
+          });
+        }
+        streams = await probeMediaStreams(effectiveSrcPath);
+        assertValidProbedVideo(streams);
+        if (!movie.manual_override) {
+          const durCheck = validateMovieDuration(streams.durationSeconds, movie.runtime_minutes);
+          if (!durCheck.valid) {
+            const durErr = new Error(durCheck.reason);
+            durErr.reasonCode = durCheck.code;
+            throw durErr;
+          }
+        }
+      } catch (probeErr) {
+        if (probeErr?.code !== 'ENOENT') {
+          const isRuntimeMismatch = probeErr?.reasonCode === 'runtime_mismatch';
+          logger.warn(
+            'MEDIA',
+            isRuntimeMismatch ? 'movie.runtime_mismatch' : 'movie.corrupt_file',
+            isRuntimeMismatch
+              ? `${probeErr.message} Descartando y probando siguiente candidato...`
+              : `Película descargada corrupta o con cabecera incompleta (${probeErr.message}). Descartando y probando siguiente candidato...`,
+            {
+              itemId: movie.id,
+              rejectedHash: movie.torrent_hash,
+              srcPath,
+              durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
+              expectedRuntimeMin: movie.runtime_minutes ?? null,
+            }
+          );
+          const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+          if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
+          const hashToClean = movie.torrent_hash;
+          const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
+          this.autoRetryCounts.set(`mov:${movie.id}`, retries);
+          if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+          if (retries > 6) {
+            this.db.updateMovieDownloadState(movie.id, {
+              status: 'error',
+              statusMessage: probeErr.message,
+              torrentHash: null,
+              rejectedHashesJson: JSON.stringify([...rejectedSet]),
+            });
+            return;
+          }
+          this.db.updateMovieDownloadState(movie.id, {
+            status: 'virtual',
+            statusMessage: isRuntimeMismatch
+              ? 'Archivo de otra película descartado; probando alternativa...'
+              : 'Torrent parcial descartado; probando alternativa...',
             torrentHash: null,
             rejectedHashesJson: JSON.stringify([...rejectedSet]),
           });
+          await this.requestMovieDownload(movie.tmdb_id, {
+            pin: Boolean(movie.pinned),
+            userId: this.movieInitiatingUser.get(movie.id) || 'default',
+            isAutoRetry: true,
+          });
           return;
         }
-        this.db.updateMovieDownloadState(movie.id, {
-          status: 'virtual',
-          statusMessage: isRuntimeMismatch
-            ? 'Archivo de otra película descartado; probando alternativa...'
-            : 'Torrent parcial descartado; probando alternativa...',
-          torrentHash: null,
-          rejectedHashesJson: JSON.stringify([...rejectedSet]),
-        });
-        await this.requestMovieDownload(movie.tmdb_id, {
-          pin: Boolean(movie.pinned),
-          userId: this.movieInitiatingUser.get(movie.id) || 'default',
-          isAutoRetry: true,
-        });
+        streams = [];
+      }
+
+      const ext = path.extname(effectiveSrcPath) || '.mkv';
+      const safeTitle = sanitizeFileName(movie.title);
+      const label = movie.year ? `${safeTitle} (${movie.year})` : safeTitle;
+      const destPath = path.join(movie.folder_path, `${label}${ext}`);
+
+      const movInitUid = this.movieInitiatingUser.get(movie.id) || null;
+      const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
+      if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
         return;
       }
-      streams = [];
-    }
 
-    const ext = path.extname(srcPath) || '.mkv';
-    const safeTitle = sanitizeFileName(movie.title);
-    const label = movie.year ? `${safeTitle} (${movie.year})` : safeTitle;
-    const destPath = path.join(movie.folder_path, `${label}${ext}`);
-
-    const movInitUid = this.movieInitiatingUser.get(movie.id) || null;
-    const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
-    if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
-      return;
-    }
-
-    if (streams.length > 0) {
-      const preferences = getPreferences(this.db, movInitUid);
-      let evalResult = evaluateMediaStreams(streams, {
-        isAnime: Boolean(movie.is_anime),
-        preferences,
-        manualOverride: Boolean(movie.manual_override),
-        fileName: movieFile.name,
-      });
-      const detectedTracks = streams
-        .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
-        .map((s) => ({
-          type: s.codec_type,
-          lang: s.tags?.language || '',
-          title: s.tags?.title || '',
-        }));
-      logger.info('MEDIA', 'movie.ffprobe', `Resultado ffprobe para película "${movie.title}": valid=${evalResult.valid}`, {
-        itemId: movie.id,
-        durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
-        expectedRuntimeMin: movie.runtime_minutes ?? null,
-        evalResult,
-        detectedTracks,
-      });
-      if (!evalResult.valid && evalResult.needsExternalSub) {
-        this.db.updateMovieDownloadState(movie.id, {
-          status: 'processing',
-          statusMessage: 'Buscando o traduciendo subtítulos en español...',
+      if (streams.length > 0) {
+        const preferences = getPreferences(this.db, movInitUid);
+        let evalResult = evaluateMediaStreams(streams, {
+          isAnime: Boolean(movie.is_anime),
+          preferences,
+          manualOverride: Boolean(movie.manual_override),
+          fileName: movieFile.name,
         });
-        fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        const localSubtitleCandidates = (torrentFiles || [])
-          .filter((f) => /\.(srt|ass|ssa|vtt)$/i.test(f.name) && (f.progress === undefined || f.progress >= 0.99))
-          .map((f) => path.join(cfg.downloadsRoot, f.name))
-          .filter((p) => fs.existsSync(p));
-        const extSub = await fetchExternalSpanishSubtitle({
-          subdlApiKey: cfg.subdlApiKey,
-          imdbId: movie.imdb_id,
-          tmdbId: movie.tmdb_id,
-          destVideoPath: destPath,
-          releaseName: movieFile.name,
-          localSubtitleCandidates,
-          sourceVideoPath: srcPath,
-          streams,
-        });
-        if (extSub) {
-          evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
-          logger.info('MEDIA', 'movie.external_sub_ok', `Subtítulo externo español listo para película: ${extSub}`, {
-            itemId: movie.id,
-          });
-        }
-      }
-
-      if (!evalResult.valid) {
-        logger.warn('MEDIA', 'movie.stream_rejected', `Película descartada tras ffprobe (${evalResult.reason}). Reintentando con siguiente candidato...`, {
+        const detectedTracks = streams
+          .filter((s) => s.codec_type === 'audio' || s.codec_type === 'subtitle')
+          .map((s) => ({
+            type: s.codec_type,
+            lang: s.tags?.language || '',
+            title: s.tags?.title || '',
+          }));
+        logger.info('MEDIA', 'movie.ffprobe', `Resultado ffprobe para película "${movie.title}": valid=${evalResult.valid}`, {
           itemId: movie.id,
-          rejectedHash: movie.torrent_hash,
-          reason: evalResult.reason,
+          durationMin: Number(streams?.durationSeconds) > 0 ? Math.round(Number(streams.durationSeconds) / 60) : null,
+          expectedRuntimeMin: movie.runtime_minutes ?? null,
+          evalResult,
+          detectedTracks,
         });
-        const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
-        const hashToClean = movie.torrent_hash;
-        const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
-        this.autoRetryCounts.set(`mov:${movie.id}`, retries);
-        if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
-        if (retries > 6) {
+        if (!evalResult.valid && evalResult.needsExternalSub) {
           this.db.updateMovieDownloadState(movie.id, {
-            status: 'error',
+            status: 'processing',
+            statusMessage: 'Buscando o traduciendo subtítulos en español...',
+          });
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const localSubtitleCandidates = [
+            ...(prepared?.extractedSubtitlePaths || []),
+            ...(torrentFiles || [])
+              .filter((f) => /\.(srt|ass|ssa|vtt)$/i.test(f.name) && (f.progress === undefined || f.progress >= 0.99))
+              .map((f) => path.join(cfg.downloadsRoot, f.name)),
+          ].filter((p) => fs.existsSync(p));
+          const extSub = await fetchExternalSpanishSubtitle({
+            subdlApiKey: cfg.subdlApiKey,
+            imdbId: movie.imdb_id,
+            tmdbId: movie.tmdb_id,
+            destVideoPath: destPath,
+            releaseName: movieFile.name,
+            localSubtitleCandidates,
+            sourceVideoPath: effectiveSrcPath,
+            streams,
+          });
+          if (extSub) {
+            evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
+            logger.info('MEDIA', 'movie.external_sub_ok', `Subtítulo externo español listo para película: ${extSub}`, {
+              itemId: movie.id,
+            });
+          }
+        }
+
+        if (!evalResult.valid) {
+          logger.warn('MEDIA', 'movie.stream_rejected', `Película descartada tras ffprobe (${evalResult.reason}). Reintentando con siguiente candidato...`, {
+            itemId: movie.id,
+            rejectedHash: movie.torrent_hash,
+            reason: evalResult.reason,
+          });
+          const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+          if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
+          const hashToClean = movie.torrent_hash;
+          const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
+          this.autoRetryCounts.set(`mov:${movie.id}`, retries);
+          if (hashToClean) await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
+          if (retries > 6) {
+            this.db.updateMovieDownloadState(movie.id, {
+              status: 'error',
+              statusMessage: evalResult.reason,
+              torrentHash: null,
+              rejectedHashesJson: JSON.stringify([...rejectedSet]),
+            });
+            return;
+          }
+          this.db.updateMovieDownloadState(movie.id, {
+            status: 'virtual',
             statusMessage: evalResult.reason,
             torrentHash: null,
             rejectedHashesJson: JSON.stringify([...rejectedSet]),
           });
+          await this.requestMovieDownload(movie.tmdb_id, {
+            pin: Boolean(movie.pinned),
+            userId: this.movieInitiatingUser.get(movie.id) || 'default',
+            isAutoRetry: true,
+          });
           return;
         }
-        this.db.updateMovieDownloadState(movie.id, {
-          status: 'virtual',
-          statusMessage: evalResult.reason,
-          torrentHash: null,
-          rejectedHashesJson: JSON.stringify([...rejectedSet]),
+
+        const latestMovBeforeLink2 = this.db.getCatalogItemById(movie.id);
+        if (!latestMovBeforeLink2 || latestMovBeforeLink2.status === 'virtual') {
+          return;
+        }
+
+        writeMovieNfo(movie.folder_path, {
+          tmdbId: movie.tmdb_id,
+          imdbId: movie.imdb_id,
+          title: movie.title,
+          originalTitle: movie.original_title,
+          year: movie.year,
+          overview: movie.overview,
+          posterUrl: movie.poster_url,
         });
-        await this.requestMovieDownload(movie.tmdb_id, {
-          pin: Boolean(movie.pinned),
-          userId: this.movieInitiatingUser.get(movie.id) || 'default',
-          isAutoRetry: true,
+        hardlinkOrCopy(effectiveSrcPath, destPath);
+        await applyMkvTrackDefaults(destPath, evalResult);
+      } else {
+        const latestMovBeforeLink2 = this.db.getCatalogItemById(movie.id);
+        if (!latestMovBeforeLink2 || latestMovBeforeLink2.status === 'virtual') {
+          return;
+        }
+
+        writeMovieNfo(movie.folder_path, {
+          tmdbId: movie.tmdb_id,
+          imdbId: movie.imdb_id,
+          title: movie.title,
+          originalTitle: movie.original_title,
+          year: movie.year,
+          overview: movie.overview,
+          posterUrl: movie.poster_url,
         });
-        return;
+        hardlinkOrCopy(effectiveSrcPath, destPath);
       }
 
-      const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
-      if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
-        return;
-      }
-
-      writeMovieNfo(movie.folder_path, {
-        tmdbId: movie.tmdb_id,
-        imdbId: movie.imdb_id,
-        title: movie.title,
-        originalTitle: movie.original_title,
-        year: movie.year,
-        overview: movie.overview,
-        posterUrl: movie.poster_url,
+      this.db.updateMovieDownloadState(movie.id, {
+        status: 'available',
+        statusMessage: 'Disponible en Jellyfin',
+        progress: 100,
+        downloadSpeed: 0,
+        filePath: destPath,
+        rejectedHashesJson: '[]',
       });
-      hardlinkOrCopy(srcPath, destPath);
-      await applyMkvTrackDefaults(destPath, evalResult);
-    } else {
-      const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
-      if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
-        return;
+      this.movieInitiatingUser.delete(movie.id);
+      this.autoRetryCounts.delete(`mov:${movie.id}`);
+
+      const updatedMovie = this.db.getCatalogItemById(movie.id);
+      const claimingUsers = this.db.getUsersClaimingItem(movie.id);
+      for (const claimUid of claimingUsers) {
+        if (claimUid !== 'default') {
+          await this.linkMovieForUser(claimUid, updatedMovie, { notify: true });
+        }
       }
 
-      writeMovieNfo(movie.folder_path, {
-        tmdbId: movie.tmdb_id,
-        imdbId: movie.imdb_id,
-        title: movie.title,
-        originalTitle: movie.original_title,
-        year: movie.year,
-        overview: movie.overview,
-        posterUrl: movie.poster_url,
+      // Eliminar de qBittorrent en cuanto termine para no quedar en semilla (el archivo ya vive en _pool y perfiles)
+      await this.#cleanupCompletedTorrentHash(movie.torrent_hash, torrentFiles, {
+        excludeMovieId: movie.id,
+        isPack: false,
       });
-      hardlinkOrCopy(srcPath, destPath);
+
+      logger.success('ENGINE', 'movie.available', `Película lista para reproducir: ${destPath}`, {
+        itemId: movie.id,
+        destPath,
+        linkedUsers: claimingUsers.length,
+      });
+
+      await this.jellyfin.refreshLibraries();
+    } finally {
+      prepared?.cleanup?.();
     }
-
-    this.db.updateMovieDownloadState(movie.id, {
-      status: 'available',
-      statusMessage: 'Disponible en Jellyfin',
-      progress: 100,
-      downloadSpeed: 0,
-      filePath: destPath,
-      rejectedHashesJson: '[]',
-    });
-    this.movieInitiatingUser.delete(movie.id);
-    this.autoRetryCounts.delete(`mov:${movie.id}`);
-
-    const updatedMovie = this.db.getCatalogItemById(movie.id);
-    const claimingUsers = this.db.getUsersClaimingItem(movie.id);
-    for (const claimUid of claimingUsers) {
-      if (claimUid !== 'default') {
-        await this.linkMovieForUser(claimUid, updatedMovie, { notify: true });
-      }
-    }
-
-    // Eliminar de qBittorrent en cuanto termine para no quedar en semilla (el archivo ya vive en _pool y perfiles)
-    await this.#cleanupCompletedTorrentHash(movie.torrent_hash, torrentFiles, {
-      excludeMovieId: movie.id,
-      isPack: false,
-    });
-
-    logger.success('ENGINE', 'movie.available', `Película lista para reproducir: ${destPath}`, {
-      itemId: movie.id,
-      destPath,
-      linkedUsers: claimingUsers.length,
-    });
-
-    await this.jellyfin.refreshLibraries();
   }
 
   /**
