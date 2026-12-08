@@ -53,7 +53,8 @@ export function isUnreleasedFutureEpisode(ep, nowMs = Date.now()) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
   const airMs = Date.parse(`${raw}T00:00:00Z`);
   if (!Number.isFinite(airMs)) return false;
-  return airMs > nowMs + 2 * 86400 * 1000;
+  // Margen de 12 h antes de medianoche UTC (cubre emisión temprana en Japón UTC+9 sin desbloquear 2 días antes)
+  return airMs > nowMs + 12 * 3600 * 1000;
 }
 
 /**
@@ -115,6 +116,8 @@ export class SebiEngine {
     this.autoRetryCounts = new Map(); // 'ep:id' | 'mov:id' -> number
     this.stateSanitizedOnce = false;
     this.queueDrainRunning = false;
+    this.qbitNoSeedConfigured = false;
+    this.lastCompletedCleanupMs = 0;
   }
 
   start() {
@@ -150,7 +153,7 @@ export class SebiEngine {
           .run();
         this.db.db
           .prepare(
-            "UPDATE episodes SET status = 'missing', status_message = NULL WHERE status = 'error' AND air_date > date('now', '+2 days')"
+            "UPDATE episodes SET status = 'missing', status_message = NULL WHERE status = 'error' AND air_date > date('now', '+1 day')"
           )
           .run();
       } catch {
@@ -159,10 +162,158 @@ export class SebiEngine {
     }
     await this.#migrateLegacySharedLibraryIfNeeded();
     await this.jellyfin.ensureBootstrap();
+    await this.#ensureQbitNoSeedPreferences();
     this.#drainQueuedEpisodes();
     await this.syncActiveDownloads();
+    await this.cleanupCompletedQbitTorrents();
     await this.enforceSlidingWindowFromSessions();
     await this.cleanupExpiredMovies();
+  }
+
+  async #ensureQbitNoSeedPreferences() {
+    if (this.qbitNoSeedConfigured || typeof this.qbit?.setPreferences !== 'function') return;
+    try {
+      await this.qbit.setPreferences({
+        max_ratio_enabled: true,
+        max_ratio: 0,
+        max_ratio_act: 0,
+        max_seeding_time_enabled: true,
+        max_seeding_time: 0,
+      });
+      this.qbitNoSeedConfigured = true;
+    } catch {
+      // Reintentar en el próximo ciclo si qBittorrent aún está arrancando
+    }
+  }
+
+  #clearCompletedHashRefs(hash) {
+    if (!hash) return;
+    this.db.db
+      .prepare(
+        `UPDATE episodes SET torrent_hash = NULL, torrent_file_index = NULL, torrent_is_pack = 0
+         WHERE LOWER(torrent_hash) = LOWER(?) AND status NOT IN ('downloading', 'processing', 'paused')`
+      )
+      .run(hash);
+    this.db.db
+      .prepare(
+        `UPDATE catalog_items SET torrent_hash = NULL, torrent_file_index = NULL
+         WHERE media_type = 'movie' AND LOWER(torrent_hash) = LOWER(?) AND status NOT IN ('downloading', 'processing', 'paused')`
+      )
+      .run(hash);
+  }
+
+  async #cleanupCompletedTorrentHash(
+    hash,
+    torrentFiles = [],
+    { excludeEpisodeId = -1, excludeMovieId = -1, itemId = null, seasonNumber = null, isPack = false } = {}
+  ) {
+    if (!hash) return false;
+    const activeEpOthers = this.db.countOtherActiveDownloadsUsingHash(hash, excludeEpisodeId);
+    const activeMovOthers = this.db.countOtherActiveMovieDownloadsUsingHash(hash, excludeMovieId);
+    if (activeEpOthers > 0 || activeMovOthers > 0) return false;
+
+    // En packs de temporada con más episodios en cola de la misma temporada, mantener el torrent hasta terminar la cola
+    if (isPack && itemId !== null && seasonNumber !== null && this.db.hasQueuedEpisodeInSeason(itemId, seasonNumber)) {
+      return false;
+    }
+
+    const files =
+      torrentFiles && torrentFiles.length > 0
+        ? torrentFiles
+        : typeof this.qbit?.getTorrentFiles === 'function'
+          ? await this.qbit.getTorrentFiles(hash).catch(() => [])
+          : [];
+
+    this.#clearCompletedHashRefs(hash);
+    if (typeof this.qbit?.deleteTorrent === 'function') {
+      await this.qbit.deleteTorrent(hash, true).catch(() => {});
+    }
+    this.#purgeDownloadFiles(
+      files.map((f) => f.name),
+      hash
+    );
+    logger.info(
+      'QBIT',
+      'torrent.removed_on_complete',
+      `Torrent eliminado de qBittorrent al completar descarga (sin semilla): ${hash}`,
+      { hash }
+    );
+    return true;
+  }
+
+  async cleanupCompletedQbitTorrents({ force = false } = {}) {
+    if (typeof this.qbit?.getTorrents !== 'function') return 0;
+    const now = Date.now();
+    if (!force && now - this.lastCompletedCleanupMs < 20_000) return 0;
+    this.lastCompletedCleanupMs = now;
+
+    let torrents = [];
+    try {
+      torrents = await this.qbit.getTorrents();
+    } catch {
+      return 0;
+    }
+    if (!Array.isArray(torrents) || torrents.length === 0) return 0;
+
+    const activeHashes = new Set();
+    for (const ep of this.db.getActiveEpisodeDownloads()) {
+      if (ep.torrent_hash && ['searching', 'downloading', 'processing', 'paused'].includes(ep.status)) {
+        activeHashes.add(ep.torrent_hash.toLowerCase());
+      }
+    }
+    for (const mov of this.db.getActiveMovieDownloads()) {
+      if (mov.torrent_hash && ['searching', 'downloading', 'processing', 'paused'].includes(mov.status)) {
+        activeHashes.add(mov.torrent_hash.toLowerCase());
+      }
+    }
+    const queuedPackRows = this.db.db
+      .prepare(
+        `SELECT DISTINCT LOWER(e1.torrent_hash) AS h
+         FROM episodes e1
+         WHERE e1.torrent_is_pack = 1 AND e1.torrent_hash IS NOT NULL
+           AND EXISTS (
+             SELECT 1 FROM episodes e2
+             WHERE e2.item_id = e1.item_id AND e2.season_number = e1.season_number AND e2.status = 'queued'
+           )`
+      )
+      .all();
+    for (const r of queuedPackRows) {
+      if (r.h) activeHashes.add(r.h);
+    }
+
+    const COMPLETED_STATES = new Set(['uploading', 'stalledUP', 'queuedUP', 'pausedUP', 'stoppedUP', 'forcedUP']);
+    const ACTIVE_DL_STATES = new Set(['downloading', 'metaDL', 'allocating', 'checkingDL', 'moving', 'forcedDL']);
+    let removed = 0;
+
+    for (const tor of torrents) {
+      const hash = String(tor.hash || '').toLowerCase();
+      if (!hash || activeHashes.has(hash)) continue;
+      if (String(tor.category || '').toLowerCase() !== 'sebitv') continue;
+      const isFinished =
+        COMPLETED_STATES.has(tor.state) || (Number(tor.progress || 0) >= 1 && !ACTIVE_DL_STATES.has(tor.state));
+      if (!isFinished) continue;
+
+      const files =
+        typeof this.qbit?.getTorrentFiles === 'function'
+          ? await this.qbit.getTorrentFiles(hash).catch(() => [])
+          : [];
+      this.#clearCompletedHashRefs(hash);
+      if (typeof this.qbit?.deleteTorrent === 'function') {
+        await this.qbit.deleteTorrent(hash, true).catch(() => {});
+      }
+      this.#purgeDownloadFiles(
+        files.map((f) => f.name),
+        hash
+      );
+      removed++;
+      logger.info(
+        'QBIT',
+        'torrent.cleanup_completed',
+        `Torrent completado eliminado de qBittorrent (sin semilla): "${tor.name || hash}"`,
+        { hash, state: tor.state, progress: tor.progress }
+      );
+    }
+    return removed;
   }
 
   #categorySubfolder(itemOrDetails) {
@@ -1401,6 +1552,9 @@ export class SebiEngine {
               torrentIsPack: true,
             });
             await this.#syncPackPriorities(row.torrent_hash);
+            if (typeof this.qbit?.resumeTorrents === 'function') {
+              await this.qbit.resumeTorrents([row.torrent_hash]).catch(() => {});
+            }
             return this.db.getEpisodeById(ep.id);
           }
         } catch {
@@ -2097,7 +2251,10 @@ export class SebiEngine {
           torrentFileIndex: null,
           rejectedHashesJson: JSON.stringify(rejected),
         });
-        if (this.db.countOtherEpisodesUsingHash(oldHash, ep.id) === 0) {
+        if (
+          this.db.countOtherActiveDownloadsUsingHash(oldHash, ep.id) === 0 &&
+          this.db.countOtherActiveMovieDownloadsUsingHash(oldHash, -1) === 0
+        ) {
           await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
         }
         await this.requestEpisodeDownload(ep.id, {
@@ -2279,7 +2436,11 @@ export class SebiEngine {
         const hashToClean = ep.torrent_hash;
         const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
         this.autoRetryCounts.set(`ep:${ep.id}`, retries);
-        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
+        if (
+          hashToClean &&
+          this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
+          this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
+        ) {
           await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         }
         if (retries > 6) {
@@ -2390,7 +2551,11 @@ export class SebiEngine {
         const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
         this.autoRetryCounts.set(`ep:${ep.id}`, retries);
 
-        if (hashToClean && this.db.countOtherEpisodesUsingHash(hashToClean, ep.id) === 0) {
+        if (
+          hashToClean &&
+          this.db.countOtherActiveDownloadsUsingHash(hashToClean, ep.id) === 0 &&
+          this.db.countOtherActiveMovieDownloadsUsingHash(hashToClean, -1) === 0
+        ) {
           await this.qbit.deleteTorrent(hashToClean, true).catch(() => {});
         }
 
@@ -2452,6 +2617,14 @@ export class SebiEngine {
         await this.linkEpisodeForUser(claimUid, item, updatedEp, { notify: true });
       }
     }
+
+    // Eliminar de qBittorrent en cuanto termine (el archivo ya está seguro por hardlink en _pool y en los perfiles)
+    await this.#cleanupCompletedTorrentHash(ep.torrent_hash, torrentFiles, {
+      excludeEpisodeId: ep.id,
+      itemId: ep.item_id,
+      seasonNumber: ep.season_number,
+      isPack: Boolean(ep.torrent_is_pack),
+    });
 
     logger.success('ENGINE', 'episode.available', `Capítulo listo para reproducir: ${destPath}`, {
       episodeId: ep.id,
@@ -2691,6 +2864,12 @@ export class SebiEngine {
       }
     }
 
+    // Eliminar de qBittorrent en cuanto termine para no quedar en semilla (el archivo ya vive en _pool y perfiles)
+    await this.#cleanupCompletedTorrentHash(movie.torrent_hash, torrentFiles, {
+      excludeMovieId: movie.id,
+      isPack: false,
+    });
+
     logger.success('ENGINE', 'movie.available', `Película lista para reproducir: ${destPath}`, {
       itemId: movie.id,
       destPath,
@@ -2701,27 +2880,28 @@ export class SebiEngine {
   }
 
   /**
-   * Quita el episodio del perfil del usuario indicado (o de todos si `userId === 'default'`),
-   * y SOLO borra el archivo físico de `_pool` y qBittorrent cuando ningún usuario activo lo reclama ya.
+   * Quita el episodio del perfil del usuario indicado (o de todos los perfiles + servidor si
+   * `forceServerDelete === true` o `userId === 'default'`), y borra el archivo físico de `_pool`
+   * y qBittorrent en cuanto ningún usuario activo lo tenga enlazado ni pedido.
    */
-  async deleteEpisodeMedia(episodeId, { userId = 'default' } = {}) {
+  async deleteEpisodeMedia(episodeId, { userId = 'default', forceServerDelete = false } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const cfg = this.getConfig();
     const ep = this.db.getEpisodeById(Number(episodeId));
     if (!ep) return null;
     const item = this.db.getCatalogItemById(ep.item_id);
 
-    if (uid !== 'default') {
+    if (!forceServerDelete && uid !== 'default') {
       await this.unlinkEpisodeForUser(uid, item, ep, { notify: true, clearPin: true });
       if (this.db.hasAnyActiveUserClaimOnEpisode(ep.id)) {
         await this.jellyfin.refreshLibraries();
         return this.db.getEpisodeById(ep.id);
       }
     } else {
-      for (const claimUid of this.db.getUsersClaimingEpisode(ep.id)) {
-        if (claimUid !== 'default') {
-          await this.unlinkEpisodeForUser(claimUid, item, ep, { notify: true, clearPin: true });
-        }
+      const targetUsers = new Set(this.db.getAllUsersForEpisode(ep.id));
+      if (uid !== 'default') targetUsers.add(uid);
+      for (const claimUid of targetUsers) {
+        await this.unlinkEpisodeForUser(claimUid, item, ep, { notify: true, clearPin: true });
       }
     }
 
@@ -2729,8 +2909,10 @@ export class SebiEngine {
     const oldHash = ep.torrent_hash;
     const oldFileIdx = ep.torrent_file_index;
 
-    if (oldFilePath && fs.existsSync(oldFilePath)) {
-      fs.rmSync(oldFilePath, { force: true });
+    if (oldFilePath) {
+      if (fs.existsSync(oldFilePath)) {
+        fs.rmSync(oldFilePath, { force: true });
+      }
       const dir = path.dirname(oldFilePath);
       const basePrefix = path.basename(oldFilePath, path.extname(oldFilePath));
       if (fs.existsSync(dir)) {
@@ -2748,18 +2930,28 @@ export class SebiEngine {
       progress: 0,
       downloadSpeed: 0,
       pinned: false,
-      torrentHash: ep.torrent_is_pack ? oldHash : null,
+      torrentHash: null,
+      torrentFileIndex: null,
+      torrentIsPack: false,
       filePath: null,
       jellyfinEpisodeId: null,
     });
 
     if (oldHash) {
-      const othersCount = this.db.countOtherEpisodesUsingHash(oldHash, ep.id);
+      const othersCount =
+        this.db.countOtherActiveDownloadsUsingHash(oldHash, ep.id) +
+        this.db.countOtherActiveMovieDownloadsUsingHash(oldHash, -1);
       if (othersCount === 0) {
-        this.db.db
-          .prepare('UPDATE episodes SET torrent_hash = NULL, torrent_file_index = NULL WHERE torrent_hash = ?')
-          .run(oldHash);
+        const files =
+          typeof this.qbit?.getTorrentFiles === 'function'
+            ? await this.qbit.getTorrentFiles(oldHash).catch(() => [])
+            : [];
+        this.#clearCompletedHashRefs(oldHash);
         await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
+        this.#purgeDownloadFiles(
+          files.map((f) => f.name),
+          oldHash
+        );
       } else if (Number.isInteger(oldFileIdx)) {
         try {
           const files = await this.qbit.getTorrentFiles(oldHash);
@@ -2777,33 +2969,49 @@ export class SebiEngine {
       }
     }
 
+    if (oldFilePath) {
+      await this.jellyfin.notifyMediaUpdated(oldFilePath, 'Deleted').catch(() => {});
+    }
     await this.jellyfin.refreshLibraries();
     return this.db.getEpisodeById(ep.id);
   }
 
-  async deleteMovieMedia(itemId, { userId = 'default' } = {}) {
+  async deleteMovieMedia(itemId, { userId = 'default', forceServerDelete = false } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const movie = this.db.getCatalogItemById(Number(itemId));
     if (!movie) return null;
 
-    if (uid !== 'default') {
+    if (!forceServerDelete && uid !== 'default') {
       await this.unlinkMovieForUser(uid, movie, { notify: true });
       if (this.db.hasAnyActiveUserClaimOnMovie(movie.id)) {
         await this.jellyfin.refreshLibraries();
         return this.getRichCatalogItem(movie.id, { userId: uid });
       }
     } else {
-      for (const claimUid of this.db.getUsersClaimingItem(movie.id)) {
-        if (claimUid !== 'default') {
-          await this.unlinkMovieForUser(claimUid, movie, { notify: true });
-        }
+      const targetUsers = new Set(this.db.getAllUsersForItem(movie.id));
+      if (uid !== 'default') targetUsers.add(uid);
+      for (const claimUid of targetUsers) {
+        await this.unlinkMovieForUser(claimUid, movie, { notify: true });
       }
     }
 
     const oldFolderPath = movie.folder_path;
 
     if (movie.torrent_hash) {
-      await this.qbit.deleteTorrent(movie.torrent_hash, true).catch(() => {});
+      const activeOthers =
+        this.db.countOtherActiveDownloadsUsingHash(movie.torrent_hash, -1) +
+        this.db.countOtherActiveMovieDownloadsUsingHash(movie.torrent_hash, movie.id);
+      if (activeOthers === 0) {
+        const files =
+          typeof this.qbit?.getTorrentFiles === 'function'
+            ? await this.qbit.getTorrentFiles(movie.torrent_hash).catch(() => [])
+            : [];
+        await this.qbit.deleteTorrent(movie.torrent_hash, true).catch(() => {});
+        this.#purgeDownloadFiles(
+          files.map((f) => f.name),
+          movie.torrent_hash
+        );
+      }
     }
     if (oldFolderPath && fs.existsSync(oldFolderPath)) {
       fs.rmSync(oldFolderPath, { recursive: true, force: true });
@@ -2821,6 +3029,9 @@ export class SebiEngine {
       jellyfinId: null,
     });
 
+    if (oldFolderPath) {
+      await this.jellyfin.notifyMediaUpdated(oldFolderPath, 'Deleted').catch(() => {});
+    }
     await this.jellyfin.refreshLibraries();
     return this.getRichCatalogItem(movie.id, { userId: uid });
   }

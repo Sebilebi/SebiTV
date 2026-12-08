@@ -742,23 +742,41 @@ export function createSebiApp() {
         }
       }
 
-      // 10. Quitar de mi perfil / Desinstalar vídeo (libera _pool automáticamente si ningún otro usuario lo tiene activo)
+      // 10. Quitar de mi perfil / Desinstalar vídeo (administrador desinstala del servidor; usuario normal quita de su perfil y libera _pool al quedar 0 usuarios)
       const delEpMatch = pathname.match(/^\/api\/media\/episode\/(\d+)$/);
       if (req.method === 'DELETE' && delEpMatch) {
-        const callerUid = await resolveCallerUserId(req, url);
-        const ep = await engine.deleteEpisodeMedia(Number(delEpMatch[1]), { userId: callerUid });
+        const auth = await resolveCallerAuth(req, url);
+        const forceServerDelete = auth.authenticated && auth.isAdmin === true;
+        const ep = await engine.deleteEpisodeMedia(Number(delEpMatch[1]), {
+          userId: auth.userId,
+          forceServerDelete,
+        });
+        logger.user('media.delete_episode', `Episodio #${delEpMatch[1]} eliminado (${forceServerDelete ? 'servidor completo' : 'perfil usuario'})`, {
+          episodeId: Number(delEpMatch[1]),
+          userId: auth.userId,
+          forceServerDelete,
+        });
         sendJson(res, 200, {
           ok: true,
           episode: ep,
-          item: ep ? await engine.getRichCatalogItem(ep.item_id, { userId: callerUid }) : null,
+          item: ep ? await engine.getRichCatalogItem(ep.item_id, { userId: auth.userId }) : null,
         });
         return;
       }
 
       const delMovMatch = pathname.match(/^\/api\/media\/movie\/(\d+)$/);
       if (req.method === 'DELETE' && delMovMatch) {
-        const callerUid = await resolveCallerUserId(req, url);
-        const item = await engine.deleteMovieMedia(Number(delMovMatch[1]), { userId: callerUid });
+        const auth = await resolveCallerAuth(req, url);
+        const forceServerDelete = auth.authenticated && auth.isAdmin === true;
+        const item = await engine.deleteMovieMedia(Number(delMovMatch[1]), {
+          userId: auth.userId,
+          forceServerDelete,
+        });
+        logger.user('media.delete_movie', `Película #${delMovMatch[1]} eliminada (${forceServerDelete ? 'servidor completo' : 'perfil usuario'})`, {
+          itemId: Number(delMovMatch[1]),
+          userId: auth.userId,
+          forceServerDelete,
+        });
         sendJson(res, 200, { ok: true, item });
         return;
       }

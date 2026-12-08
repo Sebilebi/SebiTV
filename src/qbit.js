@@ -216,6 +216,15 @@ export class QbitClient {
     }
   }
 
+  async setPreferences(prefs = {}) {
+    await this.#request('/api/v2/app/setPreferences', {
+      method: 'POST',
+      form: {
+        json: JSON.stringify(prefs),
+      },
+    });
+  }
+
   async deleteTorrent(hash, deleteFiles = true) {
     if (!hash) return;
     await this.#request('/api/v2/torrents/delete', {

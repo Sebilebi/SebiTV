@@ -528,6 +528,28 @@ export class SebiDatabase {
     return row?.cnt || 0;
   }
 
+  countOtherActiveMovieDownloadsUsingHash(torrentHash, excludeMovieId = -1) {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM catalog_items
+         WHERE media_type = 'movie' AND torrent_hash = ? AND id != ?
+           AND status IN ('downloading', 'processing', 'paused')`
+      )
+      .get(torrentHash, excludeMovieId);
+    return row?.cnt || 0;
+  }
+
+  hasQueuedEpisodeInSeason(itemId, seasonNumber) {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM episodes
+         WHERE item_id = ? AND season_number = ? AND status = 'queued'
+         LIMIT 1`
+      )
+      .get(Number(itemId), Number(seasonNumber));
+    return Boolean(row);
+  }
+
   hasOtherUserWantingEpisode(episodeId, excludeUserId) {
     const uid = SebiDatabase.normalizeUserId(excludeUserId);
     const row = this.db
@@ -827,36 +849,36 @@ export class SebiDatabase {
     return rows.map((r) => r.user_id);
   }
 
+  getAllUsersForEpisode(episodeId) {
+    const rows = this.db
+      .prepare("SELECT DISTINCT user_id FROM user_episodes WHERE episode_id = ? AND user_id != 'default'")
+      .all(Number(episodeId));
+    return rows.map((r) => r.user_id);
+  }
+
+  getAllUsersForItem(itemId) {
+    const rows = this.db
+      .prepare("SELECT DISTINCT user_id FROM user_items WHERE item_id = ? AND user_id != 'default'")
+      .all(Number(itemId));
+    return rows.map((r) => r.user_id);
+  }
+
   hasAnyActiveUserClaimOnEpisode(episodeId) {
-    const ep = this.getEpisodeById(Number(episodeId));
-    if (!ep) return false;
-    const direct = this.db
+    const row = this.db
       .prepare(
         `SELECT 1 FROM user_episodes
-         WHERE episode_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1 OR pinned = 1)
+         WHERE episode_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1)
          LIMIT 1`
       )
-      .get(ep.id);
-    if (direct) return true;
-    const seaPin = this.db
-      .prepare(
-        `SELECT 1 FROM user_seasons
-         WHERE item_id = ? AND season_number = ? AND user_id != 'default' AND pinned = 1
-         LIMIT 1`
-      )
-      .get(ep.item_id, ep.season_number);
-    if (seaPin) return true;
-    const itPin = this.db
-      .prepare(`SELECT 1 FROM user_items WHERE item_id = ? AND user_id != 'default' AND pinned = 1 LIMIT 1`)
-      .get(ep.item_id);
-    return Boolean(itPin);
+      .get(Number(episodeId));
+    return Boolean(row);
   }
 
   hasAnyActiveUserClaimOnMovie(itemId) {
     const row = this.db
       .prepare(
         `SELECT 1 FROM user_items
-         WHERE item_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1 OR pinned = 1)
+         WHERE item_id = ? AND user_id != 'default' AND (linked = 1 OR wanted = 1)
          LIMIT 1`
       )
       .get(Number(itemId));

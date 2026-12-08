@@ -718,6 +718,11 @@
         } else if (item.status === 'cached') {
           heroButtonsHtml = `
             <button class="sebitv-pill-btn" id="sebitv-dl-movie">${ico('check', 'sm')}<span>Activar en mi perfil (Ya descargada · 0 s)</span></button>
+            ${
+              state.isJellyfinAdmin === true
+                ? `<button class="sebitv-pill-btn danger" id="sebitv-del-movie" title="Eliminar archivo del servidor">${ico('trash', 'sm')}<span>Desinstalar vídeo</span></button>`
+                : ''
+            }
           `;
         } else if (
           item.status === 'downloading' ||
@@ -910,6 +915,11 @@
                     <button class="sebitv-pill-btn" data-ep-dl="1" data-epid="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}" title="El archivo ya está descargado en el servidor; se activa al instante sin volver a descargarlo">
                       ${ico('check', 'sm')}<span>Activar (0 s)</span>
                     </button>
+                    ${
+                      state.isJellyfinAdmin === true
+                        ? `<button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="Eliminar archivo del servidor">${ico('trash', 'sm')}</button>`
+                        : ''
+                    }
                   `;
                 } else if (
                   ep.status === 'downloading' ||
@@ -956,7 +966,7 @@
                   const isFutureEp =
                     ep.status === 'missing' &&
                     /^\d{4}-\d{2}-\d{2}$/.test(epAirRaw) &&
-                    Date.parse(`${epAirRaw}T00:00:00Z`) > Date.now() + 2 * 86400 * 1000;
+                    Date.parse(`${epAirRaw}T00:00:00Z`) > Date.now() + 12 * 3600 * 1000;
                   if (isFutureEp) {
                     actionHtml = `
                       <span class="sebitv-rule-pill" style="opacity:0.75;" title="Este capítulo aún no se ha estrenado">
@@ -1093,6 +1103,7 @@
       const delMovBtn = document.getElementById('sebitv-del-movie');
       if (delMovBtn) {
         delMovBtn.onclick = async () => {
+          delMovBtn.disabled = true;
           await api(`/api/media/movie/${item.id}`, { method: 'DELETE' });
           await renderItemDetailInModal(mediaType, tmdbId, null, true);
         };
@@ -1323,6 +1334,7 @@
 
       body.querySelectorAll('[data-ep-del]').forEach((btn) => {
         btn.onclick = async () => {
+          btn.disabled = true;
           const epId = Number(btn.getAttribute('data-ep-del'));
           await api(`/api/media/episode/${epId}`, { method: 'DELETE' });
           await renderItemDetailInModal('tv', tmdbId, state.detailKey.selectedSeason, true);
@@ -2941,6 +2953,11 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="sebitv-pill-btn" id="sebitv-nat-dl-ep">${ico('check', 'sm')}<span>Activar Capítulo (0 s)</span></button>
               <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">Ver toda la serie</button>
+              ${
+                state.isJellyfinAdmin === true
+                  ? `<button class="sebitv-pill-btn danger" id="sebitv-nat-del-ep">${ico('trash', 'sm')}<span>Desinstalar capítulo</span></button>`
+                  : ''
+              }
             </div>
           `;
         } else if (

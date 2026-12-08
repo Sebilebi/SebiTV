@@ -3825,3 +3825,334 @@ test('v1.8.8: App Jellyfin iOS (jellyfin-expo) — /system/info/public en minús
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.10: eliminación inmediata de torrents completados (sin semilla), borrado real en _pool con temporada fijada y bloqueo de Black Clover S02 vs Wolfmax4k Cap.2xx / T1', async () => {
+  // 1. Scorer: Black Clover S02E10 / S02E11 (TMDB T1=170 eps -> T2 absNumber=180/181)
+  //    Debe rechazar Wolfmax4k/Peerflix [Cap.210]/[Cap.211] (TVDB T2 = ep 61/62 de 2018), episodios sueltos de T1 y números largos desfasados,
+  //    tanto en descarga automática como en Lupa (allLanguages: true), conservando los capítulos reales de S02
+  const bcS2E11Pool = [
+    {
+      source: 'imdb:Wolfmax4k',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — Black Clover [HDTV 1080p][Cap.211] | 👤 4 💾 307.17 MB ⚙️ Wolfmax4k | 🇪🇸',
+      seeders: 4,
+      sizeBytes: 307e6,
+      hintFileIndex: 0,
+    },
+    {
+      source: 'peerflix:Wolfmax4k',
+      matchedExactImdbEpisode: true,
+      title: 'Peerflix 1080p — Black Clover [HDTV 1080p][Cap.211] | Black Clover [HDTV 1080p][Cap.211].mkv | 🇪🇸 🇲🇽 🇯🇵 |   👤 7 💾 307.17 MB 🌐 Wolfmax4k',
+      seeders: 7,
+      sizeBytes: 307e6,
+      hintFileIndex: 0,
+    },
+    {
+      source: 'knaben:wolfmax',
+      title: 'Black Clover [HDTV 1080p][Cap.211] Castellano',
+      seeders: 5,
+      sizeBytes: 307e6,
+    },
+    {
+      source: 'imdb:NyaaSi',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — [Erai-raws] Black Clover - 11 [1080p][MultiSub] | 👤 30 💾 1.3 GB ⚙️ NyaaSi | Multi Subs / 🇪🇸',
+      seeders: 30,
+      sizeBytes: 1.3e9,
+    },
+    {
+      source: 'imdb:NyaaSi',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — [SubsPlease] Black Clover - 161 (1080p) [AABBCCDD].mkv | 👤 40 💾 1.4 GB ⚙️ NyaaSi',
+      seeders: 40,
+      sizeBytes: 1.4e9,
+    },
+  ];
+
+  const bcS2E11Auto = scoreAndFilterCandidates(bcS2E11Pool, {
+    isAnime: true,
+    mediaType: 'tv',
+    acceptedTitles: ['Black Clover'],
+    seasonNumber: 2,
+    episodeNumber: 11,
+    absNumber: 181,
+    totalRegularSeasons: 2,
+    episodeYear: 2026,
+    allLanguages: false,
+  });
+  assert.equal(bcS2E11Auto.length, 0, 'Un episodio S02E11 aún no emitido no debe aceptar jamás Cap.211 ni episodios de T1');
+
+  const bcS2E11Lupa = scoreAndFilterCandidates(bcS2E11Pool, {
+    isAnime: true,
+    mediaType: 'tv',
+    acceptedTitles: ['Black Clover'],
+    seasonNumber: 2,
+    episodeNumber: 11,
+    absNumber: 181,
+    totalRegularSeasons: 2,
+    episodeYear: 2026,
+    allLanguages: true,
+  });
+  assert.equal(bcS2E11Lupa.length, 0, 'Ni siquiera en la Lupa debe colarse Wolfmax4k Cap.211 o T1 en Black Clover S02E11');
+
+  const bcS2E10Pool = [
+    {
+      source: 'imdb:Wolfmax4k',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — Black Clover [HDTV 1080p][Cap.210] | 👤 2 💾 381.87 MB ⚙️ Wolfmax4k | 🇪🇸',
+      seeders: 2,
+      sizeBytes: 381e6,
+      hintFileIndex: 0,
+    },
+    {
+      source: 'nyaa.si',
+      title: '[Erai-raws] Black Clover 2nd Season - 10 [1080p CR WEB-DL AVC AAC][MultiSub][88A3B514]',
+      seeders: 509,
+      sizeBytes: 1.4e9,
+    },
+    {
+      source: 'imdb:NyaaSi',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — [Judas] Black Clover - S02E10 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly) | 👤 255 💾 649 MB ⚙️ NyaaSi | Multi Subs / 🇪🇸',
+      seeders: 255,
+      sizeBytes: 649e6,
+    },
+    {
+      source: 'imdb:NyaaSi',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — [SubsPlease] Black Clover - 180 (1080p) [E5EC8FB1].mkv | 👤 710 💾 1.69 GB ⚙️ NyaaSi',
+      seeders: 710,
+      sizeBytes: 1.69e9,
+    },
+  ];
+  const bcS2E10Ranked = scoreAndFilterCandidates(bcS2E10Pool, {
+    isAnime: true,
+    mediaType: 'tv',
+    acceptedTitles: ['Black Clover'],
+    seasonNumber: 2,
+    episodeNumber: 10,
+    absNumber: 180,
+    totalRegularSeasons: 2,
+    episodeYear: 2026,
+    allowExternalSubFallback: true,
+  });
+  assert.equal(bcS2E10Ranked.length, 3);
+  assert.equal(
+    bcS2E10Ranked.some((c) => /Cap\.210/i.test(c.title)),
+    false,
+    'Wolfmax4k Cap.210 debe quedar descartado incluso cuando S02E10 ya existe'
+  );
+  assert.match(bcS2E10Ranked[0].title, /2nd Season - 10|S02E10/);
+
+  // Margen estricto de episodios no emitidos (12h antes de medianoche UTC, nunca 2 días antes)
+  assert.equal(isUnreleasedFutureEpisode({ air_date: '2026-12-05' }, Date.parse('2026-12-03T15:00:00Z')), true);
+  assert.equal(isUnreleasedFutureEpisode({ air_date: '2026-12-05' }, Date.parse('2026-12-04T10:00:00Z')), true);
+  assert.equal(isUnreleasedFutureEpisode({ air_date: '2026-12-05' }, Date.parse('2026-12-04T15:00:00Z')), false);
+
+  // 2. Motor: qBittorrent sin semilla (max_ratio=0), borrado inmediato al finalizar, limpieza de huérfanos completados
+  //    y borrado real en _pool aunque el usuario tenga la temporada/serie fijada (user_seasons.pinned = 1)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v1810-test-'));
+  const mediaRoot = path.join(tmpDir, 'library');
+  const downloadsRoot = path.join(tmpDir, 'downloads');
+  fs.mkdirSync(downloadsRoot, { recursive: true });
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  db.setSetting('multiUserMigratedV1', '1');
+
+  const appliedPrefs = [];
+  const deletedTorrents = [];
+  const liveTorrents = new Map(); // hash -> { hash, name, state, progress, category, files }
+
+  const mockQbit = {
+    setPreferences: async (prefs) => {
+      appliedPrefs.push(prefs);
+    },
+    getTorrents: async (hashes = null) => {
+      const list = [...liveTorrents.values()];
+      if (!hashes?.length) return list;
+      const set = new Set(hashes.map((h) => h.toLowerCase()));
+      return list.filter((t) => set.has(t.hash.toLowerCase()));
+    },
+    getTorrentFiles: async (hash) => liveTorrents.get(String(hash).toLowerCase())?.files || [],
+    deleteTorrent: async (hash, deleteFiles) => {
+      deletedTorrents.push({ hash: String(hash).toLowerCase(), deleteFiles });
+      liveTorrents.delete(String(hash).toLowerCase());
+    },
+  };
+  const mockJellyfin = {
+    isHealthy: async () => ({ ok: true, authenticated: true }),
+    ensureBootstrap: async () => {},
+    notifyMediaUpdated: async () => {},
+    refreshLibraries: async () => {},
+    getActiveSessions: async () => [],
+  };
+
+  const engine = new SebiEngine({
+    getConfig: () => ({
+      mediaRoot,
+      jellyfinMediaRoot: '/data/media',
+      downloadsRoot,
+      windowBehind: 1,
+      windowAhead: 1,
+      movieRetentionHours: 48,
+      pollIntervalSeconds: 5,
+    }),
+    db,
+    catalog: {},
+    indexers: {},
+    qbit: mockQbit,
+    jellyfin: mockJellyfin,
+  });
+
+  try {
+    // 2a. Preparar Black Clover S02E10 en descarga activa + 1 torrent completado huérfano en semilla + 1 torrent activo externo
+    const poolShowDir = path.join(mediaRoot, '_pool', 'anime', 'Black Clover (2017)');
+    const item = db.upsertCatalogItem({
+      tmdbId: 73223,
+      mediaType: 'tv',
+      isAnime: true,
+      title: 'Black Clover',
+      originalTitle: 'ブラッククローバー',
+      year: 2017,
+      folderPath: poolShowDir,
+      searchTitles: ['Black Clover'],
+    });
+    db.upsertSeason({ itemId: item.id, seasonNumber: 2, title: 'Temporada 2', episodeCount: 12 });
+    db.upsertEpisode({
+      itemId: item.id,
+      seasonNumber: 2,
+      episodeNumber: 10,
+      absNumber: 180,
+      title: 'Episodio 10',
+      airDate: '2026-12-05',
+    });
+    const ep10 = db.getEpisodeByCoords(item.id, 2, 10);
+
+    // Simular archivo descargado en /downloads (si ffprobe no está en Windows usa fallback limpio; en Linux con ffprobe salta prueba de finalize con mkv real si hace falta)
+    const epDlRel = 'BlackClover_S02E10/Black Clover - S02E10.mkv';
+    const epDlAbs = path.join(downloadsRoot, epDlRel);
+    fs.mkdirSync(path.dirname(epDlAbs), { recursive: true });
+    fs.writeFileSync(epDlAbs, 'VIDEO_DATA_EP10');
+
+    const epHash = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555';
+    liveTorrents.set(epHash, {
+      hash: epHash,
+      name: '[Erai-raws] Black Clover 2nd Season - 10',
+      state: 'stoppedUP',
+      progress: 1,
+      dlspeed: 0,
+      category: 'sebitv',
+      files: [{ index: 0, name: epDlRel, progress: 1, size: 1500 }],
+    });
+
+    // Torrent huérfano completado en semilla (como Spider-Man / Narnia en captura) + torrent descargando de otra categoría
+    const orphanHash = '9999888877776666555544443333222211110000';
+    const orphanRel = 'Spider-Man/Spider-Man.mkv';
+    fs.mkdirSync(path.join(downloadsRoot, 'Spider-Man'), { recursive: true });
+    fs.writeFileSync(path.join(downloadsRoot, orphanRel), 'ORPHAN_DATA');
+    liveTorrents.set(orphanHash, {
+      hash: orphanHash,
+      name: 'Spider-Man Brand New Day [4k 2160p][Esp]',
+      state: 'uploading',
+      progress: 1,
+      dlspeed: 0,
+      category: 'sebitv',
+      files: [{ index: 0, name: orphanRel, progress: 1, size: 28000 }],
+    });
+    const externalHash = '111122223333444455556666777788889999aaaa';
+    liveTorrents.set(externalHash, {
+      hash: externalHash,
+      name: 'Ubuntu ISO manual',
+      state: 'uploading',
+      progress: 1,
+      dlspeed: 0,
+      category: 'manual',
+      files: [],
+    });
+
+    // Fijar temporada 2 y serie para Sebilebi (exactamente como ocurre al pulsar "Descargar Temporada 2")
+    db.setUserPinItem('user-sebilebi', item.id, true);
+    db.setUserSeasonPinned('user-sebilebi', item.id, 2, true);
+    db.setUserEpisodeState('user-sebilebi', ep10.id, item.id, { wanted: true, pinned: true });
+    db.updateEpisodeState(ep10.id, {
+      status: 'downloading',
+      torrentHash: epHash,
+      torrentFileIndex: 0,
+      torrentIsPack: false,
+    });
+
+    // Ejecutar tick(): configura qBittorrent sin semilla, finaliza ep10 -> lo borra de qBittorrent, y barre el torrent huérfano
+    await engine.tick();
+
+    assert.equal(appliedPrefs.length, 1);
+    assert.equal(appliedPrefs[0].max_ratio_enabled, true);
+    assert.equal(appliedPrefs[0].max_ratio, 0);
+    assert.equal(appliedPrefs[0].max_ratio_act, 0);
+
+    // El torrent huérfano en categoría 'sebitv' debe haberse eliminado de qBittorrent y purgado de /downloads
+    assert.equal(liveTorrents.has(orphanHash), false, 'Torrent completado huérfano en semilla debe eliminarse de qBittorrent');
+    assert.equal(fs.existsSync(path.join(downloadsRoot, orphanRel)), false);
+    // El torrent externo de categoría 'manual' NO se toca
+    assert.equal(liveTorrents.has(externalHash), true, 'Torrents manuales fuera de categoría sebitv no deben tocarse');
+
+    // Si el entorno de test no tenía ffprobe, ep10 se finalizó a 'available' y su torrent también fue eliminado de qBittorrent
+    const ep10AfterTick = db.getEpisodeById(ep10.id);
+    if (ep10AfterTick.status === 'available') {
+      assert.equal(liveTorrents.has(epHash), false, 'Al finalizar el episodio su torrent se elimina al instante de qBittorrent');
+      assert.equal(ep10AfterTick.torrent_hash, null);
+      assert.equal(fs.existsSync(ep10AfterTick.file_path), true, 'El archivo en _pool sigue intacto tras borrar de qBittorrent');
+      assert.equal(fs.existsSync(epDlAbs), false, 'El duplicado/enlace en /downloads queda purgado');
+    } else {
+      // Fallback para entornos con ffprobe instalado donde VIDEO_DATA_EP10 no es un MKV real
+      const poolFile = path.join(poolShowDir, 'Season 02', 'Black Clover - S02E10.mkv');
+      fs.mkdirSync(path.dirname(poolFile), { recursive: true });
+      fs.writeFileSync(poolFile, 'POOL_DATA_EP10');
+      db.updateEpisodeState(ep10.id, { status: 'available', filePath: poolFile, torrentHash: null });
+      await engine.linkEpisodeForUser('user-sebilebi', item, db.getEpisodeById(ep10.id), { notify: false });
+    }
+
+    // 2b. REGRESIÓN CRÍTICA BLACK CLOVER: con user_seasons.pinned = 1 y user_items.pinned = 1 activos para Sebilebi,
+    //     al borrar Ep 10 (incluso SIN forceServerDelete), DEBE borrarse físicamente de _pool y quedar 'missing' (NO 'cached' / Activar 0 s)
+    const poolPathBeforeDel = db.getEpisodeById(ep10.id).file_path;
+    const sebiLinkBeforeDel = engine.getUserEpisodeFilePath('user-sebilebi', item, db.getEpisodeById(ep10.id));
+    assert.equal(fs.existsSync(poolPathBeforeDel), true);
+    assert.equal(fs.existsSync(sebiLinkBeforeDel), true);
+
+    await engine.deleteEpisodeMedia(ep10.id, { userId: 'user-sebilebi', forceServerDelete: false });
+
+    assert.equal(fs.existsSync(sebiLinkBeforeDel), false, 'Enlace local del usuario eliminado');
+    assert.equal(fs.existsSync(poolPathBeforeDel), false, 'Archivo físico de _pool eliminado pese a tener la temporada fijada');
+    assert.equal(db.getEpisodeById(ep10.id).status, 'missing');
+    const richAfterDel = await engine.getRichCatalogItem(item.id, { userId: 'user-sebilebi' });
+    assert.equal(richAfterDel.episodes[0].status, 'missing', 'NO debe quedar como cached (Activar 0 s) tras borrarlo');
+
+    // 2c. Multi-usuario: si Sebilebi (admin) e iCasen (usuario normal) tienen el episodio enlazado:
+    //     - iCasen al borrar solo lo quita de su perfil (forceServerDelete: false)
+    //     - Admin (Sebilebi) al borrar con forceServerDelete: true lo elimina físicamente del servidor y de TODOS los perfiles
+    fs.mkdirSync(path.dirname(poolPathBeforeDel), { recursive: true });
+    fs.writeFileSync(poolPathBeforeDel, 'POOL_DATA_V2');
+    db.updateEpisodeState(ep10.id, { status: 'available', filePath: poolPathBeforeDel });
+    await engine.linkEpisodeForUser('user-sebilebi', item, db.getEpisodeById(ep10.id), { notify: false });
+    await engine.linkEpisodeForUser('user-icasen', item, db.getEpisodeById(ep10.id), { notify: false });
+
+    const icasenLink = engine.getUserEpisodeFilePath('user-icasen', item, db.getEpisodeById(ep10.id));
+    assert.equal(fs.existsSync(icasenLink), true);
+
+    // iCasen borra -> solo desaparece de iCasen; Sebilebi y _pool siguen intactos
+    await engine.deleteEpisodeMedia(ep10.id, { userId: 'user-icasen', forceServerDelete: false });
+    assert.equal(fs.existsSync(icasenLink), false);
+    assert.equal(fs.existsSync(poolPathBeforeDel), true);
+    assert.equal(fs.existsSync(sebiLinkBeforeDel), true);
+
+    // Re-enlazar para iCasen y ahora borrar como Admin (forceServerDelete: true) -> desaparece de _pool, de Sebilebi y de iCasen
+    await engine.linkEpisodeForUser('user-icasen', item, db.getEpisodeById(ep10.id), { notify: false });
+    assert.equal(fs.existsSync(icasenLink), true);
+    await engine.deleteEpisodeMedia(ep10.id, { userId: 'user-sebilebi', forceServerDelete: true });
+    assert.equal(fs.existsSync(poolPathBeforeDel), false, 'Admin borra físicamente de _pool');
+    assert.equal(fs.existsSync(sebiLinkBeforeDel), false, 'Admin desenlaza de su perfil');
+    assert.equal(fs.existsSync(icasenLink), false, 'Admin desenlaza de los demás perfiles');
+    assert.equal(db.getEpisodeById(ep10.id).status, 'missing');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

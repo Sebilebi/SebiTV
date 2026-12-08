@@ -284,6 +284,70 @@ function matchesMovieDistinctiveSubtitle(releaseTitle, acceptedTitles = [], year
   return subtitleTokenSets.some((toks) => toks.every((w) => relTokens.has(w)));
 }
 
+function isMismatchedSpanishTvSeasonSplit(
+  title = '',
+  source = '',
+  { isAnime = false, seasonNumber = 1, episodeNumber = 1, absNumber = null, episodeYear = null } = {}
+) {
+  if (!isAnime || seasonNumber <= 1 || !absNumber || absNumber <= episodeNumber) return false;
+  const avgPrevSeasonEps = (absNumber - episodeNumber) / (seasonNumber - 1);
+  // En animes con temporada 1 larga en TMDB (>=60 eps/temporada previa, ej. Black Clover S1=170, Bleach S1=366, Fairy Tail S1=175),
+  // los trackers TV españoles (Wolfmax4k/MejorTorrent/Dontorrent/Peerflix) usan temporadas cortas de TVDB (Cap.210 = ep 61, NO ep 180).
+  if (avgPrevSeasonEps < 60) return false;
+
+  const isSpanishTvRelease =
+    /\b(wolfmax\w*|mejortorrent|dontorrent|atomohd|pctnew|newpct|pctmix|lokotorrents)\b/i.test(`${source} ${title}`) ||
+    /\bcap(?:itulo)?\.?\s*\d{3,4}\b/i.test(title) ||
+    (/\bhdtv\b/i.test(title) && /🇪🇸|castellano|espa[ñn]ol/i.test(title));
+  if (!isSpanishTvRelease) return false;
+
+  const confirmsAbs = new RegExp(`(?<!\\d)0*${absNumber}(?!\\d)`).test(title);
+  const confirmsYear = episodeYear ? new RegExp(`\\b${episodeYear}\\b`).test(title) : false;
+  return !confirmsAbs && !confirmsYear;
+}
+
+function isBareSeasonOneAnimeMismatch(
+  title = '',
+  { isAnime = false, seasonNumber = 1, episodeNumber = 1, absNumber = null, episodeYear = null, explicitSeason = null, hasFinalSeason = false, acceptedTitles = [] } = {}
+) {
+  if (!isAnime || seasonNumber <= 1 || explicitSeason !== null || hasFinalSeason) return false;
+  if (!absNumber || absNumber === episodeNumber) return false;
+
+  const titleNoCrc = String(title || '').replace(/\[[0-9a-f]{8}\]/gi, ' ');
+  if (new RegExp(`(?<!\\d)0*${absNumber}(?!\\d)`).test(titleNoCrc) || numberInRangePattern(titleNoCrc, absNumber)) {
+    return false;
+  }
+  if (episodeYear && new RegExp(`\\b${episodeYear}\\b`).test(titleNoCrc)) return false;
+  if (/\bs0*1\s*[-~]\s*s?0*[2-9]\b|\bcomplete\s+series\b|\bserie\s+completa\b/i.test(titleNoCrc)) return false;
+
+  const barePart = titleNoCrc
+    .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
+    .split('|')[0];
+  const epSplit = barePart.match(
+    new RegExp(`^(.*?)(?:\\s-\\s*|\\bep(?:isode)?[\\s._-]*|\\[)0*${episodeNumber}(?:v\\d)?(?:\\s|\\]|\\[|\\(|\\.|$)`, 'i')
+  );
+  if (!epSplit) return false;
+
+  const baseWords = new Set();
+  for (const t of acceptedTitles) {
+    for (const w of normalizeText(cleanSearchQueryTitle(t)).split(' ')) {
+      if (w) baseWords.add(w);
+    }
+  }
+  const strippedPrefix = epSplit[1].replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
+  const extraArcWords = normalizeText(strippedPrefix)
+    .split(' ')
+    .filter(
+      (w) =>
+        w.length >= 3 &&
+        !/^\d+$/.test(w) &&
+        !baseWords.has(w) &&
+        !['the', 'tv', 'bd', 'web', 'dvd', 'remaster', 'remastered', 'uncensored', 'animation', 'anime'].includes(w)
+    );
+  // Si no hay palabras de arco posterior (ej. "Science Future", "Sennen Kessen-hen"), es un episodio suelto de la Temporada 1
+  return extraArcWords.length === 0;
+}
+
 export function classifyEpisodeMatch(
   releaseTitle,
   {
@@ -705,6 +769,19 @@ export function scoreAndFilterCandidates(candidates, context) {
     let isPack = false;
     let exactOvaMatch = false;
     if (mediaType === 'tv') {
+      if (
+        isMismatchedSpanishTvSeasonSplit(title, cand.source, {
+          isAnime,
+          seasonNumber,
+          episodeNumber,
+          absNumber,
+          episodeYear,
+        })
+      ) {
+        stats.episodeOrYearMismatch++;
+        continue;
+      }
+
       if (cand.matchedExactImdbEpisode) {
         const { explicitSeason, hasFinalSeason, hasArcNamedSubSeason } = extractExplicitSeasonInfo(
           title,
@@ -715,13 +792,30 @@ export function scoreAndFilterCandidates(candidates, context) {
           episodeNumber >= 100 &&
           (new RegExp(`\\bs\\d{1,2}[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i').test(title) ||
             numberInRangePattern(title, episodeNumber));
-        // Evitar desfase TVDB vs TMDB en Torrentio (ej. One Piece S22E1155 donde TVDB 22:67 devuelve 1152)
-        const longEpNums = episodeNumber >= 100 ? extractExplicitLongEpisodeNumbers(title) : [];
+        // Evitar desfase TVDB vs TMDB en Torrentio (ej. One Piece S22E1155 donde TVDB 22:67 devuelve 1152, o Black Clover S02E10 devolviendo ep 161)
+        const titleOwnNums = new Set(
+          acceptedTitles.flatMap((t) => (String(t || '').match(/\b\d{3,4}\b/g) || []).map(Number))
+        );
+        const shouldCheckLongEp = episodeNumber >= 100 || (isAnime && absNumber >= 100 && explicitSeason === null);
+        const longEpNums = shouldCheckLongEp
+          ? extractExplicitLongEpisodeNumbers(title).filter((n) => !titleOwnNums.has(n))
+          : [];
         const hasShiftedImdbLongEp =
           longEpNums.length > 0 &&
           !longEpNums.includes(episodeNumber) &&
           (!absNumber || !longEpNums.includes(absNumber)) &&
-          !numberInRangePattern(title, episodeNumber);
+          !numberInRangePattern(title, episodeNumber) &&
+          (!absNumber || !numberInRangePattern(title, absNumber));
+        const hasBareSeasonOneLeak = isBareSeasonOneAnimeMismatch(title, {
+          isAnime,
+          seasonNumber,
+          episodeNumber,
+          absNumber,
+          episodeYear,
+          explicitSeason,
+          hasFinalSeason,
+          acceptedTitles,
+        });
 
         const parenYear =
           isAnime &&
@@ -741,6 +835,7 @@ export function scoreAndFilterCandidates(candidates, context) {
 
         if (
           hasShiftedImdbLongEp ||
+          hasBareSeasonOneLeak ||
           hasWrongSubFolderSeason ||
           (parenYear && Math.abs(Number(parenYear[1]) - episodeYear) > 1) ||
           (seasonNumber === 0 && ((explicitSeason !== null && explicitSeason > 0) || hasFinalSeason || hasArcNamedSubSeason)) ||
