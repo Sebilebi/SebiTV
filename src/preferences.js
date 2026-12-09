@@ -159,10 +159,12 @@ export function inspectReleaseLanguages(rawTitle = '') {
       t
     );
 
-  const hasVerifiedCastellano =
-    /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es|dontorrent|mejortorrent|wolfa?max\w*|atomohd|pctnew|newpct|pctmix|pctreload|lokotorrents|zonatorrent|selecta[\s._-]*visi[oó]n|eth@n|bryan_122|mony2007)\b/i.test(
+  const hasExplicitCastellanoKeyword = /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es)\b/i.test(t);
+  const hasSpanishTracker =
+    /\b(dontorrent|mejortorrent|wolfa?max\w*|atomohd|pctnew|newpct\d*|pctmix|pctreload|lokotorrents|zonatorrent|pelispanda|grantorrent|zonapelis|sinsitio|torrenflix|atomixhq|divxtotal|elitetorrent|descargas2020|selecta[\s._-]*visi[oó]n|eth@n|bryan_122|mony2007)\b/i.test(
       t
     );
+  const hasVerifiedCastellano = hasExplicitCastellanoKeyword || hasSpanishTracker;
 
   // En releases internacionales en inglés o anime MultiSub (Erai-raws "[ENG][SPA-LA][SPA]"), Torrentio lista banderas de subtítulos, no audios doblados
   const flagsAreSubtitlesOnly =
@@ -177,9 +179,36 @@ export function inspectReleaseLanguages(rawTitle = '') {
     !/\b(dual|multi[\s._-]*audio|castellano\s+ac3|ac3.*castellano)\b/i.test(t) &&
     !hasVerifiedCastellano;
 
+  // En discos/encodes norteamericanos Región A / NTSC (ej. [QxR]/SAMPA/Tigole o tríada "English French Spanish" sin idiomas europeos de Región B como Ita/Ger/Por),
+  // la pista "Spanish" es Español Latino (es-419), nunca Castellano de España.
+  const hasEuropeanRegionBLang =
+    hasItFlag ||
+    hasDeFlag ||
+    hasRuFlag ||
+    t.includes('🇵🇹') ||
+    t.includes('🇳🇱') ||
+    t.includes('🇵🇱') ||
+    t.includes('🇨🇿') ||
+    /\b(italian|italiano|\bita\b|german|deutsch|\bger\b|\bdeu\b|dutch|\bdut\b|\bnld\b|polish|\bpol\b|czech|\bcze\b|russian|\brus\b|portuguese|\bpor\b|\bpal\b)\b/i.test(
+      t
+    );
+  const hasSpanishMention = hasEsFlag || /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b)\b/i.test(t);
+  const hasEngAndFre =
+    (hasGbFlag || /\b(english|\beng\b)\b/i.test(t)) && (hasFrFlag || /\b(french|\bfre\b|\bfra\b)\b/i.test(t));
+  const isNorthAmericanGroupOrNtsc = /\b(qxr|sampa|tigole|vyndros|taoe|utr|rzerox|afm72|edge2020|ntsc)\b/i.test(t);
+  const isNorthAmericanSpanishAudio =
+    !hasVerifiedCastellano &&
+    !hasEuropeanRegionBLang &&
+    !isMultiSubWithoutMultiAudio &&
+    !flagsAreSubtitlesOnly &&
+    !isVoseOnly &&
+    hasSpanishMention &&
+    (hasEngAndFre || isNorthAmericanGroupOrNtsc);
+
   const hasExplicitLatino =
     !isMultiSubWithoutMultiAudio &&
     (hasMxFlag ||
+      isNorthAmericanSpanishAudio ||
       /\b(latino|latam|es-la|es-419|spa-la|dual[\s._-]*lat|audio[\s._-]*latino|cinecalidad|pelisenhd|hackstore|megapeliculas\w*|somosmovies|yaske|dual[\s._-]*yg|dem3nt3|dmnt)\b/i.test(
         t
       ) ||
@@ -187,12 +216,12 @@ export function inspectReleaseLanguages(rawTitle = '') {
       /\.yg(?:\b|⭐|\s|$)/i.test(t));
 
   const hasBothSpaVariants =
-    hasExplicitLatino && (hasVerifiedCastellano || (/\bspa-la\b/i.test(t) && /\[spa\]/i.test(t)));
+    hasExplicitLatino && (hasExplicitCastellanoKeyword || (/\bspa-la\b/i.test(t) && /\[spa\]/i.test(t)));
 
   const hasExplicitCastellano =
-    hasVerifiedCastellano ||
     hasBothSpaVariants ||
-    /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(t) ||
+    (hasVerifiedCastellano && !hasExplicitLatino) ||
+    (!hasExplicitLatino && /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(t)) ||
     (hasEsFlag && !flagsAreSubtitlesOnly && !hasExplicitLatino) ||
     (!isVoseOnly &&
       !hasExplicitLatino &&
@@ -234,7 +263,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
     hasMultiSub &&
     (hasEsFlag ||
       isCrunchyrollImplicitSub ||
-      /\b(erai-raws|toonshub|judas|nandesuka|\bspa\b|\besp\b|spanish|castellano|espa[ñn]ol)\b/i.test(t));
+      /\[judas\]|\b(erai-raws|toonshub|nandesuka|\bspa\b|\besp\b|spanish|castellano|espa[ñn]ol)\b/i.test(t));
 
   const hasSpanishSub =
     hasMultiSub ||
@@ -256,7 +285,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
   const hasJapaneseAudio =
     !hasEngDubOnly &&
     (hasJpFlag ||
-      /\b(japanese|japon[eé]s|\bjpn\b|\bjap\b|erai-raws|subsplease|toonshub|judas|ember|feibanyama|nandesuka|gekijou?[\s-]*ban)\b/i.test(
+      /\[judas\]|\b(japanese|japon[eé]s|\bjpn\b|\bjap\b|erai-raws|subsplease|toonshub|ember|feibanyama|nandesuka|gekijou?[\s-]*ban)\b/i.test(
         t
       ) ||
       (!hasVerifiedCastellano && !hasExplicitLatino && /⚙️\s*nyaasi\b/i.test(t)));

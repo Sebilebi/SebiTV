@@ -21,7 +21,23 @@ import {
   cleanSearchQueryTitle,
 } from './scorer.js';
 import { getPreferences, summarizeProfileRule, inspectReleaseLanguages } from './preferences.js';
+import { mergeMagnetTrackers } from './indexers.js';
 import { SebiDatabase } from './db.js';
+
+function mergeCandidateDuplicate(kept, dup) {
+  if (!kept || !dup) return;
+  if (dup.magnet && kept.magnet && dup.magnet !== kept.magnet) {
+    kept.magnet = mergeMagnetTrackers(kept.magnet, dup.magnet);
+  } else if (!kept.magnet && dup.magnet) {
+    kept.magnet = dup.magnet;
+  }
+  if (!kept.torrentUrl && dup.torrentUrl) {
+    kept.torrentUrl = dup.torrentUrl;
+  }
+  if ((dup.seeders || 0) > (kept.seeders || 0)) {
+    kept.seeders = dup.seeders;
+  }
+}
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -819,31 +835,55 @@ export class SebiEngine {
     return idx >= 0 ? idx + 1 : null;
   }
 
-  async #enrichLiveUdpSeeders(merged, { zeroSeedImdbPool = [], scoreCtx = null } = {}) {
+  async #enrichLiveUdpSeeders(merged, { zeroSeedImdbPool = [], scoreCtx = null, isLupa = false } = {}) {
     if (typeof this.indexers?.scrapeUdpSeeders !== 'function') return merged;
 
-    // 1. Si hay candidatos con pocas semillas reportadas (<25), verificar semillas vivas reales por UDP (~400ms)
-    //    para priorizar los torrents realmente activos y evitar timeouts de 18s en magnets muertos.
+    // 1. Verificar semillas vivas reales por UDP (~400ms-1.8s) para priorizar torrents realmente activos
+    //    y evitar timeouts de metadatos en magnets muertos (tanto en descarga automática como en la Lupa 🔍).
     let hasAnyLive = false;
-    if (merged.length > 0 && ((merged[0]?.seeders || 0) < 25 || merged.length >= 2)) {
-      const topSlice = merged.slice(0, 20);
-      const hashes = topSlice.map((c) => c.infoHash).filter(Boolean);
-      const liveMap = await this.indexers.scrapeUdpSeeders(hashes, 2200).catch(() => new Map());
+    if (merged.length > 0 && (isLupa || (merged[0]?.seeders || 0) < 25 || merged.length >= 2)) {
+      let probePool = merged.slice(0, 20);
+      if (isLupa) {
+        const prioritized = [];
+        const seenH = new Set();
+        const addCand = (c) => {
+          const h = c?.infoHash ? c.infoHash.toLowerCase() : null;
+          if (!h || seenH.has(h)) return;
+          seenH.add(h);
+          prioritized.push(c);
+        };
+        for (const c of merged) {
+          if ((c.languageBadges || []).some((b) => b.includes('Castellano')) || c.resolution === '4K') {
+            addCand(c);
+          }
+          if (prioritized.length >= 25) break;
+        }
+        for (const c of merged) {
+          addCand(c);
+          if (prioritized.length >= 35) break;
+        }
+        probePool = prioritized;
+      }
+      const hashes = probePool.map((c) => c.infoHash).filter(Boolean);
+      const liveMap = await this.indexers.scrapeUdpSeeders(hashes, isLupa ? 1800 : 2200).catch(() => new Map());
       if (liveMap.size > 0) {
-        for (const c of topSlice) {
+        const boost = isLupa ? 180 : 260;
+        for (const c of probePool) {
           const live = c.infoHash ? liveMap.get(c.infoHash.toLowerCase()) : null;
           if (live && live.seeders > 0) {
             hasAnyLive = true;
             c.seeders = Math.max(c.seeders || 0, live.seeders);
             if (!c.liveVerifiedSeeds) {
               c.liveVerifiedSeeds = live.seeders;
-              c.score = (c.score || 0) + 260;
+              c.score = (c.score || 0) + boost;
             }
           }
         }
         if (hasAnyLive) merged.sort((a, b) => b.score - a.score);
       }
     }
+
+    if (isLupa) return merged;
 
     // 2. Rescate de títulos antiguos cuando Torrentio/Peerflix reportan 👤 0 desactualizado (o solo hay 1-3 seeds muertos):
     //    comprobar por UDP si alguna copia marcada con 0 semillas realmente tiene semillas vivas hoy.
@@ -1115,13 +1155,16 @@ export class SebiEngine {
       statsOut: statsNormal,
     });
 
-    // Deduplicar por infoHash o detailUrl o título
-    const seen = new Set();
+    // Deduplicar por infoHash o detailUrl o título conservando todos los trackers combinados (Torrentio + Peerflix)
+    const seen = new Map();
     let merged = [];
     for (const c of [...scoredImdb, ...scoredNormal].sort((a, b) => b.score - a.score)) {
       const key = c.infoHash || c.extId || c.title;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (seen.has(key)) {
+        mergeCandidateDuplicate(seen.get(key), c);
+        continue;
+      }
+      seen.set(key, c);
       merged.push(c);
     }
 
@@ -1146,6 +1189,8 @@ export class SebiEngine {
           preferences,
         },
       });
+    } else {
+      merged = await this.#enrichLiveUdpSeeders(merged, { isLupa: true });
     }
 
     logger.info(
@@ -1328,12 +1373,15 @@ export class SebiEngine {
       statsOut: statsMovie,
     });
 
-    const seen = new Set();
+    const seen = new Map();
     let merged = [];
     for (const c of [...scoredImdb, ...scoredNormal].sort((a, b) => b.score - a.score)) {
       const key = c.infoHash || c.extId || c.title;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (seen.has(key)) {
+        mergeCandidateDuplicate(seen.get(key), c);
+        continue;
+      }
+      seen.set(key, c);
       merged.push(c);
     }
 
@@ -1352,6 +1400,8 @@ export class SebiEngine {
           preferences,
         },
       });
+    } else {
+      merged = await this.#enrichLiveUdpSeeders(merged, { isLupa: true });
     }
 
     logger.info(
@@ -2005,7 +2055,7 @@ export class SebiEngine {
         });
 
         const hash = resolved.infoHash;
-        const files = await this.qbit.waitForFilesMetadata(hash, 18000);
+        const files = await this.qbit.waitForFilesMetadata(hash, 22000);
         const afterMetaMov = this.db.getCatalogItemById(item.id);
         if (!afterMetaMov || afterMetaMov.status === 'virtual' || afterMetaMov.status === 'paused') {
           await this.qbit.deleteTorrent(hash, true).catch(() => {});

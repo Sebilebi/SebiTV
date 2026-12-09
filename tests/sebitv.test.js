@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { extractInfoHashFromMagnet, parseExtSearchHtml, parseNyaaRssXml, parseTorrentioStreams } from '../src/indexers.js';
+import {
+  extractInfoHashFromMagnet,
+  mergeMagnetTrackers,
+  parseExtSearchHtml,
+  parseNyaaRssXml,
+  parseTorrentioStreams,
+} from '../src/indexers.js';
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
 import { inspectReleaseLanguages } from '../src/preferences.js';
 import {
@@ -4326,6 +4332,178 @@ test('v1.8.11: Detección y extracción de RAR4 disfrazado de .avi (caso Narnia 
     ];
     assert.equal(selectMovieFileFromTorrent(multiVolFiles), null);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.12: Bloqueo de Blu-rays Región A (QxR/SAMPA/NTSC "English French Spanish" = Latino), fusión de trackers al deduplicar y UDP scrape en Lupa (caso Acero puro)', async () => {
+  // 1. Real Steel [QxR] SAMPA "English French Spanish" (Región A Norteamérica) -> Latino, NUNCA Castellano
+  const qxrSampa = inspectReleaseLanguages(
+    'Torrentio 1080p — Real Steel (2011) Extras (1080p BluRay x265 HEVC 10bit EAC3 7.1 English French Spanish SAMPA) [QxR] | Real Steel (2011) (1080p BluRay x265 SAMPA).mkv | 👤 42 💾 6.99 GB ⚙️ 1337x | 🇬🇧 / 🇪🇸 / 🇫🇷'
+  );
+  assert.equal(qxrSampa.hasExplicitCastellano, false, 'QxR SAMPA English+French+Spanish no debe marcarse como Castellano');
+  assert.equal(qxrSampa.hasExplicitLatino, true, 'QxR SAMPA English+French+Spanish debe marcarse como Latino');
+  assert.ok(qxrSampa.badges.includes('🇲🇽 Latino'));
+  assert.ok(!qxrSampa.badges.includes('🇪🇸 Castellano'));
+
+  // 2. Otros discos Región A / NTSC (Eng+Fre+Spa sin idiomas europeos de Región B) -> Latino, no Castellano
+  const ntscDvd = inspectReleaseLanguages(
+    'Torrentio DVD — Scarface (1983) DVD-R NTSC WS -eng/spa/fre- [TwiztidxxNinja] | 👤 2 💾 4.37 GB ⚙️ ThePirateBay | 🇬🇧 / 🇪🇸 / 🇫🇷'
+  );
+  assert.equal(ntscDvd.hasExplicitCastellano, false);
+  assert.equal(ntscDvd.hasExplicitLatino, true);
+
+  // 3. Multi-Audio europeo Región B (con Ger/Ita/Por) y trackers españoles verificados -> siguen siendo Castellano
+  const euroMulti = inspectReleaseLanguages(
+    'Torrentio 1080p — Breaking.Bad.S02E05.1080p.BluRay.Eng.Fre.Ger.Ita.Por.Spa-SGF | 👤 18 💾 3.1 GB ⚙️ 1337x | Multi Audio / 🇬🇧 / 🇫🇷 / 🇩🇪 / 🇮🇹 / 🇵🇹 / 🇪🇸'
+  );
+  assert.equal(euroMulti.hasExplicitCastellano, true);
+  assert.equal(euroMulti.hasExplicitLatino, false);
+
+  const pelisPanda4k = inspectReleaseLanguages(
+    'Peerflix 4K — Acero puro [4K UHDreescalado][2160p][HDR10][DTS-HD 5.1 Castellano-DTS-HD 5.1-Ingles+Subs][ES-EN] | Acero puro 4Kreescalado2160.atomixhq.net.mkv | 🇪🇸 | 👤 5 💾 56.46 GB 🌐 PelisPanda'
+  );
+  assert.equal(pelisPanda4k.hasVerifiedCastellano, true);
+  assert.equal(pelisPanda4k.hasExplicitCastellano, true);
+  assert.equal(pelisPanda4k.resolution, '4K');
+
+  // 4. Rip Hollywood "- Judas" no debe etiquetarse como Japonés (solo "[Judas]" fansub anime)
+  const hollywoodJudas = inspectReleaseLanguages('Torrentio 1080p — Real Steel (2011) 1080p 5.1 BrRip x264 - Judas | 👤 168 💾 2.25 GB ⚙️ ThePirateBay');
+  assert.equal(hollywoodJudas.hasJapaneseAudio, false);
+  const animeJudas = inspectReleaseLanguages('[Judas] Suzume no Tojimari (Suzume) [1080p][Multi-Subs]');
+  assert.equal(animeJudas.hasJapaneseAudio, true);
+  assert.equal(animeJudas.hasVerifiedSpanishInMultiSub, true);
+
+  // 5. En búsqueda automática de Acero puro (Castellano + Mejor resolución 4K > 1080p):
+  //    QxR SAMPA queda descartado y ganan las versiones verificadas en Castellano real
+  const aceroPool = [
+    {
+      source: 'imdb:1337x',
+      matchedExactImdbEpisode: true,
+      infoHash: '556a260ed7e314609f4d6507051c254259977f84',
+      title:
+        'Torrentio 1080p — Real Steel (2011) Extras (1080p BluRay x265 HEVC 10bit EAC3 7.1 English French Spanish SAMPA) [QxR] | Real Steel (2011) (1080p BluRay x265 SAMPA).mkv | 👤 42 💾 6.99 GB ⚙️ 1337x | 🇬🇧 / 🇪🇸 / 🇫🇷',
+      seeders: 55,
+      sizeBytes: 6.99 * 1024 ** 3,
+    },
+    {
+      source: 'imdb:MejorTorrent',
+      matchedExactImdbEpisode: true,
+      infoHash: 'c2aabc32867b86629c277469b560e1e38455e585',
+      title:
+        'Torrentio 1080p — Acero Puro [MicroHD 1080p][DTS-MA 5.1-Castellano-AC3 5.1 Ingles+Subs][ES-EN] | 👤 1 💾 9.62 GB ⚙️ MejorTorrent | 🇬🇧 / 🇪🇸',
+      seeders: 1,
+      sizeBytes: 9.62 * 1024 ** 3,
+    },
+    {
+      source: 'peerflix:PelisPanda',
+      matchedExactImdbEpisode: true,
+      infoHash: '9e49c3b794167520e6ca41e9da06e0e1d48f743b',
+      title:
+        'Peerflix 4K — Acero puro [4K UHDreescalado][2160p][HDR10][DTS-HD 5.1 Castellano-DTS-HD 5.1-Ingles+Subs][ES-EN] | Acero puro 4Kreescalado2160.atomixhq.net.mkv | 🇪🇸 | 👤 8 💾 56.46 GB 🌐 PelisPanda',
+      seeders: 8,
+      sizeBytes: 56.46 * 1024 ** 3,
+    },
+    {
+      source: 'peerflix:GranTorrent',
+      matchedExactImdbEpisode: true,
+      infoHash: '726fbc9ca4e824d9c3b6aa781714d84d3eeeba2f',
+      title:
+        'Peerflix — Acero Puro [BluRay RIP][Spanish AC3 5.1][2012] | Acero Puro [BluRay RIP][Spanish AC3 5.1][2012][www.newpct.com].avi | 🇪🇸 | 👤 3 💾 2.12 GB 🌐 GranTorrent',
+      seeders: 3,
+      sizeBytes: 2.12 * 1024 ** 3,
+    },
+  ];
+  const aceroAuto = scoreAndFilterCandidates(aceroPool, {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: ['Acero puro', 'Real Steel'],
+    year: 2011,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', videoQuality: 'best' } },
+  });
+  assert.equal(aceroAuto.length, 3);
+  assert.ok(aceroAuto.every((c) => !/SAMPA|QxR/i.test(c.title)), 'QxR SAMPA no debe entrar en descarga Castellano');
+  assert.equal(aceroAuto[0].resolution, '4K', 'En modo best con 8 semillas, 4K Castellano supera al SD de 2.12 GB');
+
+  // 6. mergeMagnetTrackers combina trackers sin duplicar
+  const mA = 'magnet:?xt=urn:btih:c2aabc32867b86629c277469b560e1e38455e585&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337';
+  const mB =
+    'magnet:?xt=urn:btih:c2aabc32867b86629c277469b560e1e38455e585&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=udp%3A%2F%2Fopen.tracker.cl%3A1337';
+  const mergedMagnet = mergeMagnetTrackers(mA, mB);
+  assert.match(mergedMagnet, /open\.tracker\.cl/);
+  assert.equal((mergedMagnet.match(/opentrackr\.org/g) || []).length, 1);
+
+  // 7. searchMovieCandidates fusiona trackers al deduplicar Torrentio+Peerflix y aplica UDP scrape también en la Lupa (allLanguages: true)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-acero-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+  try {
+    const hashMicro = 'c2aabc32867b86629c277469b560e1e38455e585';
+    const hashDead = '9f076677936995746c9c9214ae702e517a6fe94e';
+    const mockIndexers = {
+      searchTorrentioByImdb: async () => [
+        {
+          source: 'imdb:MejorTorrent',
+          infoHash: hashMicro,
+          matchedExactImdbEpisode: true,
+          title: 'Torrentio 1080p — Acero Puro [MicroHD 1080p][Castellano] | 👤 1 💾 9.62 GB ⚙️ MejorTorrent | 🇪🇸',
+          seeders: 1,
+          sizeBytes: 9.62 * 1024 ** 3,
+          magnet: `magnet:?xt=urn:btih:${hashMicro}&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337`,
+        },
+      ],
+      searchPeerflixByImdb: async () => [
+        {
+          source: 'peerflix:Peerflix',
+          infoHash: hashMicro,
+          matchedExactImdbEpisode: true,
+          title: 'Peerflix 1080p — Acero Puro [MicroHD 1080p][Castellano] | 🇪🇸 | 👤 1 💾 9.62 GB 🌐 Peerflix',
+          seeders: 1,
+          sizeBytes: 9.62 * 1024 ** 3,
+          magnet: `magnet:?xt=urn:btih:${hashMicro}&tr=https%3A%2F%2Ftracker.aburaya.live%3A443%2Fannounce`,
+        },
+        {
+          source: 'peerflix:Zonapelis',
+          infoHash: hashDead,
+          matchedExactImdbEpisode: true,
+          title: 'Peerflix 1080p — Acero Puro (2011) BluRay 1080p Castellano 5.1 | 🇪🇸 | 👤 9 💾 5.50 GB 🌐 Zonapelis',
+          seeders: 9,
+          sizeBytes: 5.5 * 1024 ** 3,
+          magnet: `magnet:?xt=urn:btih:${hashDead}&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337`,
+        },
+      ],
+      searchExt: async () => [],
+      searchKnaben: async () => [],
+      searchApibay: async () => [],
+      searchProwlarr: async () => [],
+      scrapeUdpSeeders: async () => new Map([[hashMicro, { seeders: 2, leechers: 1 }]]),
+    };
+    const eng = new SebiEngine({
+      getConfig: () => ({ mediaRoot: tmpDir, downloadsRoot: tmpDir }),
+      db,
+      catalog: {},
+      indexers: mockIndexers,
+      qbit: {},
+      jellyfin: {},
+    });
+    const fakeMovie = {
+      id: 111,
+      tmdb_id: 39254,
+      imdb_id: 'tt0433035',
+      title: 'Acero puro',
+      original_title: 'Real Steel',
+      search_titles_json: JSON.stringify(['Acero puro', 'Real Steel']),
+      year: 2011,
+      is_anime: 0,
+      rejected_hashes_json: '[]',
+    };
+
+    const lupaList = await eng.searchMovieCandidates(fakeMovie, { allLanguages: true });
+    assert.equal(lupaList.length, 2);
+    assert.equal(lupaList[0].infoHash, hashMicro, 'El candidato vivo por UDP debe quedar por encima del torrent muerto Zonapelis en Lupa');
+    assert.equal(lupaList[0].liveVerifiedSeeds, 2);
+    assert.match(lupaList[0].magnet, /tracker\.aburaya\.live/, 'Debe conservar los trackers extra de Peerflix al deduplicar con Torrentio');
+  } finally {
+    db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

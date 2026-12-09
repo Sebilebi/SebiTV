@@ -72,6 +72,7 @@ const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
   'udp://open.stealth.si:80/announce',
   'udp://open.demonii.com:1337/announce',
+  'udp://open.tracker.cl:1337/announce',
   'udp://exodus.desync.com:6969/announce',
   'udp://explodie.org:6969/announce',
   'udp://tracker.torrent.eu.org:451/announce',
@@ -81,6 +82,7 @@ const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker-udp.gbitt.info:80/announce',
   'udp://tracker.bittor.pw:1337/announce',
   'udp://tracker.dler.org:6969/announce',
+  'udp://tracker.tryhackx.org:6969/announce',
   'http://nyaa.tracker.wf:7777/announce',
   'http://tracker.bt4g.com:2095/announce',
 ];
@@ -90,6 +92,7 @@ const UDP_SCRAPE_TRACKERS = [
   ['open.stealth.si', 80],
   ['tracker.torrent.eu.org', 451],
   ['open.demonii.com', 1337],
+  ['open.tracker.cl', 1337],
   ['tracker.qu.ax', 6969],
 ];
 
@@ -191,6 +194,25 @@ export function buildMagnetFromHash(infoHash, dn = '', extraTrackers = []) {
   const allTr = [...new Set([...extraTrackers, ...DEFAULT_PUBLIC_TRACKERS])];
   const trQuery = allTr.map((t) => `&tr=${encodeURIComponent(t)}`).join('');
   return `magnet:?xt=urn:btih:${hash}&dn=${encodeURIComponent(dn)}${trQuery}`;
+}
+
+export function mergeMagnetTrackers(baseMagnet = '', extraMagnet = '') {
+  if (!baseMagnet || !extraMagnet) return baseMagnet || extraMagnet || null;
+  const extract = (m) => {
+    const out = [];
+    for (const match of String(m).matchAll(/[?&]tr=([^&]+)/gi)) {
+      try {
+        out.push(decodeURIComponent(match[1]));
+      } catch {
+        // ignore malformed tracker param
+      }
+    }
+    return out;
+  };
+  const existing = new Set(extract(baseMagnet));
+  const toAdd = extract(extraMagnet).filter((tr) => tr && !existing.has(tr));
+  if (toAdd.length === 0) return baseMagnet;
+  return `${baseMagnet}${toAdd.map((t) => `&tr=${encodeURIComponent(t)}`).join('')}`;
 }
 
 /**

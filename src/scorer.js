@@ -967,7 +967,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       if (matchAudioPreferenceTier(langInfo, profile.audioPrimary, audioMatchCtx)) {
         audioTierScore = 650;
         if (profile.audioPrimary === 'es-ES' && langInfo.hasVerifiedCastellano) {
-          audioTierScore += 120;
+          audioTierScore += 180;
         }
         matchedAudioCode = profile.audioPrimary;
       } else if (matchAudioPreferenceTier(langInfo, profile.audioSecondary, audioMatchCtx)) {
@@ -1030,7 +1030,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     else if (/tokyotosho/i.test(String(cand.source || ''))) score -= 20;
     if (mediaType === 'tv' && seasonNumber === 0 && exactOvaMatch) score += 200;
 
-    const wants4k = !allLanguages && (prefQuality === 'best' || prefQuality === '4k');
+    const wants4k = prefQuality === 'best' || prefQuality === '4k';
     score += qualityPreferenceScore(langInfo.resolution, cand.seeders || 1, prefQuality, {
       allLanguages,
       sizeBytes: cand.sizeBytes || 0,
@@ -1052,7 +1052,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       const isRemux = /\b(bdremux|uhdremux|remux|fullbluray|bd50|bd25)\b/i.test(title);
       if (wants4k) {
         if (cand.sizeBytes > 42 * 1024 ** 3 || (/\b(fullbluray|bd50)\b/i.test(title) && cand.sizeBytes > 32 * 1024 ** 3)) {
-          score -= 340;
+          score -= 140;
         } else if (!isAnime && cand.sizeBytes >= 2 * 1024 ** 3 && cand.sizeBytes <= 28 * 1024 ** 3) {
           score += 65;
         }
