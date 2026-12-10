@@ -215,11 +215,15 @@ export class JellyfinClient {
       const qs = new URLSearchParams({
         Recursive: 'true',
         IncludeItemTypes: 'Movie,Episode,Series',
-        Fields: 'ProviderIds,Path,UserData',
+        Fields: 'ProviderIds,Path,UserData,RunTimeTicks',
       });
       const data = await this.#request(`/Users/${encodeURIComponent(rawUserId)}/Items?${qs.toString()}`);
       return (data?.Items || []).filter(
-        (it) => it.UserData?.Played || (it.UserData?.PlaybackPositionTicks || 0) > 0 || (it.UserData?.PlayCount || 0) > 0
+        (it) =>
+          it.UserData?.Played ||
+          (it.UserData?.PlaybackPositionTicks || 0) > 0 ||
+          (it.UserData?.PlayCount || 0) > 0 ||
+          Boolean(it.UserData?.LastPlayedDate)
       );
     } catch {
       return [];

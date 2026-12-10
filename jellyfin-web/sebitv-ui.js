@@ -12,13 +12,21 @@
 
   const state = {
     overlayOpen: false,
-    currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'logs' | 'settings'
+    currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'pair' | 'storage' | 'logs' | 'settings'
     detailKey: null, // { mediaType, tmdbId, selectedSeason }
     activeDownloadsCount: 0,
     isJellyfinAdmin: false,
     pollTimer: null,
     lastHash: '',
     dlNotice: null,
+    storageUi: {
+      selectedKey: null, // userId | '__orphans__' | '__active__'
+      libFilter: 'all', // 'all' | 'movies' | 'series' | 'anime'
+      sortBy: 'size_desc', // 'size_desc' | 'unwatched_oldest' | 'downloaded_desc' | 'downloaded_asc' | 'title_asc'
+      query: '',
+      expandedShows: new Set(),
+      report: null,
+    },
   };
 
   /* Diccionario de iconos vectoriales Material Design (estilo nativo Jellyfin, sin emojis) */
@@ -53,6 +61,11 @@
     open: 'M19 19H5V5h7V3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z',
     devices: 'M4 6h18V4H4c-1.1 0-2 .9-2 2v11H0v3h14v-3H4V6zm19 2h-6c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h6c.55 0 1-.45 1-1V9c0-.55-.45-1-1-1zm-1 9h-4v-7h4v7z',
     copy: 'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z',
+    user: 'M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z',
+    folder: 'M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z',
+    chevronDown: 'M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z',
+    chevronRight: 'M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
+    eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
   };
 
   function ico(name, extraCls = '') {
@@ -351,10 +364,22 @@
     if (!state.overlayOpen) return;
     const navWrap = document.querySelector('#sebitv-overlay .sebitv-nav-tabs');
     if (!navWrap) return;
+    const existingStorage = document.getElementById('sebitv-nav-storage');
     const existingLogs = document.getElementById('sebitv-nav-logs');
     const existingCfg = document.getElementById('sebitv-nav-cfg');
 
     if (state.isJellyfinAdmin === true) {
+      if (!existingStorage) {
+        const stBtn = document.createElement('button');
+        stBtn.className = 'sebitv-nav-tab';
+        stBtn.id = 'sebitv-nav-storage';
+        stBtn.setAttribute('data-nav', 'storage');
+        stBtn.setAttribute('title', 'Almacenamiento por usuario');
+        stBtn.innerHTML = `${ico('storage', 'sm')}<span>Almacenamiento</span>`;
+        stBtn.onclick = () => renderStorageInModal();
+        if (existingLogs) navWrap.insertBefore(stBtn, existingLogs);
+        else navWrap.appendChild(stBtn);
+      }
       if (!existingLogs) {
         const logsBtn = document.createElement('button');
         logsBtn.className = 'sebitv-nav-tab';
@@ -376,9 +401,11 @@
       }
       updateActiveNavTab(state.currentView);
     } else {
+      existingStorage?.remove();
       existingLogs?.remove();
       existingCfg?.remove();
-      if (state.currentView === 'logs' || state.currentView === 'settings') {
+      state.storageUi.report = null;
+      if (state.currentView === 'storage' || state.currentView === 'logs' || state.currentView === 'settings') {
         renderDiscoverInModal();
       }
     }
@@ -387,7 +414,7 @@
   async function openOverlay(view = 'discover', detailParams = null) {
     state.overlayOpen = true;
     await syncBrowserJellyfinToken();
-    if ((view === 'logs' || view === 'settings') && state.isJellyfinAdmin !== true) {
+    if ((view === 'storage' || view === 'logs' || view === 'settings') && state.isJellyfinAdmin !== true) {
       view = 'discover';
     }
     state.currentView = view;
@@ -418,6 +445,9 @@
             ${
               state.isJellyfinAdmin === true
                 ? `
+            <button class="sebitv-nav-tab" id="sebitv-nav-storage" data-nav="storage" title="Almacenamiento por usuario">
+              ${ico('storage', 'sm')}<span>Almacenamiento</span>
+            </button>
             <button class="sebitv-nav-tab" id="sebitv-nav-logs" data-nav="logs">
               ${ico('logs', 'sm')}<span>Logs</span>
             </button>
@@ -447,6 +477,8 @@
     document.getElementById('sebitv-nav-dl').onclick = () => renderDownloadsInModal();
     document.getElementById('sebitv-nav-prefs').onclick = () => renderPreferencesInModal();
     document.getElementById('sebitv-nav-pair').onclick = () => renderPairAppInModal();
+    const navStorage = document.getElementById('sebitv-nav-storage');
+    if (navStorage) navStorage.onclick = () => renderStorageInModal();
     const navLogs = document.getElementById('sebitv-nav-logs');
     if (navLogs) navLogs.onclick = () => renderLogsInModal();
     const navCfg = document.getElementById('sebitv-nav-cfg');
@@ -478,6 +510,7 @@
     } else if (view === 'downloads') await renderDownloadsInModal();
     else if (view === 'preferences') await renderPreferencesInModal();
     else if (view === 'pair') await renderPairAppInModal();
+    else if (view === 'storage') await renderStorageInModal();
     else if (view === 'logs') await renderLogsInModal();
     else if (view === 'settings') await renderSettingsInModal();
   }
@@ -2794,6 +2827,834 @@
     } catch (err) {
       body.innerHTML = `<p style="color:var(--sebi-red)">${esc(err.message)}</p>`;
     }
+  }
+
+  function formatStorageBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0 MB';
+    const gb = n / 1024 ** 3;
+    if (gb >= 100) return `${gb.toFixed(1)} GB`;
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = n / 1024 ** 2;
+    return mb >= 1 ? `${mb.toFixed(0)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+  }
+
+  function formatExactDateTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    const pad = (v) => String(v).padStart(2, '0');
+    return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(
+      d.getMinutes()
+    )}:${pad(d.getSeconds())}`;
+  }
+
+  function formatRelativeAgo(iso) {
+    if (!iso) return '';
+    const ms = Date.now() - Date.parse(iso);
+    if (!Number.isFinite(ms) || ms < 0) return '';
+    const mins = Math.floor(ms / 60000);
+    if (mins < 2) return 'hace un momento';
+    if (mins < 60) return `hace ${mins} min`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `hace ${hrs} h`;
+    const days = Math.floor(hrs / 24);
+    return days === 1 ? 'hace 1 día' : `hace ${days} días`;
+  }
+
+  function renderStorageWatchedCell(entry) {
+    if (entry.playingNow) {
+      return `
+        <div class="sebitv-st-date-main" style="color:var(--sebi-green);font-weight:600;">Viendo ahora</div>
+        <div class="sebitv-st-date-sub">${esc(formatExactDateTime(entry.lastPlayedAt))}</div>
+      `;
+    }
+    if (entry.lastPlayedAt) {
+      const statusBadge = entry.played
+        ? `<span class="sebitv-st-watch-tag is-watched">Visto</span>`
+        : entry.playedPct > 0
+          ? `<span class="sebitv-st-watch-tag is-progress">En curso ${entry.playedPct}%</span>`
+          : '';
+      const ago = formatRelativeAgo(entry.lastPlayedAt);
+      return `
+        <div class="sebitv-st-date-main">${esc(formatExactDateTime(entry.lastPlayedAt))}</div>
+        <div class="sebitv-st-date-sub">${statusBadge}${ago ? `<span>${esc(ago)}</span>` : ''}</div>
+      `;
+    }
+    if (entry.played) {
+      return `
+        <div class="sebitv-st-date-main">—</div>
+        <div class="sebitv-st-date-sub"><span class="sebitv-st-watch-tag is-watched">Visto</span></div>
+      `;
+    }
+    return `
+      <div class="sebitv-st-date-main is-unwatched">—</div>
+      <div class="sebitv-st-date-sub">Sin ver</div>
+    `;
+  }
+
+  async function renderStorageInModal({ reload = true } = {}) {
+    if (state.isJellyfinAdmin !== true) {
+      await renderDiscoverInModal();
+      return;
+    }
+    state.currentView = 'storage';
+    updateActiveNavTab('storage');
+    const body = document.getElementById('sebitv-modal-body');
+    if (!body) return;
+
+    if (reload || !state.storageUi.report) {
+      body.innerHTML = `<p style="color:var(--sebi-muted);display:flex;align-items:center;gap:8px;">${ico(
+        'spinner',
+        'sm sebitv-spin'
+      )}<span>Analizando disco, bibliotecas por usuario e historial de visualización...</span></p>`;
+      try {
+        state.storageUi.report = await api('/api/admin/storage');
+      } catch (err) {
+        body.innerHTML = `<p style="color:var(--sebi-red)">${esc(err.message)}</p>`;
+        return;
+      }
+    }
+
+    const report = state.storageUi.report;
+    const disk = report.disk;
+    const bd = report.breakdown || {};
+    const users = report.users || [];
+    const orphans = report.orphans || [];
+    const activeDownloads = report.activeDownloads || [];
+
+    // Mantener selección previa si sigue existiendo; si no, elegir el mayor consumidor
+    const validKeys = new Set(users.map((u) => u.userId));
+    if (orphans.length > 0) validKeys.add('__orphans__');
+    if (activeDownloads.length > 0) validKeys.add('__active__');
+    if (!state.storageUi.selectedKey || !validKeys.has(state.storageUi.selectedKey)) {
+      state.storageUi.selectedKey = users[0]?.userId || (orphans.length > 0 ? '__orphans__' : null);
+    }
+
+    const totalDiskBytes = disk?.totalBytes || 1;
+    const pctOf = (b) => Math.max(0, Math.min(100, (Number(b || 0) / totalDiskBytes) * 100));
+    const usedPct = disk?.usedPct ?? 0;
+    const usageTone = usedPct >= 85 ? 'is-danger' : usedPct >= 70 ? 'is-warn' : 'is-ok';
+
+    const maxUserBytes = Math.max(1, ...users.map((u) => u.totalBytes || 0));
+
+    const renderUserDetailHtml = () => {
+      if (state.storageUi.selectedKey === '__orphans__') {
+        if (orphans.length === 0) {
+          return `<div class="sebitv-st-empty">No hay archivos huérfanos ni residuos en disco.</div>`;
+        }
+        return `
+          <div class="sebitv-st-panel">
+            <div class="sebitv-st-panel-head">
+              <div>
+                <div class="sebitv-st-panel-title">${ico('warning', 'sm')}<span>Archivos sin usuario asignado y residuos</span></div>
+                <div class="sebitv-st-panel-sub">Ocupan <strong>${esc(formatStorageBytes(bd.orphansBytes))}</strong> en disco y ningún perfil activo los tiene enlazados.</div>
+              </div>
+            </div>
+            <div class="sebitv-st-list">
+              ${orphans
+                .map((o, idx) => {
+                  const canOpenCatalog = Boolean(o.tmdbId && o.mediaType);
+                  const catLabel =
+                    o.category === 'movies'
+                      ? 'Películas'
+                      : o.category === 'anime'
+                        ? 'Anime'
+                        : o.category === 'series'
+                          ? 'Series'
+                          : 'Descargas';
+                  return `
+                    <div class="sebitv-st-row">
+                      <div class="sebitv-st-row-main">
+                        ${
+                          o.posterUrl
+                            ? `<img class="sebitv-st-thumb" src="${esc(o.posterUrl)}" alt="">`
+                            : `<div class="sebitv-st-thumb sebitv-st-thumb-ph">${ico('folder', 'sm')}</div>`
+                        }
+                        <div class="sebitv-st-item-info">
+                          <div class="sebitv-st-item-title">
+                            ${
+                              canOpenCatalog
+                                ? `<button type="button" class="sebitv-st-title-link" data-st-open-type="${esc(
+                                    o.mediaType
+                                  )}" data-st-open-tmdb="${o.tmdbId}">${esc(o.title)}</button>`
+                                : `<span>${esc(o.title)}</span>`
+                            }
+                            ${o.year ? `<span class="sebitv-st-year">(${o.year})</span>` : ''}
+                          </div>
+                          <div class="sebitv-st-item-meta">
+                            <span class="sebitv-st-chip">${esc(catLabel)}</span>
+                            <span class="sebitv-st-chip is-warn">${esc(o.reason || 'Sin asignar')}</span>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="sebitv-st-col-size">${esc(formatStorageBytes(o.sizeBytes))}</div>
+                      <div class="sebitv-st-col-date">
+                        <div class="sebitv-st-date-label">Descargado</div>
+                        <div class="sebitv-st-date-main">${esc(formatExactDateTime(o.downloadedAt))}</div>
+                      </div>
+                      <div class="sebitv-st-col-date">
+                        <div class="sebitv-st-date-label">Última vez visto</div>
+                        <div class="sebitv-st-date-main is-unwatched">—</div>
+                      </div>
+                      <div class="sebitv-st-col-actions">
+                        ${
+                          canOpenCatalog
+                            ? `<button class="sebitv-pill-btn secondary" data-st-open-type="${esc(
+                                o.mediaType
+                              )}" data-st-open-tmdb="${o.tmdbId}" title="Abrir ficha en catálogo">${ico(
+                                'open',
+                                'sm'
+                              )}<span>Ficha</span></button>`
+                            : ''
+                        }
+                        <button class="sebitv-pill-btn danger" data-st-del-orphan="${idx}" title="Eliminar definitivamente del servidor">${ico(
+                          'trash',
+                          'sm'
+                        )}<span>Eliminar</span></button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+        `;
+      }
+
+      if (state.storageUi.selectedKey === '__active__') {
+        return `
+          <div class="sebitv-st-panel">
+            <div class="sebitv-st-panel-head">
+              <div>
+                <div class="sebitv-st-panel-title">${ico('download', 'sm')}<span>Descargas activas en curso</span></div>
+                <div class="sebitv-st-panel-sub">Espacio reservado actualmente en <code>/data/downloads</code>: <strong>${esc(
+                  formatStorageBytes(bd.downloadsBytes)
+                )}</strong></div>
+              </div>
+              <button class="sebitv-pill-btn secondary" id="sebitv-st-goto-dl">${ico('download', 'sm')}<span>Ir a Descargas</span></button>
+            </div>
+            <div class="sebitv-st-list">
+              ${
+                activeDownloads.length === 0
+                  ? `<div class="sebitv-st-empty">No hay descargas activas en este momento.</div>`
+                  : activeDownloads
+                      .map(
+                        (d) => `
+                  <div class="sebitv-st-row">
+                    <div class="sebitv-st-row-main">
+                      <div class="sebitv-st-thumb sebitv-st-thumb-ph">${ico('download', 'sm')}</div>
+                      <div class="sebitv-st-item-info">
+                        <div class="sebitv-st-item-title">${esc(d.title)}</div>
+                        <div class="sebitv-st-item-meta">
+                          <span class="sebitv-st-chip">${esc(d.statusMessage || d.status)}</span>
+                          ${
+                            (d.users || []).length > 0
+                              ? `<span class="sebitv-st-chip">Solicitado por: ${esc(d.users.join(', '))}</span>`
+                              : ''
+                          }
+                        </div>
+                      </div>
+                    </div>
+                    <div class="sebitv-st-col-size">${Math.round(d.progress || 0)}%</div>
+                    <div class="sebitv-st-col-actions">
+                      ${
+                        d.tmdbId
+                          ? `<button class="sebitv-pill-btn secondary" data-st-open-type="${
+                              d.kind === 'movie' ? 'movie' : 'tv'
+                            }" data-st-open-tmdb="${d.tmdbId}">${ico('open', 'sm')}<span>Ficha</span></button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                `
+                      )
+                      .join('')
+              }
+            </div>
+          </div>
+        `;
+      }
+
+      const selectedUser = users.find((u) => u.userId === state.storageUi.selectedKey);
+      if (!selectedUser) {
+        return `<div class="sebitv-st-empty">Selecciona un usuario para inspeccionar su biblioteca.</div>`;
+      }
+
+      const libFilter = state.storageUi.libFilter || 'all';
+      const sortBy = state.storageUi.sortBy || 'size_desc';
+      const q = (state.storageUi.query || '').trim().toLowerCase();
+
+      const sortEntries = (arr) => {
+        const list = [...arr];
+        if (sortBy === 'unwatched_oldest') {
+          return list.sort((a, b) => {
+            const aSeen = a.lastPlayedAt ? Date.parse(a.lastPlayedAt) : 0;
+            const bSeen = b.lastPlayedAt ? Date.parse(b.lastPlayedAt) : 0;
+            if (aSeen !== bSeen) return aSeen - bSeen; // 0 (sin ver) primero, luego los vistos hace más tiempo
+            return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+          });
+        }
+        if (sortBy === 'downloaded_desc') {
+          return list.sort((a, b) => (Date.parse(b.downloadedAt || 0) || 0) - (Date.parse(a.downloadedAt || 0) || 0));
+        }
+        if (sortBy === 'downloaded_asc') {
+          return list.sort((a, b) => (Date.parse(a.downloadedAt || 0) || 0) - (Date.parse(b.downloadedAt || 0) || 0));
+        }
+        if (sortBy === 'title_asc') {
+          return list.sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
+        }
+        return list.sort((a, b) => (b.sizeBytes || 0) - (a.sizeBytes || 0));
+      };
+
+      const filterByQuery = (arr) => {
+        if (!q) return arr;
+        return arr.filter((it) => {
+          const hay = `${it.title || ''} ${it.year || ''} ${(it.episodes || []).map((e) => e.title).join(' ')}`.toLowerCase();
+          return hay.includes(q);
+        });
+      };
+
+      const sections = [
+        {
+          key: 'movies',
+          label: 'Películas',
+          icon: 'movie',
+          lib: selectedUser.libraries.movies,
+          subCount: `${selectedUser.libraries.movies.count} ${selectedUser.libraries.movies.count === 1 ? 'película' : 'películas'}`,
+        },
+        {
+          key: 'series',
+          label: 'Series',
+          icon: 'tv',
+          lib: selectedUser.libraries.series,
+          subCount: `${selectedUser.libraries.series.count} ${selectedUser.libraries.series.count === 1 ? 'serie' : 'series'} · ${selectedUser.libraries.series.episodeCount} caps.`,
+        },
+        {
+          key: 'anime',
+          label: 'Anime',
+          icon: 'layers',
+          lib: selectedUser.libraries.anime,
+          subCount: `${selectedUser.libraries.anime.count} ${selectedUser.libraries.anime.count === 1 ? 'anime' : 'animes'} · ${selectedUser.libraries.anime.episodeCount} caps.`,
+        },
+      ].filter((s) => libFilter === 'all' || libFilter === s.key);
+
+      const renderMovieOrShowRow = (it) => {
+        const isShow = it.kind === 'series';
+        const showKey = `${selectedUser.userId}:${it.itemId}`;
+        const isExpanded = isShow && state.storageUi.expandedShows.has(showKey);
+        const sharedNames = (it.sharedWith || []).map((s) => s.name);
+        const isShared = sharedNames.length > 0;
+
+        return `
+          <div class="sebitv-st-item-block ${isExpanded ? 'is-expanded' : ''}">
+            <div class="sebitv-st-row">
+              <div class="sebitv-st-row-main">
+                ${
+                  it.posterUrl
+                    ? `<img class="sebitv-st-thumb" src="${esc(it.posterUrl)}" alt="" data-st-open-type="${esc(
+                        it.mediaType
+                      )}" data-st-open-tmdb="${it.tmdbId}" style="cursor:pointer;">`
+                    : `<div class="sebitv-st-thumb sebitv-st-thumb-ph">${ico(isShow ? 'tv' : 'movie', 'sm')}</div>`
+                }
+                <div class="sebitv-st-item-info">
+                  <div class="sebitv-st-item-title">
+                    <button type="button" class="sebitv-st-title-link" data-st-open-type="${esc(
+                      it.mediaType
+                    )}" data-st-open-tmdb="${it.tmdbId}">${esc(it.title)}</button>
+                    ${it.year ? `<span class="sebitv-st-year">(${it.year})</span>` : ''}
+                  </div>
+                  <div class="sebitv-st-item-meta">
+                    ${
+                      isShow
+                        ? `<button type="button" class="sebitv-st-expand-btn" data-st-toggle-show="${esc(showKey)}">${ico(
+                            isExpanded ? 'chevronDown' : 'chevronRight',
+                            'sm'
+                          )}<span>${it.episodeCount} ${it.episodeCount === 1 ? 'capítulo' : 'capítulos'}</span></button>`
+                        : ''
+                    }
+                    ${it.pinned ? `<span class="sebitv-st-chip is-accent">${ico('pin', 'sm')}<span>Fijado</span></span>` : ''}
+                    ${
+                      isShared
+                        ? `<span class="sebitv-st-chip is-shared" title="Compartido por hardlink sin duplicar espacio físico">Compartido con ${esc(
+                            sharedNames.join(', ')
+                          )}</span>`
+                        : `<span class="sebitv-st-chip">Exclusivo de ${esc(selectedUser.name)}</span>`
+                    }
+                  </div>
+                </div>
+              </div>
+
+              <div class="sebitv-st-col-size">
+                <div>${esc(formatStorageBytes(it.sizeBytes))}</div>
+                ${
+                  isShared && it.exclusiveBytes > 0
+                    ? `<div class="sebitv-st-date-sub">${esc(formatStorageBytes(it.exclusiveBytes))} propios</div>`
+                    : ''
+                }
+              </div>
+
+              <div class="sebitv-st-col-date">
+                <div class="sebitv-st-date-label">Descargado</div>
+                <div class="sebitv-st-date-main">${esc(formatExactDateTime(it.downloadedAt))}</div>
+                <div class="sebitv-st-date-sub">${esc(formatRelativeAgo(it.downloadedAt))}</div>
+              </div>
+
+              <div class="sebitv-st-col-date">
+                <div class="sebitv-st-date-label">Última vez visto</div>
+                ${renderStorageWatchedCell(it)}
+              </div>
+
+              <div class="sebitv-st-col-actions">
+                <button class="sebitv-pill-btn secondary" data-st-open-type="${esc(
+                  it.mediaType
+                )}" data-st-open-tmdb="${it.tmdbId}" title="Abrir ficha en el catálogo para gestionar o editar">${ico(
+                  'open',
+                  'sm'
+                )}<span>Ficha</span></button>
+                ${
+                  isShared
+                    ? `
+                  <button class="sebitv-pill-btn secondary" data-st-del-kind="${esc(it.kind)}" data-st-del-id="${
+                        it.itemId
+                      }" data-st-del-scope="user" data-st-del-user="${esc(selectedUser.userId)}" data-st-del-label="${esc(
+                        it.title
+                      )}" title="Quitar solo de la biblioteca de ${esc(selectedUser.name)} (mantiene el archivo para los demás)">
+                    ${ico('close', 'sm')}<span>Quitar</span>
+                  </button>
+                  <button class="sebitv-pill-btn danger" data-st-del-kind="${esc(it.kind)}" data-st-del-id="${
+                        it.itemId
+                      }" data-st-del-scope="server" data-st-del-user="${esc(selectedUser.userId)}" data-st-del-label="${esc(
+                        it.title
+                      )}" data-st-del-size="${esc(formatStorageBytes(it.sizeBytes))}" title="Eliminar del servidor para todos los usuarios y liberar ${esc(
+                        formatStorageBytes(it.sizeBytes)
+                      )}">
+                    ${ico('trash', 'sm')}<span>Servidor</span>
+                  </button>
+                `
+                    : `
+                  <button class="sebitv-pill-btn danger" data-st-del-kind="${esc(it.kind)}" data-st-del-id="${
+                        it.itemId
+                      }" data-st-del-scope="server" data-st-del-user="${esc(selectedUser.userId)}" data-st-del-label="${esc(
+                        it.title
+                      )}" data-st-del-size="${esc(formatStorageBytes(it.sizeBytes))}" title="Eliminar definitivamente del servidor y liberar ${esc(
+                        formatStorageBytes(it.sizeBytes)
+                      )}">
+                    ${ico('trash', 'sm')}<span>Eliminar</span>
+                  </button>
+                `
+                }
+              </div>
+            </div>
+            ${
+              isExpanded
+                ? `
+              <div class="sebitv-st-ep-list">
+                ${(it.episodes || [])
+                  .map((ep) => {
+                    const epCode = `S${String(ep.seasonNumber).padStart(2, '0')}E${String(ep.episodeNumber).padStart(2, '0')}`;
+                    const epShared = (ep.sharedWith || []).length > 0;
+                    return `
+                      <div class="sebitv-st-ep-row">
+                        <div class="sebitv-st-ep-title">
+                          <span class="sebitv-st-ep-code">${esc(epCode)}</span>
+                          <span>${esc(ep.title || epCode)}</span>
+                          ${ep.pinned ? `<span class="sebitv-st-chip is-accent">${ico('pin', 'sm')}</span>` : ''}
+                          ${
+                            epShared
+                              ? `<span class="sebitv-st-chip is-shared">Compartido (${esc(
+                                  ep.sharedWith.map((s) => s.name).join(', ')
+                                )})</span>`
+                              : ''
+                          }
+                        </div>
+                        <div class="sebitv-st-ep-size">${esc(formatStorageBytes(ep.sizeBytes))}</div>
+                        <div class="sebitv-st-ep-date">
+                          <span class="sebitv-st-date-label">Descargado:</span>
+                          <span>${esc(formatExactDateTime(ep.downloadedAt))}</span>
+                        </div>
+                        <div class="sebitv-st-ep-date">
+                          <span class="sebitv-st-date-label">Visto:</span>
+                          <span>${
+                            ep.playingNow
+                              ? '<strong style="color:var(--sebi-green);">Viendo ahora</strong>'
+                              : ep.lastPlayedAt
+                                ? esc(formatExactDateTime(ep.lastPlayedAt))
+                                : '—'
+                          }</span>
+                        </div>
+                        <div class="sebitv-st-ep-actions">
+                          ${
+                            epShared
+                              ? `<button class="sebitv-pill-btn secondary" style="height:28px;padding:0 10px;font-size:12px;" data-st-del-kind="episode" data-st-del-id="${
+                                  ep.episodeId
+                                }" data-st-del-scope="user" data-st-del-user="${esc(
+                                  selectedUser.userId
+                                )}" data-st-del-label="${esc(`${it.title} ${epCode}`)}">Quitar</button>`
+                              : ''
+                          }
+                          <button class="sebitv-pill-btn danger" style="height:28px;padding:0 10px;font-size:12px;" data-st-del-kind="episode" data-st-del-id="${
+                            ep.episodeId
+                          }" data-st-del-scope="server" data-st-del-user="${esc(
+                            selectedUser.userId
+                          )}" data-st-del-label="${esc(`${it.title} ${epCode}`)}" data-st-del-size="${esc(
+                            formatStorageBytes(ep.sizeBytes)
+                          )}" title="Eliminar capítulo del servidor">${ico('trash', 'sm')}</button>
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            `
+                : ''
+            }
+          </div>
+        `;
+      };
+
+      const sectionsHtml = sections
+        .map((sec) => {
+          const filtered = sortEntries(filterByQuery(sec.lib.items || []));
+          if (libFilter === 'all' && q && filtered.length === 0) return '';
+          return `
+            <div class="sebitv-st-lib-section">
+              <div class="sebitv-st-lib-head">
+                <div class="sebitv-st-lib-title">
+                  ${ico(sec.icon, 'sm')}
+                  <span>${esc(sec.label)} de ${esc(selectedUser.name)}</span>
+                  <span class="sebitv-st-lib-count">${esc(sec.subCount)}</span>
+                </div>
+                <div class="sebitv-st-lib-size">${esc(formatStorageBytes(sec.lib.totalBytes))}</div>
+              </div>
+              ${
+                filtered.length === 0
+                  ? `<div class="sebitv-st-empty-mini">Sin contenido descargado en ${esc(sec.label)}${q ? ' con este filtro' : ''}.</div>`
+                  : `<div class="sebitv-st-list">${filtered.map(renderMovieOrShowRow).join('')}</div>`
+              }
+            </div>
+          `;
+        })
+        .join('');
+
+      return `
+        <div class="sebitv-st-panel">
+          <div class="sebitv-st-panel-head">
+            <div>
+              <div class="sebitv-st-panel-title">
+                ${ico('user', 'sm')}
+                <span>Biblioteca de ${esc(selectedUser.name)}</span>
+                ${selectedUser.isAdmin ? `<span class="sebitv-st-chip is-accent">Admin</span>` : ''}
+              </div>
+              <div class="sebitv-st-panel-sub">
+                Total biblioteca: <strong>${esc(formatStorageBytes(selectedUser.totalBytes))}</strong>
+                · Exclusivo propio: <strong>${esc(formatStorageBytes(selectedUser.exclusiveBytes))}</strong>
+                ${
+                  selectedUser.sharedBytes > 0
+                    ? `· Compartido por hardlink: <strong>${esc(formatStorageBytes(selectedUser.sharedBytes))}</strong>`
+                    : ''
+                }
+              </div>
+            </div>
+            <div class="sebitv-st-toolbar">
+              <select class="sebitv-st-select" id="sebitv-st-sort">
+                <option value="size_desc" ${sortBy === 'size_desc' ? 'selected' : ''}>Mayor tamaño</option>
+                <option value="unwatched_oldest" ${sortBy === 'unwatched_oldest' ? 'selected' : ''}>Sin ver / Más antiguo sin ver</option>
+                <option value="downloaded_desc" ${sortBy === 'downloaded_desc' ? 'selected' : ''}>Descargado más reciente</option>
+                <option value="downloaded_asc" ${sortBy === 'downloaded_asc' ? 'selected' : ''}>Descargado más antiguo</option>
+                <option value="title_asc" ${sortBy === 'title_asc' ? 'selected' : ''}>Nombre (A-Z)</option>
+              </select>
+              <input type="search" class="sebitv-st-search" id="sebitv-st-query" value="${esc(
+                state.storageUi.query || ''
+              )}" placeholder="Filtrar biblioteca...">
+            </div>
+          </div>
+
+          <div class="sebitv-st-lib-tabs">
+            <button type="button" class="sebitv-filter-chip ${libFilter === 'all' ? 'active' : ''}" data-st-lib="all">
+              <span>Todas</span>
+              <span class="sebitv-chip-num">${esc(formatStorageBytes(selectedUser.totalBytes))}</span>
+            </button>
+            <button type="button" class="sebitv-filter-chip ${libFilter === 'movies' ? 'active' : ''}" data-st-lib="movies">
+              ${ico('movie', 'sm')}<span>Películas</span>
+              <span class="sebitv-chip-num">${esc(formatStorageBytes(selectedUser.libraries.movies.totalBytes))} · ${
+                selectedUser.libraries.movies.count
+              }</span>
+            </button>
+            <button type="button" class="sebitv-filter-chip ${libFilter === 'series' ? 'active' : ''}" data-st-lib="series">
+              ${ico('tv', 'sm')}<span>Series</span>
+              <span class="sebitv-chip-num">${esc(formatStorageBytes(selectedUser.libraries.series.totalBytes))} · ${
+                selectedUser.libraries.series.count
+              }</span>
+            </button>
+            <button type="button" class="sebitv-filter-chip ${libFilter === 'anime' ? 'active' : ''}" data-st-lib="anime">
+              ${ico('layers', 'sm')}<span>Anime</span>
+              <span class="sebitv-chip-num">${esc(formatStorageBytes(selectedUser.libraries.anime.totalBytes))} · ${
+                selectedUser.libraries.anime.count
+              }</span>
+            </button>
+          </div>
+
+          ${sectionsHtml || `<div class="sebitv-st-empty">Ningún título coincide con "${esc(state.storageUi.query)}".</div>`}
+        </div>
+      `;
+    };
+
+    body.innerHTML = `
+      <div class="sebitv-st-top-bar">
+        <div>
+          <div class="sebitv-section-title" style="margin:0;">${ico('storage')}<span>Almacenamiento del Servidor</span></div>
+          <div style="font-size:12px;color:var(--sebi-muted);margin-top:3px;">
+            Vista exclusiva de administrador · Actualizado ${esc(formatExactDateTime(report.generatedAt))}
+          </div>
+        </div>
+        <button class="sebitv-pill-btn secondary" id="sebitv-st-refresh">${ico('refresh', 'sm')}<span>Actualizar</span></button>
+      </div>
+
+      ${
+        disk
+          ? `
+        <div class="sebitv-st-disk-card">
+          <div class="sebitv-st-disk-nums">
+            <div>
+              <div class="sebitv-st-disk-big ${usageTone}">${disk.freeGb} GB libres</div>
+              <div class="sebitv-st-disk-sub">Usados <strong>${disk.usedGb} GB</strong> de <strong>${disk.totalGb} GB</strong> totales (${usedPct}%)</div>
+            </div>
+            <div class="sebitv-st-disk-pills">
+              <span class="sebitv-st-legend"><span class="sebitv-st-swatch sw-movies"></span>Películas: <strong>${esc(
+                formatStorageBytes(bd.moviesBytes)
+              )}</strong></span>
+              <span class="sebitv-st-legend"><span class="sebitv-st-swatch sw-series"></span>Series: <strong>${esc(
+                formatStorageBytes(bd.seriesBytes)
+              )}</strong></span>
+              <span class="sebitv-st-legend"><span class="sebitv-st-swatch sw-anime"></span>Anime: <strong>${esc(
+                formatStorageBytes(bd.animeBytes)
+              )}</strong></span>
+              <span class="sebitv-st-legend"><span class="sebitv-st-swatch sw-dl"></span>Descargas: <strong>${esc(
+                formatStorageBytes(bd.downloadsBytes)
+              )}</strong></span>
+              <span class="sebitv-st-legend"><span class="sebitv-st-swatch sw-sys"></span>Sistema y Docker: <strong>${esc(
+                formatStorageBytes(bd.systemBytes)
+              )}</strong></span>
+            </div>
+          </div>
+          <div class="sebitv-st-bar">
+            <div class="sebitv-st-bar-seg sw-movies" style="width:${pctOf(bd.moviesBytes).toFixed(2)}%" title="Películas: ${esc(
+              formatStorageBytes(bd.moviesBytes)
+            )}"></div>
+            <div class="sebitv-st-bar-seg sw-series" style="width:${pctOf(bd.seriesBytes).toFixed(2)}%" title="Series: ${esc(
+              formatStorageBytes(bd.seriesBytes)
+            )}"></div>
+            <div class="sebitv-st-bar-seg sw-anime" style="width:${pctOf(bd.animeBytes).toFixed(2)}%" title="Anime: ${esc(
+              formatStorageBytes(bd.animeBytes)
+            )}"></div>
+            <div class="sebitv-st-bar-seg sw-dl" style="width:${pctOf(bd.downloadsBytes).toFixed(2)}%" title="Descargas en curso: ${esc(
+              formatStorageBytes(bd.downloadsBytes)
+            )}"></div>
+            <div class="sebitv-st-bar-seg sw-sys" style="width:${pctOf(bd.systemBytes).toFixed(2)}%" title="SO, Docker, Jellyfin y Tracearr: ${esc(
+              formatStorageBytes(bd.systemBytes)
+            )}"></div>
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      <div class="sebitv-section-title" style="margin:18px 0 10px;font-size:15px;">${ico(
+        'user',
+        'sm'
+      )}<span>Uso por Usuario</span></div>
+      <div class="sebitv-st-users-grid">
+        ${users
+          .map((u) => {
+            const active = state.storageUi.selectedKey === u.userId;
+            const barPct = Math.round(((u.totalBytes || 0) / maxUserBytes) * 100);
+            return `
+              <button type="button" class="sebitv-st-user-card ${active ? 'active' : ''}" data-st-user="${esc(u.userId)}">
+                <div class="sebitv-st-user-head">
+                  <span class="sebitv-st-user-name">${esc(u.name)}${
+                    u.isAdmin ? ` <span class="sebitv-st-chip is-accent">Admin</span>` : ''
+                  }</span>
+                  <span class="sebitv-st-user-size">${esc(formatStorageBytes(u.totalBytes))}</span>
+                </div>
+                <div class="sebitv-st-user-bar"><div style="width:${barPct}%"></div></div>
+                <div class="sebitv-st-user-libs">
+                  <span>Pelis: <strong>${esc(formatStorageBytes(u.libraries.movies.totalBytes))}</strong> (${u.counts.movies})</span>
+                  <span>Series: <strong>${esc(formatStorageBytes(u.libraries.series.totalBytes))}</strong> (${u.counts.series})</span>
+                  <span>Anime: <strong>${esc(formatStorageBytes(u.libraries.anime.totalBytes))}</strong> (${u.counts.anime})</span>
+                </div>
+                ${
+                  u.sharedBytes > 0
+                    ? `<div class="sebitv-st-user-share">Propios: ${esc(formatStorageBytes(u.exclusiveBytes))} · Compartidos: ${esc(
+                        formatStorageBytes(u.sharedBytes)
+                      )}</div>`
+                    : ''
+                }
+              </button>
+            `;
+          })
+          .join('')}
+        ${
+          orphans.length > 0
+            ? `
+          <button type="button" class="sebitv-st-user-card is-orphan ${
+            state.storageUi.selectedKey === '__orphans__' ? 'active' : ''
+          }" data-st-user="__orphans__">
+            <div class="sebitv-st-user-head">
+              <span class="sebitv-st-user-name">${ico('warning', 'sm')}<span>Sin usuario / Huérfanos</span></span>
+              <span class="sebitv-st-user-size">${esc(formatStorageBytes(bd.orphansBytes))}</span>
+            </div>
+            <div class="sebitv-st-user-libs">
+              <span>${orphans.length} ${orphans.length === 1 ? 'archivo recuperable' : 'archivos recuperables'}</span>
+            </div>
+          </button>
+        `
+            : ''
+        }
+        ${
+          activeDownloads.length > 0
+            ? `
+          <button type="button" class="sebitv-st-user-card is-active-dl ${
+            state.storageUi.selectedKey === '__active__' ? 'active' : ''
+          }" data-st-user="__active__">
+            <div class="sebitv-st-user-head">
+              <span class="sebitv-st-user-name">${ico('download', 'sm')}<span>Descargas en curso</span></span>
+              <span class="sebitv-st-user-size">${esc(formatStorageBytes(bd.downloadsBytes))}</span>
+            </div>
+            <div class="sebitv-st-user-libs">
+              <span>${activeDownloads.length} ${activeDownloads.length === 1 ? 'descarga activa' : 'descargas activas'}</span>
+            </div>
+          </button>
+        `
+            : ''
+        }
+      </div>
+
+      ${renderUserDetailHtml()}
+    `;
+
+    const refreshBtn = document.getElementById('sebitv-st-refresh');
+    if (refreshBtn) refreshBtn.onclick = () => renderStorageInModal({ reload: true });
+
+    body.querySelectorAll('[data-st-user]').forEach((btn) => {
+      btn.onclick = () => {
+        state.storageUi.selectedKey = btn.getAttribute('data-st-user');
+        state.storageUi.libFilter = 'all';
+        state.storageUi.query = '';
+        renderStorageInModal({ reload: false });
+      };
+    });
+
+    body.querySelectorAll('[data-st-lib]').forEach((btn) => {
+      btn.onclick = () => {
+        state.storageUi.libFilter = btn.getAttribute('data-st-lib');
+        renderStorageInModal({ reload: false });
+      };
+    });
+
+    const sortSel = document.getElementById('sebitv-st-sort');
+    if (sortSel) {
+      sortSel.onchange = () => {
+        state.storageUi.sortBy = sortSel.value;
+        renderStorageInModal({ reload: false });
+      };
+    }
+
+    const qInput = document.getElementById('sebitv-st-query');
+    if (qInput) {
+      qInput.oninput = () => {
+        const pos = qInput.selectionStart;
+        state.storageUi.query = qInput.value;
+        renderStorageInModal({ reload: false }).then(() => {
+          const next = document.getElementById('sebitv-st-query');
+          if (next) {
+            next.focus();
+            if (typeof pos === 'number') next.setSelectionRange(pos, pos);
+          }
+        });
+      };
+    }
+
+    const gotoDl = document.getElementById('sebitv-st-goto-dl');
+    if (gotoDl) gotoDl.onclick = () => renderDownloadsInModal();
+
+    body.querySelectorAll('[data-st-toggle-show]').forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.getAttribute('data-st-toggle-show');
+        if (state.storageUi.expandedShows.has(k)) state.storageUi.expandedShows.delete(k);
+        else state.storageUi.expandedShows.add(k);
+        renderStorageInModal({ reload: false });
+      };
+    });
+
+    body.querySelectorAll('[data-st-open-tmdb]').forEach((el) => {
+      el.onclick = () => {
+        const mediaType = el.getAttribute('data-st-open-type');
+        const tmdbId = Number(el.getAttribute('data-st-open-tmdb'));
+        if (!mediaType || !tmdbId) return;
+        state.detailKey = { mediaType, tmdbId, selectedSeason: null };
+        renderItemDetailInModal(mediaType, tmdbId, null);
+      };
+    });
+
+    body.querySelectorAll('[data-st-del-kind]').forEach((btn) => {
+      btn.onclick = async () => {
+        const kind = btn.getAttribute('data-st-del-kind');
+        const id = Number(btn.getAttribute('data-st-del-id'));
+        const scope = btn.getAttribute('data-st-del-scope') || 'server';
+        const targetUserId = btn.getAttribute('data-st-del-user') || '';
+        const label = btn.getAttribute('data-st-del-label') || 'este contenido';
+        const sizeHint = btn.getAttribute('data-st-del-size') || '';
+        const msg =
+          scope === 'user'
+            ? `¿Quitar "${label}" únicamente de la biblioteca de este usuario? (Si nadie más lo tiene, se borrará también del disco).`
+            : `¿Eliminar "${label}" definitivamente del servidor${sizeHint ? ` (${sizeHint})` : ''}? Se quitará de todos los perfiles que lo tengan.`;
+        if (!window.confirm(msg)) return;
+
+        btn.disabled = true;
+        btn.innerHTML = `${ico('spinner', 'sm sebitv-spin')}`;
+        try {
+          const payload = { kind, scope, targetUserId };
+          if (kind === 'episode') payload.episodeId = id;
+          else payload.itemId = id;
+          await api('/api/admin/storage/delete', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          await renderStorageInModal({ reload: true });
+        } catch (err) {
+          window.alert(err.message || 'No se pudo eliminar el contenido.');
+          await renderStorageInModal({ reload: true });
+        }
+      };
+    });
+
+    body.querySelectorAll('[data-st-del-orphan]').forEach((btn) => {
+      btn.onclick = async () => {
+        const idx = Number(btn.getAttribute('data-st-del-orphan'));
+        const o = orphans[idx];
+        if (!o) return;
+        const msg = `¿Eliminar "${o.title}" (${formatStorageBytes(o.sizeBytes)}) definitivamente del disco?`;
+        if (!window.confirm(msg)) return;
+        btn.disabled = true;
+        btn.innerHTML = `${ico('spinner', 'sm sebitv-spin')}`;
+        try {
+          let payload;
+          if (o.kind === 'movie') payload = { kind: 'movie', itemId: o.itemId, scope: 'server' };
+          else if (o.kind === 'episode') payload = { kind: 'episode', episodeId: o.episodeId, scope: 'server' };
+          else if (o.kind === 'orphan_download') payload = { kind: 'orphan_download', entryName: o.entryName };
+          else payload = { kind: 'orphan_pool', category: o.category, folderName: o.folderName };
+          await api('/api/admin/storage/delete', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          await renderStorageInModal({ reload: true });
+        } catch (err) {
+          window.alert(err.message || 'No se pudo eliminar el archivo.');
+          await renderStorageInModal({ reload: true });
+        }
+      };
+    });
   }
 
   /* =========================================================================

@@ -361,6 +361,74 @@ export function createSebiApp() {
         return;
       }
 
+      // 2a. Panel de Almacenamiento por Usuario y Biblioteca (exclusivo para administradores de Jellyfin)
+      if (req.method === 'GET' && pathname === '/api/admin/storage') {
+        if (!(await ensureAdminRequest(req, res, url))) return;
+        const report = await engine.getAdminStorageReport();
+        sendJson(res, 200, { ok: true, ...report });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/admin/storage/delete') {
+        const body = await readJsonBody(req);
+        if (!(await ensureAdminRequest(req, res, url, body))) return;
+        const auth = await resolveCallerAuth(req, url, body);
+        const kind = String(body.kind || '').trim();
+        const scope = body.scope === 'user' ? 'user' : 'server';
+        const targetUid = body.targetUserId ? SebiDatabase.normalizeUserId(body.targetUserId) : 'default';
+        const forceServerDelete = scope === 'server';
+
+        let result = null;
+        if (kind === 'movie') {
+          if (!body.itemId) {
+            sendJson(res, 400, { error: 'Falta itemId de la película.' });
+            return;
+          }
+          result = await engine.deleteMovieMedia(Number(body.itemId), {
+            userId: forceServerDelete ? auth.userId : targetUid,
+            forceServerDelete,
+          });
+        } else if (kind === 'episode') {
+          if (!body.episodeId) {
+            sendJson(res, 400, { error: 'Falta episodeId del episodio.' });
+            return;
+          }
+          result = await engine.deleteEpisodeMedia(Number(body.episodeId), {
+            userId: forceServerDelete ? auth.userId : targetUid,
+            forceServerDelete,
+          });
+        } else if (kind === 'series') {
+          if (!body.itemId) {
+            sendJson(res, 400, { error: 'Falta itemId de la serie/anime.' });
+            return;
+          }
+          result = await engine.deleteSeriesMedia(Number(body.itemId), {
+            userId: forceServerDelete ? auth.userId : targetUid,
+            forceServerDelete,
+          });
+        } else if (kind === 'orphan_download') {
+          result = await engine.deleteOrphanDownload(body.entryName);
+        } else if (kind === 'orphan_pool') {
+          result = await engine.deleteOrphanPoolFolder(body.category, body.folderName);
+        } else {
+          sendJson(res, 400, { error: `Tipo de borrado no soportado: ${kind}` });
+          return;
+        }
+
+        logger.user('admin.storage.delete', `Admin eliminó elemento de almacenamiento (${kind} · ${scope})`, {
+          kind,
+          scope,
+          targetUserId: targetUid,
+          itemId: body.itemId ?? null,
+          episodeId: body.episodeId ?? null,
+          entryName: body.entryName ?? null,
+          folderName: body.folderName ?? null,
+          byAdmin: auth.userId,
+        });
+        sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
       // 2b. Perfiles de Preferencias de Idioma y Subtítulos por Usuario (Anime vs Series/Películas)
       if (req.method === 'GET' && pathname === '/api/preferences') {
         const callerUid = await resolveCallerUserId(req, url);

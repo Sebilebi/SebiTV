@@ -4666,3 +4666,357 @@ test('v1.8.13: sanea DeviceProfile de Jellyfin for Android en PlaybackInfo para 
     await new Promise((r) => upstreamSrv.close(r));
   }
 });
+
+test('v1.8.14: Panel Almacenamiento exclusivo para administradores con desglose por usuario, 3 bibliotecas, fecha exacta de descarga, última visualización y borrado por usuario/servidor', async () => {
+  const httpMod = await import('node:http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-admin-storage-test-'));
+  const prevDataDir = process.env.DATA_DIR;
+  const prevMediaRoot = process.env.MEDIA_ROOT;
+  const prevDlRoot = process.env.DOWNLOADS_ROOT;
+  const prevJfUrl = process.env.JELLYFIN_URL;
+
+  const adminRawId = '11111111-2222-3333-4444-555555555555';
+  const adminUid = '11111111222233334444555555555555';
+  const evaRawId = 'eeeeeeee-1111-2222-3333-444444444444';
+  const evaUid = 'eeeeeeee111122223333444444444444';
+
+  const extractTok = (req) => {
+    const auth = String(req.headers.authorization || '');
+    const m = auth.match(/Token="([^"]+)"/i);
+    return m ? m[1] : String(req.headers['x-emby-token'] || '');
+  };
+
+  const mockJf = httpMod.createServer((req, res) => {
+    const tok = extractTok(req);
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/System/Info/Public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: 'srv-1', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (u.pathname === '/Users/Me') {
+      if (tok === 'tok-admin') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: adminRawId, Name: 'Sebilebi', Policy: { IsAdministrator: true } }));
+        return;
+      }
+      if (tok === 'tok-eva') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: evaRawId, Name: 'Eva', Policy: { IsAdministrator: false } }));
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (u.pathname === '/Users') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          { Id: adminRawId, Name: 'Sebilebi', Policy: { IsAdministrator: true } },
+          { Id: evaRawId, Name: 'Eva', Policy: { IsAdministrator: false } },
+        ])
+      );
+      return;
+    }
+    if (u.pathname === `/Users/${evaRawId}/Items`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          Items: [
+            {
+              Type: 'Movie',
+              Path: `/data/media/users/${evaUid}/movies/Shared Movie (2026)/Shared Movie (2026).mkv`,
+              ProviderIds: { Tmdb: '9001' },
+              RunTimeTicks: 72000000000,
+              UserData: {
+                Played: true,
+                PlayCount: 1,
+                LastPlayedDate: '2026-12-09T21:15:30.000Z',
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (u.pathname === `/Users/${adminRawId}/Items`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          Items: [
+            {
+              Type: 'Episode',
+              Path: `/data/media/users/${adminUid}/anime/Slime (2018)/Season 01/Slime - S01E01.mkv`,
+              ParentIndexNumber: 1,
+              IndexNumber: 1,
+              RunTimeTicks: 14000000000,
+              UserData: {
+                Played: false,
+                PlaybackPositionTicks: 7000000000,
+                PlayCount: 1,
+                LastPlayedDate: '2026-12-10T10:05:00.000Z',
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (u.pathname === '/Sessions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (u.pathname === '/Library/Refresh' || u.pathname === '/Library/Media/Updated') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  const mediaRoot = path.join(tmpDir, 'library');
+  const dlRoot = path.join(tmpDir, 'downloads');
+  fs.mkdirSync(mediaRoot, { recursive: true });
+  fs.mkdirSync(dlRoot, { recursive: true });
+
+  process.env.DATA_DIR = path.join(tmpDir, 'config');
+  process.env.MEDIA_ROOT = mediaRoot;
+  process.env.DOWNLOADS_ROOT = dlRoot;
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+
+  const app = createSebiApp();
+  app.db.setSetting('multiUserMigratedV1', '1');
+  app.db.setSetting('jellyfinAccessToken', 'tok-admin');
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+  try {
+    // Crear ficheros físicos reales en _pool y hardlinks en bibliotecas personales
+    const sharedMovieDir = path.join(mediaRoot, '_pool', 'movies', 'Shared Movie (2026)');
+    const sharedMoviePath = path.join(sharedMovieDir, 'Shared Movie (2026).mkv');
+    fs.mkdirSync(sharedMovieDir, { recursive: true });
+    fs.writeFileSync(sharedMoviePath, Buffer.alloc(1024 * 600, 1)); // 600 KB
+
+    const evaMovieDir = path.join(mediaRoot, '_pool', 'movies', 'Eva Unwatched (2026)');
+    const evaMoviePath = path.join(evaMovieDir, 'Eva Unwatched (2026).mkv');
+    fs.mkdirSync(evaMovieDir, { recursive: true });
+    fs.writeFileSync(evaMoviePath, Buffer.alloc(1024 * 400, 2)); // 400 KB
+
+    const orphanMovieDir = path.join(mediaRoot, '_pool', 'movies', 'Orphan Film (2020)');
+    const orphanMoviePath = path.join(orphanMovieDir, 'Orphan Film (2020).mkv');
+    fs.mkdirSync(orphanMovieDir, { recursive: true });
+    fs.writeFileSync(orphanMoviePath, Buffer.alloc(1024 * 250, 3)); // 250 KB
+
+    const animeShowDir = path.join(mediaRoot, '_pool', 'anime', 'Slime (2018)');
+    const animeEp1Path = path.join(animeShowDir, 'Season 01', 'Slime - S01E01.mkv');
+    const animeEp2Path = path.join(animeShowDir, 'Season 01', 'Slime - S01E02.mkv');
+    fs.mkdirSync(path.dirname(animeEp1Path), { recursive: true });
+    fs.writeFileSync(animeEp1Path, Buffer.alloc(1024 * 200, 4));
+    fs.writeFileSync(animeEp2Path, Buffer.alloc(1024 * 300, 5));
+
+    // Residuo antiguo en /data/downloads (> 120s de antigüedad)
+    const staleDlDir = path.join(dlRoot, 'OldStaleRelease');
+    fs.mkdirSync(staleDlDir, { recursive: true });
+    const staleFile = path.join(staleDlDir, 'stale.mkv');
+    fs.writeFileSync(staleFile, Buffer.alloc(1024 * 150, 6));
+    const oldDate = new Date(Date.now() - 3600 * 1000);
+    fs.utimesSync(staleFile, oldDate, oldDate);
+    fs.utimesSync(staleDlDir, oldDate, oldDate);
+
+    // Registrar en SQLite y enlazar por hardlink
+    const mShared = app.db.upsertCatalogItem({
+      tmdbId: 9001,
+      mediaType: 'movie',
+      isAnime: false,
+      title: 'Shared Movie',
+      year: 2026,
+      folderPath: sharedMovieDir,
+    });
+    app.db.updateMovieDownloadState(mShared.id, {
+      status: 'available',
+      progress: 100,
+      filePath: sharedMoviePath,
+      downloadedAt: '2026-12-08T14:20:10.000Z',
+    });
+    await app.engine.linkMovieForUser(evaUid, app.db.getCatalogItemById(mShared.id), { notify: false });
+    await app.engine.linkMovieForUser(adminUid, app.db.getCatalogItemById(mShared.id), { notify: false });
+
+    const mEva = app.db.upsertCatalogItem({
+      tmdbId: 9002,
+      mediaType: 'movie',
+      isAnime: false,
+      title: 'Eva Unwatched',
+      year: 2026,
+      folderPath: evaMovieDir,
+    });
+    app.db.updateMovieDownloadState(mEva.id, {
+      status: 'available',
+      progress: 100,
+      filePath: evaMoviePath,
+      downloadedAt: '2026-12-09T18:30:00.000Z',
+    });
+    await app.engine.linkMovieForUser(evaUid, app.db.getCatalogItemById(mEva.id), { notify: false });
+
+    const mOrphan = app.db.upsertCatalogItem({
+      tmdbId: 9003,
+      mediaType: 'movie',
+      isAnime: false,
+      title: 'Orphan Film',
+      year: 2020,
+      folderPath: orphanMovieDir,
+    });
+    app.db.updateMovieDownloadState(mOrphan.id, {
+      status: 'available',
+      progress: 100,
+      filePath: orphanMoviePath,
+      downloadedAt: '2026-12-01T11:00:00.000Z',
+    });
+
+    const animeItem = app.db.upsertCatalogItem({
+      tmdbId: 8001,
+      mediaType: 'tv',
+      isAnime: true,
+      title: 'Slime',
+      year: 2018,
+      folderPath: animeShowDir,
+    });
+    app.db.upsertSeason({ itemId: animeItem.id, seasonNumber: 1, title: 'Temporada 1', episodeCount: 2 });
+    app.db.upsertEpisode({ itemId: animeItem.id, seasonNumber: 1, episodeNumber: 1, absNumber: 1, title: 'Ep 1' });
+    app.db.upsertEpisode({ itemId: animeItem.id, seasonNumber: 1, episodeNumber: 2, absNumber: 2, title: 'Ep 2' });
+    const ep1 = app.db.getEpisodeByCoords(animeItem.id, 1, 1);
+    const ep2 = app.db.getEpisodeByCoords(animeItem.id, 1, 2);
+    app.db.updateEpisodeState(ep1.id, {
+      status: 'available',
+      progress: 100,
+      filePath: animeEp1Path,
+      downloadedAt: '2026-12-09T09:00:00.000Z',
+    });
+    app.db.updateEpisodeState(ep2.id, {
+      status: 'available',
+      progress: 100,
+      filePath: animeEp2Path,
+      downloadedAt: '2026-12-10T09:15:45.000Z',
+    });
+    await app.engine.linkEpisodeForUser(adminUid, animeItem, app.db.getEpisodeById(ep1.id), { notify: false });
+    await app.engine.linkEpisodeForUser(adminUid, animeItem, app.db.getEpisodeById(ep2.id), { notify: false });
+
+    // 1. Seguridad RBAC estricta: invitados y anónimos reciben HTTP 403
+    assert.equal((await fetch(`${baseUrl}/api/admin/storage`)).status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/admin/storage`, { headers: { 'X-Jellyfin-Token': 'tok-eva' } })).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/admin/storage/delete`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-eva' },
+          body: JSON.stringify({ kind: 'movie', itemId: mEva.id, scope: 'server' }),
+        })
+      ).status,
+      403
+    );
+
+    // 2. El administrador obtiene el informe completo sin duplicar hardlinks
+    const repRes = await fetch(`${baseUrl}/api/admin/storage`, {
+      headers: { 'X-Jellyfin-Token': 'tok-admin' },
+    });
+    assert.equal(repRes.status, 200);
+    const rep = await repRes.json();
+    assert.equal(rep.ok, true);
+    // Físicamente en _pool: 600KB (shared solo 1 vez) + 400KB + 250KB = 1250 KB películas; 500 KB anime
+    assert.equal(rep.breakdown.moviesBytes, 1024 * 1250);
+    assert.equal(rep.breakdown.animeBytes, 1024 * 500);
+    assert.equal(rep.breakdown.poolTotalBytes, 1024 * 1750);
+    assert.equal(rep.breakdown.downloadsBytes, 1024 * 150);
+
+    const sebiUser = rep.users.find((u) => u.userId === adminUid);
+    const evaUser = rep.users.find((u) => u.userId === evaUid);
+    assert.ok(sebiUser && evaUser);
+
+    // Sebilebi: 600KB peli compartida + 500KB anime propio = 1100KB total (500KB exclusivo, 600KB compartido)
+    assert.equal(sebiUser.totalBytes, 1024 * 1100);
+    assert.equal(sebiUser.exclusiveBytes, 1024 * 500);
+    assert.equal(sebiUser.sharedBytes, 1024 * 600);
+    assert.equal(sebiUser.libraries.anime.count, 1);
+    assert.equal(sebiUser.libraries.anime.episodeCount, 2);
+    const slimeRow = sebiUser.libraries.anime.items[0];
+    assert.equal(slimeRow.downloadedAt, '2026-12-10T09:15:45.000Z');
+    assert.equal(slimeRow.lastPlayedAt, '2026-12-10T10:05:00.000Z');
+    assert.equal(slimeRow.episodes[0].playedPct, 50);
+    assert.equal(slimeRow.episodes[1].lastPlayedAt, null); // Ep 2 nunca visto -> null (UI muestra "—")
+
+    // Eva: 600KB peli vista + 400KB peli sin ver = 1000KB total (400KB exclusivo, 600KB compartido)
+    assert.equal(evaUser.totalBytes, 1024 * 1000);
+    assert.equal(evaUser.exclusiveBytes, 1024 * 400);
+    const evaSharedMov = evaUser.libraries.movies.items.find((m) => m.tmdbId === 9001);
+    const evaUnwatchedMov = evaUser.libraries.movies.items.find((m) => m.tmdbId === 9002);
+    assert.equal(evaSharedMov.downloadedAt, '2026-12-08T14:20:10.000Z');
+    assert.equal(evaSharedMov.lastPlayedAt, '2026-12-09T21:15:30.000Z');
+    assert.equal(evaSharedMov.played, true);
+    assert.equal(evaSharedMov.sharedWith[0].name, 'Sebilebi');
+    assert.equal(evaUnwatchedMov.downloadedAt, '2026-12-09T18:30:00.000Z');
+    assert.equal(evaUnwatchedMov.lastPlayedAt, null);
+    assert.equal(evaUnwatchedMov.played, false);
+
+    // Huérfanos detectados: Orphan Film (250KB) + OldStaleRelease (150KB)
+    assert.equal(rep.orphans.length, 2);
+    assert.ok(rep.orphans.some((o) => o.kind === 'movie' && o.tmdbId === 9003));
+    assert.ok(rep.orphans.some((o) => o.kind === 'orphan_download' && o.entryName === 'OldStaleRelease'));
+
+    // 3. Quitar película compartida SOLO de Eva (scope: 'user') conserva el archivo en _pool para Sebilebi
+    const unlinkEvaRes = await fetch(`${baseUrl}/api/admin/storage/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-admin' },
+      body: JSON.stringify({ kind: 'movie', itemId: mShared.id, scope: 'user', targetUserId: evaUid }),
+    });
+    assert.equal(unlinkEvaRes.status, 200);
+    assert.equal(fs.existsSync(sharedMoviePath), true, 'El archivo físico debe seguir en _pool para Sebilebi');
+
+    // 4. Eliminar toda una serie/anime del servidor + eliminar huérfanos limpia el disco por completo
+    const delAnimeRes = await fetch(`${baseUrl}/api/admin/storage/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-admin' },
+      body: JSON.stringify({ kind: 'series', itemId: animeItem.id, scope: 'server' }),
+    });
+    assert.equal(delAnimeRes.status, 200);
+    assert.equal(fs.existsSync(animeEp1Path), false);
+    assert.equal(fs.existsSync(animeEp2Path), false);
+
+    const delOrphanDl = await fetch(`${baseUrl}/api/admin/storage/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-admin' },
+      body: JSON.stringify({ kind: 'orphan_download', entryName: 'OldStaleRelease' }),
+    });
+    assert.equal(delOrphanDl.status, 200);
+    assert.equal(fs.existsSync(staleDlDir), false);
+
+    const delOrphanMov = await fetch(`${baseUrl}/api/admin/storage/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-admin' },
+      body: JSON.stringify({ kind: 'movie', itemId: mOrphan.id, scope: 'server' }),
+    });
+    assert.equal(delOrphanMov.status, 200);
+    assert.equal(fs.existsSync(orphanMoviePath), false);
+
+    // Verificar pestaña UI restringida exclusivamente a administradores
+    const uiSource = fs.readFileSync(path.join(process.cwd(), 'jellyfin-web', 'sebitv-ui.js'), 'utf8');
+    assert.ok(uiSource.includes('id="sebitv-nav-storage"'));
+    assert.ok(uiSource.includes("if (state.isJellyfinAdmin !== true)"));
+  } finally {
+    await new Promise((r) => app.server.close(r));
+    await new Promise((r) => mockJf.close(r));
+    app.db.close();
+    process.env.DATA_DIR = prevDataDir;
+    process.env.MEDIA_ROOT = prevMediaRoot;
+    process.env.DOWNLOADS_ROOT = prevDlRoot;
+    process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

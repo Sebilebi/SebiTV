@@ -2692,6 +2692,7 @@ export class SebiEngine {
         filePath: destPath,
         jellyfinEpisodeId: null,
         rejectedHashesJson: '[]',
+        downloadedAt: new Date().toISOString(),
       });
       this.episodeInitiatingUser.delete(ep.id);
       this.autoRetryCounts.delete(`ep:${ep.id}`);
@@ -2971,6 +2972,7 @@ export class SebiEngine {
         downloadSpeed: 0,
         filePath: destPath,
         rejectedHashesJson: '[]',
+        downloadedAt: new Date().toISOString(),
       });
       this.movieInitiatingUser.delete(movie.id);
       this.autoRetryCounts.delete(`mov:${movie.id}`);
@@ -3006,7 +3008,7 @@ export class SebiEngine {
    * `forceServerDelete === true` o `userId === 'default'`), y borra el archivo físico de `_pool`
    * y qBittorrent en cuanto ningún usuario activo lo tenga enlazado ni pedido.
    */
-  async deleteEpisodeMedia(episodeId, { userId = 'default', forceServerDelete = false } = {}) {
+  async deleteEpisodeMedia(episodeId, { userId = 'default', forceServerDelete = false, skipRefresh = false } = {}) {
     const uid = SebiDatabase.normalizeUserId(userId);
     const cfg = this.getConfig();
     const ep = this.db.getEpisodeById(Number(episodeId));
@@ -3016,7 +3018,7 @@ export class SebiEngine {
     if (!forceServerDelete && uid !== 'default') {
       await this.unlinkEpisodeForUser(uid, item, ep, { notify: true, clearPin: true });
       if (this.db.hasAnyActiveUserClaimOnEpisode(ep.id)) {
-        await this.jellyfin.refreshLibraries();
+        if (!skipRefresh) await this.jellyfin.refreshLibraries();
         return this.db.getEpisodeById(ep.id);
       }
     } else {
@@ -3057,6 +3059,7 @@ export class SebiEngine {
       torrentIsPack: false,
       filePath: null,
       jellyfinEpisodeId: null,
+      downloadedAt: null,
     });
 
     if (oldHash) {
@@ -3094,7 +3097,7 @@ export class SebiEngine {
     if (oldFilePath) {
       await this.jellyfin.notifyMediaUpdated(oldFilePath, 'Deleted').catch(() => {});
     }
-    await this.jellyfin.refreshLibraries();
+    if (!skipRefresh) await this.jellyfin.refreshLibraries();
     return this.db.getEpisodeById(ep.id);
   }
 
@@ -3149,6 +3152,7 @@ export class SebiEngine {
       torrentFileIndex: null,
       filePath: null,
       jellyfinId: null,
+      downloadedAt: null,
     });
 
     if (oldFolderPath) {
@@ -3156,6 +3160,117 @@ export class SebiEngine {
     }
     await this.jellyfin.refreshLibraries();
     return this.getRichCatalogItem(movie.id, { userId: uid });
+  }
+
+  /**
+   * Elimina todos los episodios descargados de una serie o anime (ya sea solo del perfil de
+   * un usuario concreto o completamente del servidor y de todos los perfiles).
+   */
+  async deleteSeriesMedia(itemId, { userId = 'default', forceServerDelete = false } = {}) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    const item = this.db.getCatalogItemById(Number(itemId));
+    if (!item || item.media_type !== 'tv') return { deletedEpisodes: 0 };
+
+    const targetUsers = new Set();
+    if (!forceServerDelete && uid !== 'default') {
+      targetUsers.add(uid);
+      this.db.clearUserSeriesPins(uid, item.id);
+    } else {
+      for (const u of this.db.getAllUsersForItem(item.id)) targetUsers.add(u);
+      if (uid !== 'default') targetUsers.add(uid);
+      this.db.setPinItem(item.id, false);
+      for (const u of targetUsers) {
+        this.db.clearUserSeriesPins(u, item.id);
+      }
+    }
+
+    const eps = this.db.getEpisodesByItem(item.id);
+    let deletedEpisodes = 0;
+    for (const ep of eps) {
+      const hasFileOrState = ep.status === 'available' || Boolean(ep.file_path);
+      const userHasEp =
+        !forceServerDelete && uid !== 'default'
+          ? Boolean(this.db.getUserEpisode(uid, ep.id)?.linked)
+          : hasFileOrState;
+      if (!userHasEp && !forceServerDelete) continue;
+      if (!hasFileOrState && !userHasEp) continue;
+      await this.deleteEpisodeMedia(ep.id, {
+        userId: forceServerDelete ? 'default' : uid,
+        forceServerDelete,
+        skipRefresh: true,
+      });
+      deletedEpisodes++;
+    }
+
+    for (const u of targetUsers) {
+      const remaining = this.db.countUserLinkedEpisodesForItem(u, item.id);
+      if (remaining === 0) {
+        const userShowDir = this.getUserItemFolderPath(u, item);
+        if (userShowDir && fs.existsSync(userShowDir)) {
+          fs.rmSync(userShowDir, { recursive: true, force: true });
+        }
+        this.db.setUserItemState(u, item.id, { linked: false, wanted: false, pinned: false });
+        if (userShowDir) {
+          await this.jellyfin.notifyMediaUpdated(userShowDir, 'Deleted').catch(() => {});
+        }
+      }
+    }
+
+    await this.jellyfin.refreshLibraries();
+    return { deletedEpisodes, itemId: item.id, title: item.title };
+  }
+
+  async deleteOrphanDownload(entryName) {
+    const clean = String(entryName || '').trim();
+    if (!clean || clean === '.' || clean === '..' || path.basename(clean) !== clean) {
+      throw new Error('Nombre de archivo o carpeta de descarga no válido.');
+    }
+    const cfg = this.getConfig();
+    if (!cfg.downloadsRoot || !fs.existsSync(cfg.downloadsRoot)) {
+      return { deleted: false };
+    }
+    const dlRoot = path.resolve(cfg.downloadsRoot);
+    const target = path.resolve(dlRoot, clean);
+    if (target === dlRoot || !target.startsWith(dlRoot + path.sep) || !fs.existsSync(target)) {
+      return { deleted: false };
+    }
+
+    // Proteger descargas activas en qBittorrent para nunca borrar un archivo que se está bajando ahora mismo
+    const torrents =
+      typeof this.qbit?.getTorrents === 'function' ? await this.qbit.getTorrents().catch(() => []) : [];
+    for (const t of torrents) {
+      const contentPath = String(t.content_path || '').replace(/\\/g, '/');
+      const savePath = String(t.save_path || '').replace(/\\/g, '/');
+      if (
+        contentPath.endsWith(`/${clean}`) ||
+        contentPath.includes(`/${clean}/`) ||
+        (t.name && String(t.name) === clean && savePath)
+      ) {
+        throw new Error('Esta carpeta pertenece a una descarga activa en qBittorrent.');
+      }
+    }
+
+    fs.rmSync(target, { recursive: true, force: true });
+    return { deleted: true, entryName: clean };
+  }
+
+  async deleteOrphanPoolFolder(category, folderName) {
+    const allowedCats = new Set(['movies', 'series', 'anime']);
+    const cleanCat = String(category || '').trim();
+    const cleanFolder = String(folderName || '').trim();
+    if (!allowedCats.has(cleanCat) || !cleanFolder || cleanFolder === '.' || cleanFolder === '..' || path.basename(cleanFolder) !== cleanFolder) {
+      throw new Error('Ruta de carpeta en _pool no válida.');
+    }
+    const cfg = this.getConfig();
+    const poolCatRoot = path.resolve(cfg.mediaRoot, '_pool', cleanCat);
+    const target = path.resolve(poolCatRoot, cleanFolder);
+    if (target === poolCatRoot || !target.startsWith(poolCatRoot + path.sep) || !fs.existsSync(target)) {
+      return { deleted: false };
+    }
+    fs.rmSync(target, { recursive: true, force: true });
+    await this.jellyfin.notifyMediaUpdated(target, 'Deleted').catch(() => {});
+    await this.jellyfin.refreshLibraries();
+    return { deleted: true, category: cleanCat, folderName: cleanFolder };
   }
 
   /**
@@ -3976,5 +4091,773 @@ export class SebiEngine {
         }
       }
     }
+  }
+
+  /**
+   * Genera el informe completo de almacenamiento para el panel de Administración:
+   * - Estado real del disco (total, libre, ocupado y desglose físico sin duplicar hardlinks).
+   * - Desglose por usuario de Jellyfin con sus 3 bibliotecas (Películas, Series, Anime),
+   *   peso total/exclusivo/compartido, fecha/hora exacta de descarga y última visualización en Jellyfin.
+   * - Descargas activas en curso y archivos huérfanos en `_pool` o `/data/downloads`.
+   */
+  async getAdminStorageReport() {
+    const cfg = this.getConfig();
+    const VIDEO_RE = /\.(mkv|mp4|avi|mov|m4v|ts|webm)$/i;
+
+    const normalizeUtcIso = (val) => {
+      if (!val) return null;
+      const raw = String(val).trim();
+      if (!raw) return null;
+      const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw) ? `${raw.replace(' ', 'T')}Z` : raw;
+      const ms = Date.parse(normalized);
+      return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+    };
+
+    const normalizePathKey = (p) =>
+      String(p || '')
+        .replace(/\\/g, '/')
+        .replace(/\/+/g, '/')
+        .toLowerCase();
+
+    const safeStat = (p) => {
+      if (!p) return null;
+      try {
+        const st = fs.statSync(p);
+        return {
+          sizeBytes: Number(st.size) || 0,
+          mtimeMs: Number(st.mtimeMs) || 0,
+          mtimeIso: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : null,
+          inodeKey: `${st.dev}:${st.ino}`,
+          isDir: st.isDirectory(),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const scanDirStats = (dirPath, { seenInodes = null, videosOnly = false } = {}) => {
+      let bytes = 0;
+      let videoCount = 0;
+      let newestMtimeMs = 0;
+      const walk = (cur) => {
+        let entries;
+        try {
+          entries = fs.readdirSync(cur, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const ent of entries) {
+          const full = path.join(cur, ent.name);
+          if (ent.isDirectory()) {
+            walk(full);
+          } else if (ent.isFile()) {
+            const isVid = VIDEO_RE.test(ent.name);
+            if (videosOnly && !isVid) continue;
+            const st = safeStat(full);
+            if (!st) continue;
+            if (seenInodes) {
+              if (seenInodes.has(st.inodeKey)) continue;
+              seenInodes.add(st.inodeKey);
+            }
+            bytes += st.sizeBytes;
+            if (isVid) {
+              videoCount++;
+              if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
+            } else if (!videosOnly && st.mtimeMs > newestMtimeMs) {
+              newestMtimeMs = st.mtimeMs;
+            }
+          }
+        }
+      };
+      walk(dirPath);
+      return {
+        bytes,
+        videoCount,
+        newestMtimeIso: newestMtimeMs > 0 ? new Date(newestMtimeMs).toISOString() : null,
+      };
+    };
+
+    // 1. Estadísticas globales del sistema de archivos
+    let disk = null;
+    try {
+      const st = fs.statfsSync(cfg.mediaRoot);
+      const totalBytes = Number(st.bsize) * Number(st.blocks);
+      const freeBytes = Number(st.bsize) * Number(st.bavail);
+      const usedBytes = Math.max(0, totalBytes - freeBytes);
+      disk = {
+        totalBytes,
+        freeBytes,
+        usedBytes,
+        totalGb: Number((totalBytes / 1024 ** 3).toFixed(1)),
+        freeGb: Number((freeBytes / 1024 ** 3).toFixed(1)),
+        usedGb: Number((usedBytes / 1024 ** 3).toFixed(1)),
+        usedPct: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 100) : 0,
+      };
+    } catch {
+      disk = null;
+    }
+
+    // 2. Usuarios reales de Jellyfin + actividad de reproducción en paralelo
+    const [jfUsers, activeSessions, qbitTorrents] = await Promise.all([
+      typeof this.jellyfin?.getUsers === 'function' ? this.jellyfin.getUsers().catch(() => []) : Promise.resolve([]),
+      typeof this.jellyfin?.getActiveSessions === 'function' ? this.jellyfin.getActiveSessions().catch(() => []) : Promise.resolve([]),
+      typeof this.qbit?.getTorrents === 'function' ? this.qbit.getTorrents().catch(() => []) : Promise.resolve([]),
+    ]);
+
+    const userMetaMap = new Map();
+    for (const u of jfUsers || []) {
+      const uid = SebiDatabase.normalizeUserId(u.Id);
+      if (!uid || uid === 'default') continue;
+      userMetaMap.set(uid, {
+        userId: uid,
+        rawUserId: u.Id,
+        name: u.Name || uid.slice(0, 8),
+        isAdmin: Boolean(u.Policy?.IsAdministrator),
+        lastActivityDate: normalizeUtcIso(u.LastActivityDate),
+      });
+    }
+
+    // Incluir cualquier UID presente en SQLite o en /data/library/users que no devolviese Jellyfin
+    const allLinkedUserItems = this.db.listAllLinkedUserItems();
+    const allLinkedUserEps = this.db.listAllLinkedUserEpisodes();
+    for (const row of [...allLinkedUserItems, ...allLinkedUserEps]) {
+      const uid = SebiDatabase.normalizeUserId(row.user_id);
+      if (uid && uid !== 'default' && !userMetaMap.has(uid)) {
+        userMetaMap.set(uid, {
+          userId: uid,
+          rawUserId: uid,
+          name: `Usuario ${uid.slice(0, 6)}`,
+          isAdmin: false,
+          lastActivityDate: null,
+        });
+      }
+    }
+    const usersRootDir = path.join(cfg.mediaRoot, 'users');
+    if (fs.existsSync(usersRootDir)) {
+      try {
+        for (const ent of fs.readdirSync(usersRootDir, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const uid = SebiDatabase.normalizeUserId(ent.name);
+          if (uid && uid !== 'default' && !userMetaMap.has(uid)) {
+            userMetaMap.set(uid, {
+              userId: uid,
+              rawUserId: uid,
+              name: `Usuario ${uid.slice(0, 6)}`,
+              isAdmin: false,
+              lastActivityDate: null,
+            });
+          }
+        }
+      } catch {
+        // Ignorar errores puntuales de lectura
+      }
+    }
+
+    // Sesiones activas en reproducción ahora mismo por usuario
+    const nowPlayingByUser = new Map();
+    for (const sess of activeSessions || []) {
+      const uid = SebiDatabase.normalizeUserId(sess.UserId);
+      const np = sess.NowPlayingItem;
+      if (!uid || uid === 'default' || !np) continue;
+      if (!nowPlayingByUser.has(uid)) nowPlayingByUser.set(uid, []);
+      nowPlayingByUser.get(uid).push(np);
+    }
+
+    // Consultar historial UserData (LastPlayedDate, Played, PlaybackPositionTicks) por usuario en Jellyfin
+    const playbackByUser = new Map();
+    await Promise.all(
+      [...userMetaMap.values()].map(async (uMeta) => {
+        const byPath = new Map();
+        const movieByTmdb = new Map();
+        const epByCoords = new Map();
+        const seriesByTmdb = new Map();
+
+        const items =
+          typeof this.jellyfin?.getUserPlayedOrResumedItems === 'function'
+            ? await this.jellyfin.getUserPlayedOrResumedItems(uMeta.rawUserId).catch(() => [])
+            : [];
+
+        const recordEntry = (jfIt, playingNow = false) => {
+          const ud = jfIt?.UserData || {};
+          const lastPlayedAt = playingNow ? new Date().toISOString() : normalizeUtcIso(ud.LastPlayedDate);
+          const played = Boolean(ud.Played);
+          let playedPct = null;
+          if (played) {
+            playedPct = 100;
+          } else if (Number.isFinite(ud.PlayedPercentage) && ud.PlayedPercentage > 0) {
+            playedPct = Math.min(99, Math.round(ud.PlayedPercentage));
+          } else if ((ud.PlaybackPositionTicks || 0) > 0 && (jfIt.RunTimeTicks || 0) > 0) {
+            playedPct = Math.min(99, Math.round((ud.PlaybackPositionTicks / jfIt.RunTimeTicks) * 100));
+          }
+          const info = {
+            lastPlayedAt,
+            played,
+            playedPct,
+            playCount: Number(ud.PlayCount || 0) || (playingNow ? 1 : 0),
+            playingNow,
+          };
+          const mergeBetter = (map, key, next) => {
+            if (!key) return;
+            const prev = map.get(key);
+            if (!prev) {
+              map.set(key, next);
+              return;
+            }
+            const prevMs = prev.lastPlayedAt ? Date.parse(prev.lastPlayedAt) : 0;
+            const nextMs = next.lastPlayedAt ? Date.parse(next.lastPlayedAt) : 0;
+            map.set(key, {
+              lastPlayedAt: nextMs >= prevMs ? next.lastPlayedAt || prev.lastPlayedAt : prev.lastPlayedAt,
+              played: prev.played || next.played,
+              playedPct: Math.max(prev.playedPct || 0, next.playedPct || 0) || null,
+              playCount: Math.max(prev.playCount || 0, next.playCount || 0),
+              playingNow: prev.playingNow || next.playingNow,
+            });
+          };
+
+          if (jfIt.Path) {
+            const pKey = normalizePathKey(jfIt.Path);
+            mergeBetter(byPath, pKey, info);
+            // También indexar por los últimos 3 segmentos (movies/Carpeta/archivo.mkv o Carpeta/Season 01/ep.mkv)
+            const segs = pKey.split('/').filter(Boolean);
+            if (segs.length >= 2) mergeBetter(byPath, segs.slice(-2).join('/'), info);
+            if (segs.length >= 3) mergeBetter(byPath, segs.slice(-3).join('/'), info);
+          }
+          const tmdbStr = jfIt.ProviderIds?.Tmdb ? String(jfIt.ProviderIds.Tmdb) : '';
+          if (jfIt.Type === 'Movie' && tmdbStr) {
+            mergeBetter(movieByTmdb, tmdbStr, info);
+          } else if (jfIt.Type === 'Series' && tmdbStr) {
+            mergeBetter(seriesByTmdb, tmdbStr, info);
+          } else if (jfIt.Type === 'Episode') {
+            const sNum = Number(jfIt.ParentIndexNumber);
+            const eNum = Number(jfIt.IndexNumber);
+            if (Number.isInteger(sNum) && Number.isInteger(eNum)) {
+              const folderHint = jfIt.Path
+                ? normalizePathKey(jfIt.Path).split('/').slice(-3, -2)[0] || ''
+                : '';
+              if (folderHint) mergeBetter(epByCoords, `${folderHint}:${sNum}:${eNum}`, info);
+            }
+          }
+        };
+
+        for (const jfIt of items) recordEntry(jfIt, false);
+        for (const np of nowPlayingByUser.get(uMeta.userId) || []) recordEntry(np, true);
+
+        playbackByUser.set(uMeta.userId, { byPath, movieByTmdb, epByCoords, seriesByTmdb });
+      })
+    );
+
+    const resolveMoviePlayback = (uid, item, userFilePath, uRow) => {
+      const pb = playbackByUser.get(uid);
+      let hit = null;
+      if (pb) {
+        if (userFilePath) {
+          const jfPath = normalizePathKey(this.jellyfin.toJellyfinPath(userFilePath));
+          const localNorm = normalizePathKey(userFilePath);
+          const seg2 = localNorm.split('/').filter(Boolean).slice(-2).join('/');
+          hit = pb.byPath.get(jfPath) || pb.byPath.get(localNorm) || pb.byPath.get(seg2) || null;
+        }
+        if (!hit && item.tmdb_id) {
+          hit = pb.movieByTmdb.get(String(item.tmdb_id)) || null;
+        }
+      }
+      const fallbackWatched = normalizeUtcIso(uRow?.watched_at);
+      return {
+        lastPlayedAt: hit?.lastPlayedAt || fallbackWatched || null,
+        played: Boolean(hit?.played || fallbackWatched),
+        playedPct: hit?.playedPct ?? (fallbackWatched ? 100 : null),
+        playCount: hit?.playCount || (fallbackWatched ? 1 : 0),
+        playingNow: Boolean(hit?.playingNow),
+      };
+    };
+
+    const resolveEpisodePlayback = (uid, item, ep, userFilePath, uEpRow) => {
+      const pb = playbackByUser.get(uid);
+      let hit = null;
+      if (pb) {
+        if (userFilePath) {
+          const jfPath = normalizePathKey(this.jellyfin.toJellyfinPath(userFilePath));
+          const localNorm = normalizePathKey(userFilePath);
+          const seg3 = localNorm.split('/').filter(Boolean).slice(-3).join('/');
+          hit = pb.byPath.get(jfPath) || pb.byPath.get(localNorm) || pb.byPath.get(seg3) || null;
+        }
+        if (!hit && item.folder_path) {
+          const folderKey = path.basename(item.folder_path).toLowerCase();
+          hit = pb.epByCoords.get(`${folderKey}:${ep.season_number}:${ep.episode_number}`) || null;
+        }
+      }
+      return {
+        lastPlayedAt: hit?.lastPlayedAt || null,
+        played: Boolean(hit?.played || uEpRow?.watched),
+        playedPct: hit?.playedPct ?? (uEpRow?.watched ? 100 : null),
+        playCount: hit?.playCount || (uEpRow?.watched ? 1 : 0),
+        playingNow: Boolean(hit?.playingNow),
+      };
+    };
+
+    // 3. Estructuras acumuladoras por usuario y por categoría física en _pool
+    const userReports = new Map();
+    for (const [uid, meta] of userMetaMap.entries()) {
+      userReports.set(uid, {
+        ...meta,
+        totalBytes: 0,
+        exclusiveBytes: 0,
+        sharedBytes: 0,
+        counts: { movies: 0, series: 0, anime: 0, episodes: 0, totalTitles: 0 },
+        libraries: {
+          movies: { totalBytes: 0, exclusiveBytes: 0, count: 0, items: [] },
+          series: { totalBytes: 0, exclusiveBytes: 0, count: 0, episodeCount: 0, itemsMap: new Map() },
+          anime: { totalBytes: 0, exclusiveBytes: 0, count: 0, episodeCount: 0, itemsMap: new Map() },
+        },
+      });
+    }
+
+    const poolInodes = new Set();
+    let poolMoviesBytes = 0;
+    let poolSeriesBytes = 0;
+    let poolAnimeBytes = 0;
+    const orphans = [];
+
+    // Indexar enlaces de SQLite por itemId / episodeId
+    const linkedUsersByMovie = new Map();
+    for (const r of allLinkedUserItems) {
+      if (!linkedUsersByMovie.has(r.item_id)) linkedUsersByMovie.set(r.item_id, new Map());
+      linkedUsersByMovie.get(r.item_id).set(SebiDatabase.normalizeUserId(r.user_id), r);
+    }
+    const linkedUsersByEp = new Map();
+    for (const r of allLinkedUserEps) {
+      if (!linkedUsersByEp.has(r.episode_id)) linkedUsersByEp.set(r.episode_id, new Map());
+      linkedUsersByEp.get(r.episode_id).set(SebiDatabase.normalizeUserId(r.user_id), r);
+    }
+
+    const allCatalogById = new Map(this.db.listCatalogItems().map((it) => [it.id, it]));
+
+    // 4. Películas disponibles en _pool
+    const availMovies = this.db.listAvailableMovies();
+    for (const mov of availMovies) {
+      let videoPath = mov.file_path;
+      let st = safeStat(videoPath);
+      if ((!st || st.sizeBytes <= 0) && mov.folder_path && fs.existsSync(mov.folder_path)) {
+        try {
+          const found = fs.readdirSync(mov.folder_path).find((f) => VIDEO_RE.test(f));
+          if (found) {
+            videoPath = path.join(mov.folder_path, found);
+            st = safeStat(videoPath);
+          }
+        } catch {
+          // Ignorar
+        }
+      }
+      if (!st || st.sizeBytes <= 0) continue;
+
+      if (!poolInodes.has(st.inodeKey)) {
+        poolInodes.add(st.inodeKey);
+        poolMoviesBytes += st.sizeBytes;
+      }
+
+      const downloadedAt =
+        normalizeUtcIso(mov.downloaded_at) || st.mtimeIso || normalizeUtcIso(mov.updated_at);
+
+      // Reconciliar usuarios vinculados desde SQLite + presencia real en /data/library/users/<uid>/movies
+      const ownersMap = new Map(linkedUsersByMovie.get(mov.id) || []);
+      for (const uid of userReports.keys()) {
+        if (ownersMap.has(uid)) continue;
+        const userFile = this.getUserMovieFilePath(uid, { ...mov, file_path: videoPath });
+        if (userFile && fs.existsSync(userFile)) {
+          ownersMap.set(uid, { user_id: uid, item_id: mov.id, linked: 1, pinned: 0, linked_at: null, watched_at: null });
+        }
+      }
+
+      const validOwners = [...ownersMap.entries()].filter(([uid]) => userReports.has(uid));
+      if (validOwners.length === 0) {
+        orphans.push({
+          kind: 'movie',
+          itemId: mov.id,
+          tmdbId: mov.tmdb_id,
+          mediaType: 'movie',
+          category: 'movies',
+          title: mov.title,
+          year: mov.year,
+          posterUrl: mov.poster_url,
+          sizeBytes: st.sizeBytes,
+          downloadedAt,
+          reason: 'Archivo en _pool sin ningún usuario asignado',
+        });
+        continue;
+      }
+
+      const ownerInfos = validOwners.map(([uid]) => ({
+        userId: uid,
+        name: userReports.get(uid)?.name || uid,
+      }));
+      const isExclusive = validOwners.length === 1;
+
+      for (const [uid, uRow] of validOwners) {
+        const rep = userReports.get(uid);
+        const userFile = this.getUserMovieFilePath(uid, { ...mov, file_path: videoPath });
+        const pb = resolveMoviePlayback(uid, mov, userFile, uRow);
+        const sharedWith = ownerInfos.filter((o) => o.userId !== uid);
+
+        rep.libraries.movies.items.push({
+          kind: 'movie',
+          itemId: mov.id,
+          tmdbId: mov.tmdb_id,
+          mediaType: 'movie',
+          category: 'movies',
+          title: mov.title,
+          year: mov.year,
+          posterUrl: mov.poster_url,
+          sizeBytes: st.sizeBytes,
+          exclusiveBytes: isExclusive ? st.sizeBytes : 0,
+          downloadedAt,
+          linkedAt: normalizeUtcIso(uRow?.linked_at) || downloadedAt,
+          lastPlayedAt: pb.lastPlayedAt,
+          played: pb.played,
+          playedPct: pb.playedPct,
+          playCount: pb.playCount,
+          playingNow: pb.playingNow,
+          pinned: Boolean(uRow?.pinned),
+          sharedWith,
+          ownerCount: validOwners.length,
+        });
+        rep.libraries.movies.totalBytes += st.sizeBytes;
+        if (isExclusive) rep.libraries.movies.exclusiveBytes += st.sizeBytes;
+        rep.libraries.movies.count++;
+      }
+    }
+
+    // 5. Episodios disponibles (Series y Anime) en _pool
+    const availEps = this.db.listAvailableEpisodes();
+    for (const ep of availEps) {
+      const item = allCatalogById.get(ep.item_id);
+      if (!item) continue;
+      const st = safeStat(ep.file_path);
+      if (!st || st.sizeBytes <= 0) continue;
+
+      const catKey = item.is_anime ? 'anime' : 'series';
+      if (!poolInodes.has(st.inodeKey)) {
+        poolInodes.add(st.inodeKey);
+        if (catKey === 'anime') poolAnimeBytes += st.sizeBytes;
+        else poolSeriesBytes += st.sizeBytes;
+      }
+
+      const downloadedAt =
+        normalizeUtcIso(ep.downloaded_at) || st.mtimeIso || normalizeUtcIso(ep.updated_at);
+
+      const ownersMap = new Map(linkedUsersByEp.get(ep.id) || []);
+      for (const uid of userReports.keys()) {
+        if (ownersMap.has(uid)) continue;
+        const userEpFile = this.getUserEpisodeFilePath(uid, item, ep);
+        if (userEpFile && fs.existsSync(userEpFile)) {
+          ownersMap.set(uid, { user_id: uid, episode_id: ep.id, item_id: item.id, linked: 1, pinned: 0, watched: 0, linked_at: null });
+        }
+      }
+
+      const validOwners = [...ownersMap.entries()].filter(([uid]) => userReports.has(uid));
+      if (validOwners.length === 0) {
+        orphans.push({
+          kind: 'episode',
+          episodeId: ep.id,
+          itemId: item.id,
+          tmdbId: item.tmdb_id,
+          mediaType: 'tv',
+          isAnime: Boolean(item.is_anime),
+          category: catKey,
+          title: `${item.title} — S${pad2(ep.season_number)}E${pad2(ep.episode_number)}`,
+          subtitle: ep.title,
+          year: item.year,
+          posterUrl: item.poster_url,
+          sizeBytes: st.sizeBytes,
+          downloadedAt,
+          reason: 'Episodio en _pool sin ningún usuario asignado',
+        });
+        continue;
+      }
+
+      const ownerInfos = validOwners.map(([uid]) => ({
+        userId: uid,
+        name: userReports.get(uid)?.name || uid,
+      }));
+      const isExclusive = validOwners.length === 1;
+
+      for (const [uid, uEpRow] of validOwners) {
+        const rep = userReports.get(uid);
+        const lib = rep.libraries[catKey];
+        const userEpFile = this.getUserEpisodeFilePath(uid, item, ep);
+        const pb = resolveEpisodePlayback(uid, item, ep, userEpFile, uEpRow);
+        const sharedWith = ownerInfos.filter((o) => o.userId !== uid);
+
+        let showEntry = lib.itemsMap.get(item.id);
+        if (!showEntry) {
+          const uItemRow = linkedUsersByMovie.get(item.id)?.get(uid) || this.db.getUserItem(uid, item.id);
+          const seriesPb = playbackByUser.get(uid)?.seriesByTmdb?.get(String(item.tmdb_id)) || null;
+          showEntry = {
+            kind: 'series',
+            itemId: item.id,
+            tmdbId: item.tmdb_id,
+            mediaType: 'tv',
+            isAnime: Boolean(item.is_anime),
+            category: catKey,
+            title: item.title,
+            year: item.year,
+            posterUrl: item.poster_url,
+            sizeBytes: 0,
+            exclusiveBytes: 0,
+            episodeCount: 0,
+            watchedEpisodesCount: 0,
+            downloadedAt: null,
+            lastPlayedAt: seriesPb?.lastPlayedAt || null,
+            playingNow: false,
+            pinned: Boolean(uItemRow?.pinned),
+            sharedWithMap: new Map(),
+            episodes: [],
+          };
+          lib.itemsMap.set(item.id, showEntry);
+        }
+
+        showEntry.episodes.push({
+          episodeId: ep.id,
+          seasonNumber: ep.season_number,
+          episodeNumber: ep.episode_number,
+          title: ep.title,
+          sizeBytes: st.sizeBytes,
+          exclusiveBytes: isExclusive ? st.sizeBytes : 0,
+          downloadedAt,
+          linkedAt: normalizeUtcIso(uEpRow?.linked_at) || downloadedAt,
+          lastPlayedAt: pb.lastPlayedAt,
+          played: pb.played,
+          playedPct: pb.playedPct,
+          playCount: pb.playCount,
+          playingNow: pb.playingNow,
+          pinned: Boolean(uEpRow?.pinned),
+          sharedWith,
+          ownerCount: validOwners.length,
+        });
+
+        showEntry.sizeBytes += st.sizeBytes;
+        if (isExclusive) showEntry.exclusiveBytes += st.sizeBytes;
+        showEntry.episodeCount++;
+        if (pb.played) showEntry.watchedEpisodesCount++;
+        if (pb.playingNow) showEntry.playingNow = true;
+        for (const sw of sharedWith) showEntry.sharedWithMap.set(sw.userId, sw);
+
+        if (downloadedAt && (!showEntry.downloadedAt || Date.parse(downloadedAt) > Date.parse(showEntry.downloadedAt))) {
+          showEntry.downloadedAt = downloadedAt;
+        }
+        if (pb.lastPlayedAt && (!showEntry.lastPlayedAt || Date.parse(pb.lastPlayedAt) > Date.parse(showEntry.lastPlayedAt))) {
+          showEntry.lastPlayedAt = pb.lastPlayedAt;
+        }
+
+        lib.totalBytes += st.sizeBytes;
+        if (isExclusive) lib.exclusiveBytes += st.sizeBytes;
+        lib.episodeCount++;
+      }
+    }
+
+    // 6. Detectar carpetas huérfanas en _pool que ni siquiera figuren en SQLite
+    for (const catKey of ['movies', 'series', 'anime']) {
+      const catDir = path.join(cfg.mediaRoot, '_pool', catKey);
+      if (!fs.existsSync(catDir)) continue;
+      let dirs;
+      try {
+        dirs = fs.readdirSync(catDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of dirs) {
+        if (!ent.isDirectory()) continue;
+        const full = path.join(catDir, ent.name);
+        const untracked = scanDirStats(full, { seenInodes: poolInodes, videosOnly: true });
+        if (untracked.bytes > 0) {
+          if (catKey === 'movies') poolMoviesBytes += untracked.bytes;
+          else if (catKey === 'anime') poolAnimeBytes += untracked.bytes;
+          else poolSeriesBytes += untracked.bytes;
+          orphans.push({
+            kind: 'orphan_pool',
+            category: catKey,
+            folderName: ent.name,
+            title: ent.name,
+            sizeBytes: untracked.bytes,
+            videoCount: untracked.videoCount,
+            downloadedAt: untracked.newestMtimeIso,
+            reason: 'Carpeta en _pool no registrada en la base de datos',
+          });
+        }
+      }
+    }
+
+    // 7. Descargas activas y residuos en /data/downloads
+    const activeEps = this.db.getActiveEpisodeDownloads();
+    const activeMovies = this.db.getActiveMovieDownloads();
+    const activeTorrentNames = new Set();
+    for (const t of qbitTorrents || []) {
+      if (t.name) activeTorrentNames.add(String(t.name));
+      if (t.content_path) {
+        const rel = String(t.content_path).replace(/\\/g, '/').split('/downloads/')[1];
+        if (rel) activeTorrentNames.add(rel.split('/')[0]);
+      }
+    }
+
+    let downloadsBytes = 0;
+    const downloadSeenInodes = new Set(poolInodes);
+    if (cfg.downloadsRoot && fs.existsSync(cfg.downloadsRoot)) {
+      let dlEntries = [];
+      try {
+        dlEntries = fs.readdirSync(cfg.downloadsRoot, { withFileTypes: true });
+      } catch {
+        dlEntries = [];
+      }
+      const nowMs = Date.now();
+      for (const ent of dlEntries) {
+        if (ent.name.startsWith('.')) continue;
+        const full = path.join(cfg.downloadsRoot, ent.name);
+        let entryBytes = 0;
+        let newestIso = null;
+        if (ent.isDirectory()) {
+          const ds = scanDirStats(full, { seenInodes: downloadSeenInodes, videosOnly: false });
+          entryBytes = ds.bytes;
+          newestIso = ds.newestMtimeIso;
+        } else {
+          const st = safeStat(full);
+          if (st && !downloadSeenInodes.has(st.inodeKey)) {
+            downloadSeenInodes.add(st.inodeKey);
+            entryBytes = st.sizeBytes;
+            newestIso = st.mtimeIso;
+          }
+        }
+        downloadsBytes += entryBytes;
+
+        const isActiveInQbit = activeTorrentNames.has(ent.name);
+        const entryStat = safeStat(full);
+        const ageMs = entryStat ? nowMs - entryStat.mtimeMs : 0;
+        if (!isActiveInQbit && entryBytes > 0 && ageMs > 120_000) {
+          orphans.push({
+            kind: 'orphan_download',
+            entryName: ent.name,
+            category: 'downloads',
+            title: ent.name,
+            sizeBytes: entryBytes,
+            downloadedAt: newestIso || entryStat?.mtimeIso || null,
+            reason: 'Residuo antiguo en /data/downloads sin descarga activa',
+          });
+        }
+      }
+    }
+
+    const activeDownloads = [
+      ...activeMovies.map((m) => {
+        const reqUids = this.db.getUsersClaimingItem(m.id).filter((u) => u !== 'default');
+        return {
+          kind: 'movie',
+          id: m.id,
+          tmdbId: m.tmdb_id,
+          title: m.title,
+          subtitle: m.year ? String(m.year) : 'Película',
+          status: m.status,
+          statusMessage: m.status_message,
+          progress: m.progress,
+          downloadSpeed: m.download_speed,
+          users: reqUids.map((u) => userReports.get(u)?.name || u),
+        };
+      }),
+      ...activeEps.map((e) => {
+        const it = allCatalogById.get(e.item_id);
+        const reqUids = this.db.getUsersClaimingEpisode(e.id).filter((u) => u !== 'default');
+        return {
+          kind: 'episode',
+          id: e.id,
+          itemId: e.item_id,
+          tmdbId: it?.tmdb_id || null,
+          title: `${it?.title || 'Serie'} — S${pad2(e.season_number)}E${pad2(e.episode_number)}`,
+          subtitle: e.title,
+          status: e.status,
+          statusMessage: e.status_message,
+          progress: e.progress,
+          downloadSpeed: e.download_speed,
+          users: reqUids.map((u) => userReports.get(u)?.name || u),
+        };
+      }),
+    ];
+
+    // 8. Finalizar totales por usuario y ordenar
+    const users = [...userReports.values()]
+      .map((rep) => {
+        const finalizeShowLib = (lib) => {
+          const items = [...lib.itemsMap.values()]
+            .map((s) => {
+              const { sharedWithMap, ...rest } = s;
+              return {
+                ...rest,
+                sharedWith: [...sharedWithMap.values()],
+                episodes: s.episodes.sort(
+                  (a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber
+                ),
+              };
+            })
+            .sort((a, b) => b.sizeBytes - a.sizeBytes || a.title.localeCompare(b.title));
+          return {
+            totalBytes: lib.totalBytes,
+            exclusiveBytes: lib.exclusiveBytes,
+            count: items.length,
+            episodeCount: lib.episodeCount,
+            items,
+          };
+        };
+
+        const moviesLib = {
+          ...rep.libraries.movies,
+          items: rep.libraries.movies.items.sort((a, b) => b.sizeBytes - a.sizeBytes || a.title.localeCompare(b.title)),
+        };
+        const seriesLib = finalizeShowLib(rep.libraries.series);
+        const animeLib = finalizeShowLib(rep.libraries.anime);
+
+        const totalBytes = moviesLib.totalBytes + seriesLib.totalBytes + animeLib.totalBytes;
+        const exclusiveBytes = moviesLib.exclusiveBytes + seriesLib.exclusiveBytes + animeLib.exclusiveBytes;
+
+        return {
+          userId: rep.userId,
+          rawUserId: rep.rawUserId,
+          name: rep.name,
+          isAdmin: rep.isAdmin,
+          lastActivityDate: rep.lastActivityDate,
+          totalBytes,
+          exclusiveBytes,
+          sharedBytes: Math.max(0, totalBytes - exclusiveBytes),
+          counts: {
+            movies: moviesLib.count,
+            series: seriesLib.count,
+            anime: animeLib.count,
+            episodes: seriesLib.episodeCount + animeLib.episodeCount,
+            totalTitles: moviesLib.count + seriesLib.count + animeLib.count,
+          },
+          libraries: {
+            movies: moviesLib,
+            series: seriesLib,
+            anime: animeLib,
+          },
+        };
+      })
+      .sort((a, b) => b.totalBytes - a.totalBytes || a.name.localeCompare(b.name));
+
+    orphans.sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const poolTotalBytes = poolMoviesBytes + poolSeriesBytes + poolAnimeBytes;
+    const orphansBytes = orphans.reduce((acc, o) => acc + (o.sizeBytes || 0), 0);
+    const systemBytes = disk ? Math.max(0, disk.usedBytes - poolTotalBytes - downloadsBytes) : 0;
+
+    return {
+      generatedAt: new Date().toISOString(),
+      disk,
+      breakdown: {
+        moviesBytes: poolMoviesBytes,
+        seriesBytes: poolSeriesBytes,
+        animeBytes: poolAnimeBytes,
+        poolTotalBytes,
+        downloadsBytes,
+        orphansBytes,
+        systemBytes,
+      },
+      users,
+      activeDownloads,
+      orphans,
+    };
   }
 }

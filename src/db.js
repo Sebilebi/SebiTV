@@ -173,6 +173,10 @@ export class SebiDatabase {
       'ALTER TABLE catalog_items ADD COLUMN catalog_schema_ver INTEGER NOT NULL DEFAULT 1',
       'ALTER TABLE catalog_items ADD COLUMN torrent_file_index INTEGER',
       'ALTER TABLE catalog_items ADD COLUMN runtime_minutes INTEGER',
+      'ALTER TABLE catalog_items ADD COLUMN downloaded_at TEXT',
+      'ALTER TABLE episodes ADD COLUMN downloaded_at TEXT',
+      'ALTER TABLE user_items ADD COLUMN linked_at TEXT',
+      'ALTER TABLE user_episodes ADD COLUMN linked_at TEXT',
     ]) {
       try {
         this.db.exec(sql);
@@ -343,6 +347,7 @@ export class SebiDatabase {
       manualOverride: 'manual_override',
       rejectedHashesJson: 'rejected_hashes_json',
       watchedAt: 'watched_at',
+      downloadedAt: 'downloaded_at',
     };
     for (const [k, col] of Object.entries(map)) {
       if (fields[k] !== undefined) {
@@ -443,6 +448,7 @@ export class SebiDatabase {
       jellyfinEpisodeId: 'jellyfin_episode_id',
       manualOverride: 'manual_override',
       watched: 'watched',
+      downloadedAt: 'downloaded_at',
     };
     for (const [k, col] of Object.entries(map)) {
       if (fields[k] !== undefined) {
@@ -729,18 +735,27 @@ export class SebiDatabase {
     const wanted = patch.wanted !== undefined ? (patch.wanted ? 1 : 0) : existing?.wanted ?? 0;
     const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing?.pinned ?? 0;
     const watchedAt = patch.watchedAt !== undefined ? patch.watchedAt : existing?.watched_at ?? null;
+    let linkedAt = existing?.linked_at ?? null;
+    if (patch.linkedAt !== undefined) {
+      linkedAt = patch.linkedAt;
+    } else if (linked === 1 && !existing?.linked) {
+      linkedAt = new Date().toISOString();
+    } else if (linked === 0) {
+      linkedAt = null;
+    }
     this.db
       .prepare(
-        `INSERT INTO user_items (user_id, item_id, linked, wanted, pinned, watched_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO user_items (user_id, item_id, linked, wanted, pinned, watched_at, linked_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(user_id, item_id) DO UPDATE SET
            linked = excluded.linked,
            wanted = excluded.wanted,
            pinned = excluded.pinned,
            watched_at = excluded.watched_at,
+           linked_at = excluded.linked_at,
            updated_at = datetime('now')`
       )
-      .run(uid, Number(itemId), linked, wanted, pinned, watchedAt);
+      .run(uid, Number(itemId), linked, wanted, pinned, watchedAt, linkedAt);
   }
 
   getUserSeasonsMap(userId, itemId) {
@@ -801,18 +816,27 @@ export class SebiDatabase {
     const wanted = patch.wanted !== undefined ? (patch.wanted ? 1 : 0) : existing?.wanted ?? 0;
     const pinned = patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : existing?.pinned ?? 0;
     const watched = patch.watched !== undefined ? (patch.watched ? 1 : 0) : existing?.watched ?? 0;
+    let linkedAt = existing?.linked_at ?? null;
+    if (patch.linkedAt !== undefined) {
+      linkedAt = patch.linkedAt;
+    } else if (linked === 1 && !existing?.linked) {
+      linkedAt = new Date().toISOString();
+    } else if (linked === 0) {
+      linkedAt = null;
+    }
     this.db
       .prepare(
-        `INSERT INTO user_episodes (user_id, episode_id, item_id, linked, wanted, pinned, watched, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        `INSERT INTO user_episodes (user_id, episode_id, item_id, linked, wanted, pinned, watched, linked_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
          ON CONFLICT(user_id, episode_id) DO UPDATE SET
            linked = excluded.linked,
            wanted = excluded.wanted,
            pinned = excluded.pinned,
            watched = excluded.watched,
+           linked_at = excluded.linked_at,
            updated_at = datetime('now')`
       )
-      .run(uid, Number(episodeId), Number(itemId), linked, wanted, pinned, watched);
+      .run(uid, Number(episodeId), Number(itemId), linked, wanted, pinned, watched, linkedAt);
   }
 
   isEpisodePinnedForUser(userId, episodeRow) {
@@ -897,6 +921,36 @@ export class SebiDatabase {
     return this.db
       .prepare("SELECT * FROM user_items WHERE item_id = ? AND user_id != 'default' AND linked = 1")
       .all(Number(itemId));
+  }
+
+  listAvailableMovies() {
+    return this.db
+      .prepare("SELECT * FROM catalog_items WHERE media_type = 'movie' AND status = 'available'")
+      .all();
+  }
+
+  listAvailableEpisodes() {
+    return this.db
+      .prepare("SELECT * FROM episodes WHERE status = 'available' ORDER BY item_id ASC, season_number ASC, episode_number ASC")
+      .all();
+  }
+
+  listAllLinkedUserItems() {
+    return this.db
+      .prepare("SELECT * FROM user_items WHERE user_id != 'default' AND linked = 1")
+      .all();
+  }
+
+  listAllLinkedUserEpisodes() {
+    return this.db
+      .prepare("SELECT * FROM user_episodes WHERE user_id != 'default' AND linked = 1")
+      .all();
+  }
+
+  clearUserSeriesPins(userId, itemId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    this.db.prepare('UPDATE user_seasons SET pinned = 0 WHERE user_id = ? AND item_id = ?').run(uid, Number(itemId));
+    this.db.prepare('UPDATE user_items SET pinned = 0 WHERE user_id = ? AND item_id = ?').run(uid, Number(itemId));
   }
 
   close() {
