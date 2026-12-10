@@ -3501,7 +3501,7 @@
             state.storageUi.selectedKey === '__orphans__' ? 'active' : ''
           }" data-st-user="__orphans__">
             <div class="sebitv-st-user-head">
-              <span class="sebitv-st-user-name">${ico('warning', 'sm')}<span>Sin usuario / Huérfanos</span></span>
+              <span class="sebitv-st-user-name">${ico('warning', 'sm')}<span>Huérfanos</span></span>
               <span class="sebitv-st-user-size">${esc(formatStorageBytes(bd.orphansBytes))}</span>
             </div>
             <div class="sebitv-st-user-libs">

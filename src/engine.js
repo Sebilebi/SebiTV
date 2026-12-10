@@ -4123,8 +4123,14 @@ export class SebiEngine {
       if (!p) return null;
       try {
         const st = fs.statSync(p);
+        const logicalBytes = Number(st.size) || 0;
+        const allocatedBytes =
+          typeof st.blocks === 'number' && Number.isFinite(st.blocks) && st.blocks >= 0
+            ? Math.min(logicalBytes, st.blocks * 512)
+            : logicalBytes;
         return {
-          sizeBytes: Number(st.size) || 0,
+          sizeBytes: logicalBytes,
+          allocatedBytes,
           mtimeMs: Number(st.mtimeMs) || 0,
           mtimeIso: Number.isFinite(st.mtimeMs) ? new Date(st.mtimeMs).toISOString() : null,
           inodeKey: `${st.dev}:${st.ino}`,
@@ -4135,7 +4141,7 @@ export class SebiEngine {
       }
     };
 
-    const scanDirStats = (dirPath, { seenInodes = null, videosOnly = false } = {}) => {
+    const scanDirStats = (dirPath, { seenInodes = null, videosOnly = false, useAllocated = false } = {}) => {
       let bytes = 0;
       let videoCount = 0;
       let newestMtimeMs = 0;
@@ -4159,7 +4165,7 @@ export class SebiEngine {
               if (seenInodes.has(st.inodeKey)) continue;
               seenInodes.add(st.inodeKey);
             }
-            bytes += st.sizeBytes;
+            bytes += useAllocated ? st.allocatedBytes : st.sizeBytes;
             if (isVid) {
               videoCount++;
               if (st.mtimeMs > newestMtimeMs) newestMtimeMs = st.mtimeMs;
@@ -4713,14 +4719,14 @@ export class SebiEngine {
         let entryBytes = 0;
         let newestIso = null;
         if (ent.isDirectory()) {
-          const ds = scanDirStats(full, { seenInodes: downloadSeenInodes, videosOnly: false });
+          const ds = scanDirStats(full, { seenInodes: downloadSeenInodes, videosOnly: false, useAllocated: true });
           entryBytes = ds.bytes;
           newestIso = ds.newestMtimeIso;
         } else {
           const st = safeStat(full);
           if (st && !downloadSeenInodes.has(st.inodeKey)) {
             downloadSeenInodes.add(st.inodeKey);
-            entryBytes = st.sizeBytes;
+            entryBytes = st.allocatedBytes;
             newestIso = st.mtimeIso;
           }
         }
