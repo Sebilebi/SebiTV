@@ -14,6 +14,7 @@ import {
   RemoteAuthGate,
   isExternalDomainRequest,
   proxyHttpToJellyfin,
+  proxyPlaybackInfoToJellyfin,
   attachJellyfinWebSocketProxy,
 } from './remote-gate.js';
 
@@ -1134,6 +1135,10 @@ export function createSebiApp() {
               ...pubInfo,
               LocalAddress: `${proto}://${req.headers.host}`,
             });
+            return;
+          }
+          if (req.method === 'POST' && /^(?:\/users\/[^/]+)?\/items\/[^/]+\/playbackinfo$/i.test(pathname)) {
+            await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname);
             return;
           }
           proxyHttpToJellyfin(req, res, getConfig().jellyfinUrl);

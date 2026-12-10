@@ -25,6 +25,7 @@ import {
 import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
+import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
 
 test('Parser de ext.to y Nyaa extraen filas, tamaños, semillas e IDs correctamente', () => {
   const sampleExtHtml = `
@@ -4505,5 +4506,163 @@ test('v1.8.12: Bloqueo de Blu-rays Región A (QxR/SAMPA/NTSC "English French Spa
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.8.13: sanea DeviceProfile de Jellyfin for Android en PlaybackInfo para evitar MediaCodecVideoRenderer error en transcodificación 4K H.264', async () => {
+  const { default: http } = await import('node:http');
+
+  // 1. Móvil Android sin HEVC Main 10 (ej. Redmi Note 13 Pro 4G Helio G99 / OUKITEL WP4 Helio A22):
+  //    DeviceProfileBuilder.kt envía TranscodingProfiles h264/ts sin condiciones y CodecProfiles solo en "mpegts" (no "ts")
+  const nonMain10Payload = {
+    MaxStreamingBitrate: 120000000,
+    DeviceProfile: {
+      Name: 'Jellyfin for Android',
+      MaxStreamingBitrate: 120000000,
+      TranscodingProfiles: [
+        { Type: 'Video', Container: 'ts', VideoCodec: 'h264', AudioCodec: 'aac,ac3,eac3', Protocol: 'hls', Conditions: [] },
+        { Type: 'Video', Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'aac,ac3,eac3', Protocol: 'hls', Conditions: [] },
+        { Type: 'Audio', Container: 'mp3', VideoCodec: '', AudioCodec: 'mp3', Protocol: 'http', Conditions: [] },
+      ],
+      CodecProfiles: [
+        {
+          Type: 'Video',
+          Container: 'mkv',
+          Codec: 'hevc',
+          ApplyConditions: [],
+          Conditions: [{ Condition: 'EqualsAny', Property: 'VideoProfile', Value: 'main', IsRequired: false }],
+        },
+        {
+          Type: 'Video',
+          Container: 'mpegts',
+          Codec: 'h264',
+          ApplyConditions: [],
+          Conditions: [{ Condition: 'EqualsAny', Property: 'VideoProfile', Value: 'high 10|high|main|baseline', IsRequired: false }],
+        },
+      ],
+    },
+  };
+
+  const res1 = sanitizeAndroidPlaybackInfoPayload(nonMain10Payload);
+  assert.equal(res1.modified, true);
+  assert.equal(res1.hasHevcMain10, false);
+  assert.equal(res1.directPlayCapped, true);
+
+  // TranscodingProfiles de vídeo limitados a 1920x1080 <= 16 Mbps (audio intacto)
+  const tsTranscode = res1.payload.DeviceProfile.TranscodingProfiles[0];
+  assert.equal(tsTranscode.Conditions.find((c) => c.Property === 'Width')?.Value, '1920');
+  assert.equal(tsTranscode.Conditions.find((c) => c.Property === 'Height')?.Value, '1080');
+  assert.equal(tsTranscode.Conditions.find((c) => c.Property === 'VideoBitrate')?.Value, '16000000');
+  assert.equal(res1.payload.DeviceProfile.TranscodingProfiles[2].Conditions.length, 0);
+
+  // CodecProfile dedicado para ts/h264 añadido (corrige el desajuste mpegts vs ts de DeviceProfileBuilder.kt)
+  const tsCodec = res1.payload.DeviceProfile.CodecProfiles.find((cp) => cp.Container === 'ts' && cp.Codec === 'h264');
+  assert.ok(tsCodec, 'Debe inyectar CodecProfile para container=ts y codec=h264');
+  assert.equal(tsCodec.Conditions.find((c) => c.Property === 'VideoProfile')?.Value, 'high|main|baseline');
+  assert.equal(tsCodec.Conditions.find((c) => c.Property === 'VideoLevel')?.Value, '41');
+  assert.equal(tsCodec.Conditions.find((c) => c.Property === 'Width')?.Value, '1920');
+  assert.equal(tsCodec.Conditions.find((c) => c.Property === 'Height')?.Value, '1080');
+  assert.equal(tsCodec.Conditions.find((c) => c.Property === 'VideoBitrate')?.Value, '16000000');
+
+  // En móvil sin Main 10: Direct Play limitado a 1080p y high 10 eliminado de h264
+  const mkvHevc = res1.payload.DeviceProfile.CodecProfiles.find((cp) => cp.Container === 'mkv' && cp.Codec === 'hevc');
+  assert.equal(mkvHevc.Conditions.find((c) => c.Property === 'Width')?.Value, '1920');
+  assert.equal(mkvHevc.Conditions.find((c) => c.Property === 'Height')?.Value, '1080');
+  const mpegtsH264 = res1.payload.DeviceProfile.CodecProfiles.find((cp) => cp.Container === 'mpegts' && cp.Codec === 'h264');
+  assert.equal(mpegtsH264.Conditions.find((c) => c.Property === 'VideoProfile')?.Value, 'high|main|baseline');
+  assert.equal(mpegtsH264.Conditions.find((c) => c.Property === 'VideoLevel')?.Value, '41');
+
+  // 2. Móvil Android CON HEVC Main 10 (ej. gama alta): mantiene Direct Play 4K HEVC intacto pero protege transcodificación H.264
+  const main10Payload = {
+    DeviceProfile: {
+      Name: 'Jellyfin for Android',
+      TranscodingProfiles: [
+        {
+          Type: 'Video',
+          Container: 'ts',
+          VideoCodec: 'h264',
+          AudioCodec: 'aac,eac3',
+          Protocol: 'hls',
+          Conditions: [{ Condition: 'LessThanEqual', Property: 'VideoBitrate', Value: '8000000', IsRequired: false }],
+        },
+      ],
+      CodecProfiles: [
+        {
+          Type: 'Video',
+          Container: 'mkv',
+          Codec: 'hevc',
+          ApplyConditions: [],
+          Conditions: [{ Condition: 'EqualsAny', Property: 'VideoProfile', Value: 'main|main 10', IsRequired: false }],
+        },
+      ],
+    },
+  };
+  const res2 = sanitizeAndroidPlaybackInfoPayload(main10Payload);
+  assert.equal(res2.modified, true);
+  assert.equal(res2.hasHevcMain10, true);
+  assert.equal(res2.directPlayCapped, false);
+  // Conserva límites más estrictos ya impuestos por el cliente (8 Mbps < 16 Mbps)
+  assert.equal(res2.payload.DeviceProfile.TranscodingProfiles[0].Conditions.find((c) => c.Property === 'VideoBitrate')?.Value, '8000000');
+  // No limita Direct Play 4K HEVC en móviles compatibles con Main 10
+  assert.equal(res2.payload.DeviceProfile.CodecProfiles[0].Conditions.find((c) => c.Property === 'Width'), undefined);
+
+  // 3. Reproductor externo (VLC/MPV) y Jellyfin Web no deben modificarse jamás
+  const extRes = sanitizeAndroidPlaybackInfoPayload({
+    DeviceProfile: { Name: 'Jellyfin for Android External Player', TranscodingProfiles: [] },
+  });
+  assert.equal(extRes.modified, false);
+
+  const webRes = sanitizeAndroidPlaybackInfoPayload({
+    DeviceProfile: {
+      Name: 'Chrome Android',
+      TranscodingProfiles: [{ Type: 'Video', Container: 'mp4', VideoCodec: 'hevc', Conditions: [] }],
+    },
+  });
+  assert.equal(webRes.modified, false);
+
+  // 4. Integración HTTP real de proxyPlaybackInfoToJellyfin (Content-Length actualizado y passthrough sin tocar Web)
+  let receivedBody = null;
+  let receivedContentLength = null;
+  const upstreamSrv = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    receivedBody = Buffer.concat(chunks).toString('utf8');
+    receivedContentLength = Number(req.headers['content-length']);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => upstreamSrv.listen(0, '127.0.0.1', r));
+  const upPort = upstreamSrv.address().port;
+
+  const proxySrv = http.createServer((req, res) => {
+    proxyPlaybackInfoToJellyfin(req, res, `http://127.0.0.1:${upPort}`, '/Items/abc/PlaybackInfo');
+  });
+  await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r));
+  const pxPort = proxySrv.address().port;
+
+  try {
+    const androidPost = {
+      DeviceProfile: {
+        Name: 'Jellyfin for Android',
+        TranscodingProfiles: [{ Type: 'Video', Container: 'ts', VideoCodec: 'h264', AudioCodec: 'eac3', Protocol: 'hls', Conditions: [] }],
+        CodecProfiles: [],
+      },
+    };
+    const r1 = await fetch(`http://127.0.0.1:${pxPort}/Items/abc/PlaybackInfo`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'MediaBrowser Client="Jellyfin for Android", Device="OUKITEL WP4", DeviceId="dev1", Version="2.7.3"',
+      },
+      body: JSON.stringify(androidPost),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(receivedContentLength, Buffer.byteLength(receivedBody));
+    const fwdJson = JSON.parse(receivedBody);
+    assert.equal(fwdJson.DeviceProfile.TranscodingProfiles[0].Conditions.find((c) => c.Property === 'Width')?.Value, '1920');
+    assert.ok(fwdJson.DeviceProfile.CodecProfiles.some((cp) => cp.Container === 'ts' && cp.Codec === 'h264'));
+  } finally {
+    await new Promise((r) => proxySrv.close(r));
+    await new Promise((r) => upstreamSrv.close(r));
   }
 });

@@ -908,7 +908,241 @@ function stripInternalCookies(cookieHeader = '') {
     .join('; ');
 }
 
-export function proxyHttpToJellyfin(req, res, jellyfinUrl) {
+const ANDROID_TRANSCODE_MAX_WIDTH = 1920;
+const ANDROID_TRANSCODE_MAX_HEIGHT = 1080;
+const ANDROID_TRANSCODE_MAX_VIDEO_BITRATE = 16_000_000;
+const ANDROID_H264_MAX_LEVEL = 41;
+const DEFAULT_H264_PROFILES = 'high|main|baseline|constrained baseline';
+const MAX_PLAYBACK_INFO_BODY_BYTES = 1024 * 1024;
+
+function upsertMaxCondition(conditions, property, maxValue) {
+  const propLower = property.toLowerCase();
+  const existing = conditions.find(
+    (c) =>
+      String(c?.Property ?? c?.property ?? '').toLowerCase() === propLower &&
+      String(c?.Condition ?? c?.condition ?? '').toLowerCase() === 'lessthanequal'
+  );
+  if (existing) {
+    const valKey = Object.prototype.hasOwnProperty.call(existing, 'value') ? 'value' : 'Value';
+    const cur = Number(existing[valKey]);
+    if (!Number.isFinite(cur) || cur <= 0 || cur > maxValue) {
+      existing[valKey] = String(maxValue);
+    }
+    return;
+  }
+  conditions.push({
+    Condition: 'LessThanEqual',
+    Property: property,
+    Value: String(maxValue),
+    IsRequired: false,
+  });
+}
+
+function getOrCreateConditions(obj) {
+  if (Array.isArray(obj.Conditions)) return obj.Conditions;
+  if (Array.isArray(obj.conditions)) return obj.conditions;
+  obj.Conditions = [];
+  return obj.Conditions;
+}
+
+/**
+ * Jellyfin for Android (v2.7.x DeviceProfileBuilder.kt) envía TranscodingProfiles h264/ts sin
+ * límites de resolución, nivel ni bitrate, y genera CodecProfiles para "mpegts" en lugar de "ts".
+ * Al transcodificar 4K HDR/DV (p. ej. 3832x1600 HEVC Main 10) en móviles sin decodificador HW 4K
+ * (Helio G99 / Helio A22 / Redmi Note 13 Pro / OUKITEL WP4), Jellyfin emite H.264 4K a ~42 Mbps
+ * y ExoPlayer falla con "MediaCodecVideoRenderer error, index=0".
+ */
+export function sanitizeAndroidPlaybackInfoPayload(payload, authHeader = '') {
+  if (!payload || typeof payload !== 'object') return { modified: false, payload };
+  const profile = payload.DeviceProfile || payload.deviceProfile;
+  if (!profile || typeof profile !== 'object') return { modified: false, payload };
+
+  const profileName = String(profile.Name ?? profile.name ?? '').trim().toLowerCase();
+  if (/external\s*player/i.test(profileName)) {
+    return { modified: false, payload };
+  }
+  const isAndroidIntegrated =
+    profileName === 'jellyfin for android' ||
+    (!profileName && /Client="Jellyfin(?:%20|\+|\s)+for(?:%20|\+|\s)+Android"/i.test(String(authHeader || '')));
+  if (!isAndroidIntegrated) {
+    return { modified: false, payload };
+  }
+
+  const transcodingProfiles = profile.TranscodingProfiles || profile.transcodingProfiles;
+  if (!Array.isArray(transcodingProfiles)) return { modified: false, payload };
+  const videoTranscodeProfiles = transcodingProfiles.filter(
+    (tp) => tp && String(tp.Type ?? tp.type ?? '').toLowerCase() === 'video'
+  );
+  if (videoTranscodeProfiles.length === 0) return { modified: false, payload };
+
+  for (const tp of videoTranscodeProfiles) {
+    const conds = getOrCreateConditions(tp);
+    upsertMaxCondition(conds, 'Width', ANDROID_TRANSCODE_MAX_WIDTH);
+    upsertMaxCondition(conds, 'Height', ANDROID_TRANSCODE_MAX_HEIGHT);
+    upsertMaxCondition(conds, 'VideoBitrate', ANDROID_TRANSCODE_MAX_VIDEO_BITRATE);
+  }
+
+  if (!Array.isArray(profile.CodecProfiles) && !Array.isArray(profile.codecProfiles)) {
+    profile.CodecProfiles = [];
+  }
+  const codecProfiles = profile.CodecProfiles || profile.codecProfiles;
+
+  const hasHevcMain10 = codecProfiles.some((cp) => {
+    if (!cp || String(cp.Type ?? cp.type ?? '').toLowerCase() !== 'video') return false;
+    if (String(cp.Codec ?? cp.codec ?? '').toLowerCase() !== 'hevc') return false;
+    const conds = cp.Conditions || cp.conditions || [];
+    return conds.some(
+      (c) =>
+        String(c?.Property ?? c?.property ?? '').toLowerCase() === 'videoprofile' &&
+        /\bmain\s*10\b/i.test(String(c?.Value ?? c?.value ?? ''))
+    );
+  });
+
+  let safeH264Profiles = DEFAULT_H264_PROFILES;
+  for (const cp of codecProfiles) {
+    if (!cp || String(cp.Type ?? cp.type ?? '').toLowerCase() !== 'video') continue;
+    const codec = String(cp.Codec ?? cp.codec ?? '').toLowerCase();
+    const conds = getOrCreateConditions(cp);
+
+    if (codec === 'h264') {
+      for (const c of conds) {
+        if (String(c?.Property ?? c?.property ?? '').toLowerCase() !== 'videoprofile') continue;
+        const valKey = Object.prototype.hasOwnProperty.call(c, 'value') ? 'value' : 'Value';
+        const parts = String(c[valKey] || '')
+          .split('|')
+          .map((s) => s.trim())
+          .filter((s) => s && !/(?:^|\s)10(?:\s|$)|high\s*10|main\s*10/i.test(s));
+        if (parts.length > 0) {
+          const joined = parts.join('|');
+          c[valKey] = joined;
+          if (safeH264Profiles === DEFAULT_H264_PROFILES) safeH264Profiles = joined;
+        }
+      }
+    }
+
+    if (!hasHevcMain10) {
+      upsertMaxCondition(conds, 'Width', ANDROID_TRANSCODE_MAX_WIDTH);
+      upsertMaxCondition(conds, 'Height', ANDROID_TRANSCODE_MAX_HEIGHT);
+      if (codec === 'h264') {
+        upsertMaxCondition(conds, 'VideoLevel', ANDROID_H264_MAX_LEVEL);
+      }
+    }
+  }
+
+  let tsH264Profile = codecProfiles.find((cp) => {
+    if (!cp || String(cp.Type ?? cp.type ?? '').toLowerCase() !== 'video') return false;
+    if (String(cp.Codec ?? cp.codec ?? '').toLowerCase() !== 'h264') return false;
+    const containers = String(cp.Container ?? cp.container ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase());
+    return containers.includes('ts');
+  });
+
+  if (!tsH264Profile) {
+    tsH264Profile = {
+      Type: 'Video',
+      Container: 'ts',
+      Codec: 'h264',
+      ApplyConditions: [],
+      Conditions: [
+        {
+          Condition: 'EqualsAny',
+          Property: 'VideoProfile',
+          Value: safeH264Profiles,
+          IsRequired: false,
+        },
+      ],
+    };
+    codecProfiles.push(tsH264Profile);
+  }
+
+  const tsConds = getOrCreateConditions(tsH264Profile);
+  upsertMaxCondition(tsConds, 'VideoLevel', ANDROID_H264_MAX_LEVEL);
+  upsertMaxCondition(tsConds, 'Width', ANDROID_TRANSCODE_MAX_WIDTH);
+  upsertMaxCondition(tsConds, 'Height', ANDROID_TRANSCODE_MAX_HEIGHT);
+  upsertMaxCondition(tsConds, 'VideoBitrate', ANDROID_TRANSCODE_MAX_VIDEO_BITRATE);
+
+  return {
+    modified: true,
+    hasHevcMain10,
+    directPlayCapped: !hasHevcMain10,
+    payload,
+  };
+}
+
+export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathname = '') {
+  if (req.headers['content-encoding']) {
+    proxyHttpToJellyfin(req, res, jellyfinUrl);
+    return;
+  }
+
+  const chunks = [];
+  let total = 0;
+  try {
+    for await (const chunk of req) {
+      total += chunk.length;
+      if (total > MAX_PLAYBACK_INFO_BODY_BYTES) {
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+        }
+        res.end('Payload demasiado grande');
+        return;
+      }
+      chunks.push(chunk);
+    }
+  } catch {
+    return;
+  }
+
+  const rawBuf = Buffer.concat(chunks);
+  if (rawBuf.length === 0) {
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    return;
+  }
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawBuf.toString('utf8'));
+  } catch {
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    return;
+  }
+
+  const authHdr = `${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`;
+  const sanitized = sanitizeAndroidPlaybackInfoPayload(parsed, authHdr);
+  if (!sanitized.modified) {
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    return;
+  }
+
+  const devMatch = authHdr.match(/Device="([^"]+)"/i);
+  let deviceName = devMatch ? devMatch[1] : 'Android';
+  try {
+    deviceName = decodeURIComponent(deviceName.replace(/\+/g, ' '));
+  } catch {
+    // mantener valor original si no es URI válido
+  }
+
+  logger.info(
+    'PLAYBACK',
+    'android.profile_sanitized',
+    `Perfil ExoPlayer Android ajustado a 1080p H.264 L4.1 <=16 Mbps (${deviceName})`,
+    {
+      deviceName,
+      pathname,
+      hasHevcMain10: sanitized.hasHevcMain10,
+      directPlayCapped: sanitized.directPlayCapped,
+      maxWidth: ANDROID_TRANSCODE_MAX_WIDTH,
+      maxHeight: ANDROID_TRANSCODE_MAX_HEIGHT,
+      maxVideoBitrate: ANDROID_TRANSCODE_MAX_VIDEO_BITRATE,
+    }
+  );
+
+  const patchedBuf = Buffer.from(JSON.stringify(sanitized.payload), 'utf8');
+  proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: patchedBuf });
+}
+
+export function proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody = null } = {}) {
   const target = new URL(jellyfinUrl);
   const lib = target.protocol === 'https:' ? https : http;
   const fwdHeaders = { ...req.headers };
@@ -922,6 +1156,14 @@ export function proxyHttpToJellyfin(req, res, jellyfinUrl) {
     fwdHeaders['x-real-ip'] = req.headers['cf-connecting-ip'];
   }
   fwdHeaders.host = target.host;
+
+  let bodyBuf = null;
+  if (overrideBody !== null) {
+    bodyBuf = Buffer.isBuffer(overrideBody) ? overrideBody : Buffer.from(String(overrideBody), 'utf8');
+    delete fwdHeaders['transfer-encoding'];
+    delete fwdHeaders.expect;
+    fwdHeaders['content-length'] = String(bodyBuf.length);
+  }
 
   const upstream = lib.request(
     {
@@ -949,7 +1191,11 @@ export function proxyHttpToJellyfin(req, res, jellyfinUrl) {
   res.on('close', () => {
     if (!res.writableEnded) upstream.destroy();
   });
-  req.pipe(upstream);
+  if (bodyBuf !== null) {
+    upstream.end(bodyBuf);
+  } else {
+    req.pipe(upstream);
+  }
 }
 
 export function attachJellyfinWebSocketProxy(server, getConfig, gate) {
