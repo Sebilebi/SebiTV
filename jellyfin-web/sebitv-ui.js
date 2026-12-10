@@ -231,8 +231,7 @@
 
   function renderCardHtml(card) {
     const img = card.posterUrl || posterPlaceholder(card.title);
-    const isReady = card.localStatus === 'available';
-    const isCached = card.localStatus === 'cached';
+    const isReady = card.localStatus === 'available' || card.localStatus === 'cached';
     const typeLabel = card.isAnime ? 'Anime' : card.mediaType === 'movie' ? 'Película' : 'Serie';
     return `
       <div class="sebitv-card" data-sebi-card="1" data-type="${esc(card.mediaType)}" data-tmdb="${esc(card.tmdbId)}">
@@ -241,9 +240,7 @@
           <span class="sebitv-card-tag">${typeLabel}</span>
           ${
             isReady
-              ? `<span class="sebitv-card-ready" title="Disponible en tu biblioteca">${ico('check', 'sm')}</span>`
-              : isCached
-              ? `<span class="sebitv-card-ready" style="background:#00a4dc;color:#fff;" title="Ya descargada en servidor (activación instantánea)">${ico('storage', 'sm')}</span>`
+              ? `<span class="sebitv-card-ready" title="Disponible para reproducir">${ico('check', 'sm')}</span>`
               : ''
           }
         </div>
@@ -738,22 +735,24 @@
 
       let heroButtonsHtml = '';
       if (mediaType === 'movie') {
-        if (item.status === 'available') {
+        if (item.status === 'available' || item.status === 'cached') {
+          const isLinkedToMe = item.status === 'available';
           heroButtonsHtml = `
             <button class="sebitv-pill-btn play-ready" id="sebitv-play-movie">${ico('play')}<span>Play</span></button>
-            <button class="sebitv-pill-btn ${item.pinned ? 'pinned' : 'secondary'}" id="sebitv-pin-movie">
-              ${ico('pin', 'sm')}<span>${item.pinned ? 'Fijada (No borrar)' : 'Fijar película'}</span>
-            </button>
-            <button class="sebitv-pill-btn danger" id="sebitv-del-movie">${ico('trash', 'sm')}<span>${
-              state.isJellyfinAdmin === true ? 'Desinstalar vídeo' : 'Quitar de mi perfil'
-            }</span></button>
-          `;
-        } else if (item.status === 'cached') {
-          heroButtonsHtml = `
-            <button class="sebitv-pill-btn" id="sebitv-dl-movie">${ico('check', 'sm')}<span>Activar en mi perfil (Ya descargada · 0 s)</span></button>
             ${
-              state.isJellyfinAdmin === true
-                ? `<button class="sebitv-pill-btn danger" id="sebitv-del-movie" title="Eliminar archivo del servidor">${ico('trash', 'sm')}<span>Desinstalar vídeo</span></button>`
+              isLinkedToMe
+                ? `<button class="sebitv-pill-btn ${item.pinned ? 'pinned' : 'secondary'}" id="sebitv-pin-movie">
+                    ${ico('pin', 'sm')}<span>${item.pinned ? 'Fijada (No borrar)' : 'Fijar película'}</span>
+                  </button>`
+                : ''
+            }
+            ${
+              isLinkedToMe || state.isJellyfinAdmin === true
+                ? `<button class="sebitv-pill-btn danger" id="sebitv-del-movie" title="${
+                    state.isJellyfinAdmin === true ? 'Eliminar archivo del servidor' : 'Quitar de mi perfil'
+                  }">${ico('trash', 'sm')}<span>${
+                    state.isJellyfinAdmin === true ? 'Desinstalar vídeo' : 'Quitar de mi perfil'
+                  }</span></button>`
                 : ''
             }
           `;
@@ -894,20 +893,15 @@
               Ventana automática activa: al reproducir un capítulo pre-descarga el siguiente (<strong>+1</strong>), conserva el anterior (<strong>-1</strong>) y limpia los antiguos no fijados.
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="sebitv-pill-btn" id="sebitv-dl-cur-season">
-                ${ico(
-                  epsInSeason.length > 0 && epsInSeason.every((e) => e.status === 'cached' || e.status === 'available')
-                    ? 'check'
-                    : 'download',
-                  'sm'
-                )}<span>${
-                  epsInSeason.length > 0 &&
-                  epsInSeason.some((e) => e.status === 'cached') &&
-                  epsInSeason.every((e) => e.status === 'cached' || e.status === 'available')
-                    ? `Activar ${curSeasonNum === 0 ? 'OVAs' : `Temporada ${curSeasonNum}`} (Ya descargada)`
-                    : `Descargar ${curSeasonNum === 0 ? 'OVAs / Especiales' : `Temporada ${curSeasonNum}`}`
-                }</span>
-              </button>
+              ${
+                epsInSeason.length > 0 && epsInSeason.every((e) => e.status === 'cached' || e.status === 'available')
+                  ? ''
+                  : `<button class="sebitv-pill-btn" id="sebitv-dl-cur-season">
+                      ${ico('download', 'sm')}<span>Descargar ${
+                        curSeasonNum === 0 ? 'OVAs / Especiales' : `Temporada ${curSeasonNum}`
+                      }</span>
+                    </button>`
+              }
               ${
                 registered
                   ? `<button class="sebitv-pill-btn ${seasonPinned ? 'pinned' : 'secondary'}" id="sebitv-pin-cur-season">
@@ -931,26 +925,24 @@
                 const thumb = ep.still_url || ep.stillUrl || backdrop || poster;
                 let actionHtml = '';
 
-                if (ep.status === 'available') {
+                if (ep.status === 'available' || ep.status === 'cached') {
+                  const epLinkedToMe = ep.status === 'available';
                   actionHtml = `
                     <button class="sebitv-pill-btn play-ready" data-ep-play="1" data-epid="${ep.id}" data-jfid="${esc(
                       ep.jellyfin_episode_id || item.jellyfin_id || ''
                     )}">${ico('play')}<span>Play</span></button>
-                    <button class="sebitv-pill-btn icon-only ${ep.pinned ? 'pinned' : 'secondary'}" data-ep-pin="${ep.id}" data-pinned="${
-                      ep.ownPinned ? '1' : '0'
-                    }" title="Fijar para no borrar automáticamente">${ico('pin', 'sm')}</button>
-                    <button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="${
-                      state.isJellyfinAdmin === true ? 'Quitar / Desinstalar archivo' : 'Quitar de mi perfil'
-                    }">${ico('trash', 'sm')}</button>
-                  `;
-                } else if (ep.status === 'cached') {
-                  actionHtml = `
-                    <button class="sebitv-pill-btn" data-ep-dl="1" data-epid="${ep.id || ''}" data-s="${sNum}" data-e="${epNum}" title="El archivo ya está descargado en el servidor; se activa al instante sin volver a descargarlo">
-                      ${ico('check', 'sm')}<span>Activar (0 s)</span>
-                    </button>
                     ${
-                      state.isJellyfinAdmin === true
-                        ? `<button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="Eliminar archivo del servidor">${ico('trash', 'sm')}</button>`
+                      epLinkedToMe
+                        ? `<button class="sebitv-pill-btn icon-only ${ep.pinned ? 'pinned' : 'secondary'}" data-ep-pin="${ep.id}" data-pinned="${
+                            ep.ownPinned ? '1' : '0'
+                          }" title="Fijar para no borrar automáticamente">${ico('pin', 'sm')}</button>`
+                        : ''
+                    }
+                    ${
+                      epLinkedToMe || state.isJellyfinAdmin === true
+                        ? `<button class="sebitv-pill-btn icon-only danger" data-ep-del="${ep.id}" title="${
+                            state.isJellyfinAdmin === true ? 'Eliminar archivo del servidor' : 'Quitar de mi perfil'
+                          }">${ico('trash', 'sm')}</button>`
                         : ''
                     }
                   `;
@@ -1024,11 +1016,6 @@
                         <span class="sebitv-ep-code">${code}</span>
                         <span>${esc(ep.title)}</span>
                         ${ep.watched ? `<span class="sebitv-watched-tag">${ico('check', 'sm')}<span>Visto</span></span>` : ''}
-                        ${
-                          ep.status === 'cached'
-                            ? `<span class="sebitv-rule-pill" style="color:var(--sebi-accent);border-color:rgba(0,164,220,0.35);">Ya descargado</span>`
-                            : ''
-                        }
                       </div>
                       <div class="sebitv-ep-desc">${esc(ep.overview || 'Sin descripción disponible.')}</div>
                       ${
@@ -3810,9 +3797,9 @@
           `;
         } else if (ep.status === 'cached') {
           banner.innerHTML = `
-            <div><strong>Ya descargado en el servidor:</strong> Actívalo al instante para tu perfil sin volver a descargarlo.</div>
+            <div><strong>SebiTV:</strong> Capítulo listo para reproducir (${esc(cleanRule)}).</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="sebitv-pill-btn" id="sebitv-nat-dl-ep">${ico('check', 'sm')}<span>Activar Capítulo (0 s)</span></button>
+              <button class="sebitv-pill-btn play-ready" id="sebitv-nat-play-ep">${ico('play')}<span>Play</span></button>
               <button class="sebitv-pill-btn secondary" id="sebitv-nat-manage">Ver toda la serie</button>
               ${
                 state.isJellyfinAdmin === true
@@ -3852,6 +3839,24 @@
 
         detailContainer.prepend(banner);
 
+        const playNatBtn = banner.querySelector('#sebitv-nat-play-ep');
+        if (playNatBtn) {
+          playNatBtn.onclick = async () => {
+            playNatBtn.disabled = true;
+            playNatBtn.innerHTML = `${ico('spinner', 'sm sebitv-spin')}<span>Abriendo...</span>`;
+            await syncBrowserJellyfinToken();
+            const res = await api('/api/play-target', {
+              method: 'POST',
+              body: JSON.stringify({ mediaType: 'tv', itemId: item.id, episodeId: ep.id }),
+            });
+            if (res.jellyfinId) {
+              navigateToJellyfinItem(res.jellyfinId, { autoPlay: true });
+            } else {
+              playNatBtn.disabled = false;
+              playNatBtn.innerHTML = `${ico('spinner', 'sm sebitv-spin')}<span>Indexando (pulsa en 3s)</span>`;
+            }
+          };
+        }
         const dlBtn = banner.querySelector('#sebitv-nat-dl-ep');
         if (dlBtn) {
           dlBtn.onclick = async () => {

@@ -255,13 +255,18 @@ export function createSebiApp() {
 
         if (mediaType === 'movie') {
           let targetPath = item.file_path;
+          let freshlyLinked = false;
           if (callerUid !== 'default' && item.status === 'available' && item.file_path) {
-            targetPath = (await engine.linkMovieForUser(callerUid, item, { notify: false })) || engine.getUserMovieFilePath(callerUid, item);
+            const alreadyLinked = Boolean(db.getUserItem(callerUid, item.id)?.linked);
+            freshlyLinked = !alreadyLinked;
+            targetPath =
+              (await engine.linkMovieForUser(callerUid, item, { notify: freshlyLinked })) ||
+              engine.getUserMovieFilePath(callerUid, item);
           }
           let movJfId = null;
           if (targetPath) {
             const byPath = await jellyfin.findPlayableItemByPath(targetPath, {
-              maxWaitMs: 14000,
+              maxWaitMs: freshlyLinked ? 20000 : 14000,
               strictExactPath: callerUid !== 'default',
               userId: callerUid,
             });
@@ -279,16 +284,19 @@ export function createSebiApp() {
 
         const ep = db.getEpisodeById(Number(episodeId));
         let targetEpPath = ep?.file_path || null;
+        let freshlyLinkedEp = false;
         if (callerUid !== 'default' && ep?.status === 'available' && ep.file_path) {
+          const alreadyLinkedEp = Boolean(db.getUserEpisode(callerUid, ep.id)?.linked);
+          freshlyLinkedEp = !alreadyLinkedEp;
           targetEpPath =
-            (await engine.linkEpisodeForUser(callerUid, item, ep, { notify: false })) ||
+            (await engine.linkEpisodeForUser(callerUid, item, ep, { notify: freshlyLinkedEp })) ||
             engine.getUserEpisodeFilePath(callerUid, item, ep);
         }
 
         let epJfId = null;
         if (targetEpPath) {
           const byPath = await jellyfin.findPlayableItemByPath(targetEpPath, {
-            maxWaitMs: 14000,
+            maxWaitMs: freshlyLinkedEp ? 20000 : 14000,
             strictExactPath: callerUid !== 'default',
             userId: callerUid,
           });
@@ -455,17 +463,23 @@ export function createSebiApp() {
         const localMap = new Map(
           db.listCatalogItems().map((it) => [`${it.media_type}:${it.tmdb_id}`, it])
         );
+        const availTvItemIds = new Set(db.listAvailableEpisodes().map((e) => e.item_id));
         const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
         for (const sec of data.sections || []) {
           sec.items = sec.items.map((card) => {
             const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
             const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+            const hasDownloadedMedia = Boolean(
+              loc && (loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id)))
+            );
             const statusForUser =
               callerUid === 'default'
-                ? loc?.status || null
-                : uIt?.linked
+                ? hasDownloadedMedia
                   ? 'available'
-                  : loc?.status === 'available'
+                  : loc?.status || null
+                : uIt?.linked && hasDownloadedMedia
+                  ? 'available'
+                  : hasDownloadedMedia
                     ? 'cached'
                     : null;
             return {
@@ -487,17 +501,23 @@ export function createSebiApp() {
         const localMap = new Map(
           db.listCatalogItems().map((it) => [`${it.media_type}:${it.tmdb_id}`, it])
         );
+        const availTvItemIds = new Set(db.listAvailableEpisodes().map((e) => e.item_id));
         const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
         sendJson(res, 200, {
           items: items.map((card) => {
             const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
             const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+            const hasDownloadedMedia = Boolean(
+              loc && (loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id)))
+            );
             const statusForUser =
               callerUid === 'default'
-                ? loc?.status || null
-                : uIt?.linked
+                ? hasDownloadedMedia
                   ? 'available'
-                  : loc?.status === 'available'
+                  : loc?.status || null
+                : uIt?.linked && hasDownloadedMedia
+                  ? 'available'
+                  : hasDownloadedMedia
                     ? 'cached'
                     : null;
             return {

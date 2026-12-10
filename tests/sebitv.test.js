@@ -5020,3 +5020,210 @@ test('v1.8.14: Panel Almacenamiento exclusivo para administradores con desglose 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.16: cualquier película, serie o capítulo ya descargado por otro usuario muestra Play directo y reproduce en 1 clic sin tocar el perfil del dueño original', async () => {
+  const httpMod = await import('node:http');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-direct-play-cached-'));
+  const prevDataDir = process.env.DATA_DIR;
+  const prevMediaRoot = process.env.MEDIA_ROOT;
+  const prevDlRoot = process.env.DOWNLOADS_ROOT;
+  const prevJfUrl = process.env.JELLYFIN_URL;
+
+  const evaRawId = 'eeeeeeee-1111-2222-3333-444444444444';
+  const evaUid = 'eeeeeeee111122223333444444444444';
+  const sebiRawId = '11111111-2222-3333-4444-555555555555';
+  const sebiUid = '11111111222233334444555555555555';
+
+  const notifiedPaths = [];
+  const extractTok = (req) => {
+    const auth = String(req.headers.authorization || '');
+    const m = auth.match(/Token="([^"]+)"/i);
+    return m ? m[1] : String(req.headers['x-emby-token'] || '');
+  };
+
+  const mockJf = httpMod.createServer(async (req, res) => {
+    const tok = extractTok(req);
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/System/Info/Public') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Id: 'srv-1', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (u.pathname === '/Users/Me') {
+      if (tok === 'tok-sebi') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: sebiRawId, Name: 'Sebilebi', Policy: { IsAdministrator: true } }));
+        return;
+      }
+      if (tok === 'tok-eva') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: evaRawId, Name: 'Eva', Policy: { IsAdministrator: false } }));
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (u.pathname === '/Users') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          { Id: sebiRawId, Name: 'Sebilebi', Policy: { IsAdministrator: true } },
+          { Id: evaRawId, Name: 'Eva', Policy: { IsAdministrator: false } },
+        ])
+      );
+      return;
+    }
+    if (u.pathname === '/Library/Media/Updated') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      for (const upd of parsed.Updates || []) {
+        if (upd.Path) notifiedPaths.push(upd.Path);
+      }
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (u.pathname === `/Users/${sebiUid}/Items` || u.pathname === '/Items') {
+      // Simula que Jellyfin indexa el archivo del usuario en cuanto recibe notifyMediaUpdated
+      const items = [];
+      if (notifiedPaths.some((p) => p.includes(`/users/${sebiUid}/movies/La Odisea (2026)/La Odisea (2026).mkv`))) {
+        items.push({
+          Id: 'jf-sebi-odisea',
+          Path: `/data/media/users/${sebiUid}/movies/La Odisea (2026)/La Odisea (2026).mkv`,
+          LocationType: 'FileSystem',
+          MediaSources: [{ Id: 'ms-1' }],
+        });
+      }
+      if (notifiedPaths.some((p) => p.includes(`/users/${sebiUid}/series/Test Show (2025)/Season 01/Test Show - S01E01.mkv`))) {
+        items.push({
+          Id: 'jf-sebi-ep1',
+          Path: `/data/media/users/${sebiUid}/series/Test Show (2025)/Season 01/Test Show - S01E01.mkv`,
+          LocationType: 'FileSystem',
+          MediaSources: [{ Id: 'ms-2' }],
+        });
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ Items: items }));
+      return;
+    }
+    if (u.pathname === '/Library/Refresh' || u.pathname === '/Library/VirtualFolders') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  const mediaRoot = path.join(tmpDir, 'library');
+  const dlRoot = path.join(tmpDir, 'downloads');
+  fs.mkdirSync(mediaRoot, { recursive: true });
+  fs.mkdirSync(dlRoot, { recursive: true });
+
+  process.env.DATA_DIR = path.join(tmpDir, 'config');
+  process.env.MEDIA_ROOT = mediaRoot;
+  process.env.DOWNLOADS_ROOT = dlRoot;
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+
+  const app = createSebiApp();
+  app.db.setSetting('multiUserMigratedV1', '1');
+  app.db.setSetting('jellyfinAccessToken', 'tok-sebi');
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+
+  try {
+    // 1. Verificar en UI que NO queda ningún botón de "Activar en mi perfil" ni "Activar (0 s)"
+    const uiSource = fs.readFileSync(path.join(process.cwd(), 'jellyfin-web', 'sebitv-ui.js'), 'utf8');
+    assert.equal(uiSource.includes('Activar en mi perfil'), false);
+    assert.equal(uiSource.includes('Activar (0 s)'), false);
+    assert.equal(uiSource.includes('Activar Capítulo'), false);
+    assert.ok(uiSource.includes("if (item.status === 'available' || item.status === 'cached')"));
+    assert.ok(uiSource.includes("if (ep.status === 'available' || ep.status === 'cached')"));
+
+    // 2. Eva tiene descargada una película y un capítulo de serie (Sebilebi NO los ha descargado todavía)
+    const poolMovDir = path.join(mediaRoot, '_pool', 'movies', 'La Odisea (2026)');
+    const poolMovPath = path.join(poolMovDir, 'La Odisea (2026).mkv');
+    fs.mkdirSync(poolMovDir, { recursive: true });
+    fs.writeFileSync(poolMovPath, 'MOVIE_DATA_ODISEA');
+
+    const mov = app.db.upsertCatalogItem({
+      tmdbId: 50001,
+      mediaType: 'movie',
+      isAnime: false,
+      title: 'La Odisea',
+      year: 2026,
+      folderPath: poolMovDir,
+    });
+    app.db.updateMovieDownloadState(mov.id, { status: 'available', progress: 100, filePath: poolMovPath });
+    await app.engine.linkMovieForUser(evaUid, app.db.getCatalogItemById(mov.id), { notify: false });
+
+    const poolShowDir = path.join(mediaRoot, '_pool', 'series', 'Test Show (2025)');
+    const poolEpPath = path.join(poolShowDir, 'Season 01', 'Test Show - S01E01.mkv');
+    fs.mkdirSync(path.dirname(poolEpPath), { recursive: true });
+    fs.writeFileSync(poolEpPath, 'EPISODE_DATA_S01E01');
+
+    const show = app.db.upsertCatalogItem({
+      tmdbId: 50002,
+      mediaType: 'tv',
+      isAnime: false,
+      title: 'Test Show',
+      year: 2025,
+      folderPath: poolShowDir,
+    });
+    app.db.upsertSeason({ itemId: show.id, seasonNumber: 1, title: 'Temporada 1', episodeCount: 1 });
+    app.db.upsertEpisode({ itemId: show.id, seasonNumber: 1, episodeNumber: 1, absNumber: 1, title: 'Piloto' });
+    const ep1 = app.db.getEpisodeByCoords(show.id, 1, 1);
+    app.db.updateEpisodeState(ep1.id, { status: 'available', progress: 100, filePath: poolEpPath });
+    await app.engine.linkEpisodeForUser(evaUid, show, app.db.getEpisodeById(ep1.id), { notify: false });
+
+    // 3. Sebilebi pulsa Play directamente sobre la película de Eva (sin ningún botón de "Activar")
+    const playMovRes = await fetch(`${baseUrl}/api/play-target`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-sebi' },
+      body: JSON.stringify({ mediaType: 'movie', itemId: mov.id }),
+    });
+    const playMovData = await playMovRes.json();
+    assert.equal(playMovRes.status, 200);
+    assert.equal(playMovData.jellyfinId, 'jf-sebi-odisea');
+
+    // Hardlink de 0 MB creado para Sebilebi y la copia de Eva sigue 100% intacta
+    const sebiMovPath = app.engine.getUserMovieFilePath(sebiUid, app.db.getCatalogItemById(mov.id));
+    const evaMovPath = app.engine.getUserMovieFilePath(evaUid, app.db.getCatalogItemById(mov.id));
+    assert.equal(fs.existsSync(sebiMovPath), true);
+    assert.equal(fs.existsSync(evaMovPath), true);
+    assert.equal(fs.statSync(sebiMovPath).ino, fs.statSync(poolMovPath).ino);
+    assert.equal(fs.statSync(evaMovPath).ino, fs.statSync(poolMovPath).ino);
+    assert.equal(app.db.getUserItem(evaUid, mov.id)?.linked, 1);
+
+    // 4. Sebilebi pulsa Play directamente sobre el capítulo de serie descargado por Eva
+    const playEpRes = await fetch(`${baseUrl}/api/play-target`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-sebi' },
+      body: JSON.stringify({ mediaType: 'tv', itemId: show.id, episodeId: ep1.id }),
+    });
+    const playEpData = await playEpRes.json();
+    assert.equal(playEpRes.status, 200);
+    assert.equal(playEpData.jellyfinId, 'jf-sebi-ep1');
+
+    const evaEpPath = app.engine.getUserEpisodeFilePath(evaUid, show, app.db.getEpisodeById(ep1.id));
+    const sebiEpPath = app.engine.getUserEpisodeFilePath(sebiUid, show, app.db.getEpisodeById(ep1.id));
+    assert.equal(fs.existsSync(evaEpPath), true);
+    assert.equal(fs.existsSync(sebiEpPath), true);
+    assert.equal(fs.statSync(sebiEpPath).ino, fs.statSync(poolEpPath).ino);
+    assert.equal(app.db.getUserEpisode(evaUid, ep1.id)?.linked, 1);
+  } finally {
+    await new Promise((r) => app.server.close(r));
+    await new Promise((r) => mockJf.close(r));
+    app.db.close();
+    process.env.DATA_DIR = prevDataDir;
+    process.env.MEDIA_ROOT = prevMediaRoot;
+    process.env.DOWNLOADS_ROOT = prevDlRoot;
+    process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
