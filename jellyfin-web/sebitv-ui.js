@@ -16,13 +16,20 @@
     let style;
     let trackRequest = 0;
     const normalSize = 23;
+    const hasWebkitCueDisplay = CSS.supports('selector(video::-webkit-media-text-track-display)');
     const resizeVideo = new ResizeObserver(() => applyCaptionStyle());
 
     function applyCaptionStyle() {
       const video = document.querySelector('video.htmlvideoplayer');
       if (!style || !video?.clientHeight) return;
       const ratio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
-      const scale = Math.min(video.clientHeight, video.clientWidth / ratio) / 360;
+      const bounds = video.getBoundingClientRect();
+      const width = Math.min(bounds.width, bounds.height * ratio);
+      const height = width / ratio;
+      const scale = height / 360;
+      const verticalInset = height * 0.05;
+      const left = bounds.left + (bounds.width - width) / 2;
+      const top = bounds.top + (bounds.height - height) / 2;
       const border = style.outlineWidth * scale;
       const shadow = style.outlineColor;
       const offsets = [[-1, 0], [1, 0], [0, -1], [0, 1], [-0.71, -0.71], [-0.71, 0.71], [0.71, -0.71], [0.71, 0.71]];
@@ -34,6 +41,12 @@
       root.style.setProperty('--sebitv-caption-font', style.font === 'Arial' ? '"Trebuchet MS", "Liberation Sans", sans-serif'
         : style.font === 'Liberation Serif' ? '"Liberation Serif", "Times New Roman", serif' : '"Liberation Mono", "Courier New", monospace');
       root.style.setProperty('--sebitv-caption-shadow', shadows.join(', '));
+      root.style.setProperty('--sebitv-caption-left', `${left + width / 64}px`);
+      root.style.setProperty('--sebitv-caption-right', `${window.innerWidth - left - width + width / 64}px`);
+      root.style.setProperty('--sebitv-caption-inset-y', `${(bounds.height - height) / 2 + verticalInset}px`);
+      root.style.setProperty('--sebitv-caption-top', `${top + verticalInset}px`);
+      root.style.setProperty('--sebitv-caption-middle', `${top + height / 2}px`);
+      root.style.setProperty('--sebitv-caption-bottom', `${window.innerHeight - top - height + verticalInset}px`);
       root.dataset.sebitvCaptionPosition = style.position;
     }
 
@@ -50,8 +63,13 @@
         constructor(...args) {
           super(...args);
           if (!style) return;
-          this.snapToLines = false;
-          this.line = style.position === 'top' ? 5 : style.position === 'middle' ? 50 : 95;
+          this.align = 'center';
+          this.positionAlign = 'center';
+          this.position = 50;
+          this.size = 96.875;
+          this.snapToLines = hasWebkitCueDisplay && style.position !== 'middle';
+          this.line = style.position === 'middle' ? 50
+            : style.position === 'top' ? (this.snapToLines ? 0 : 5) : (this.snapToLines ? -1 : 95);
           this.lineAlign = style.position === 'top' ? 'start' : style.position === 'middle' ? 'center' : 'end';
         }
       };
