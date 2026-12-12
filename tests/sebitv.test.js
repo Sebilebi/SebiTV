@@ -57,6 +57,43 @@ test('Las pistas S&S de anime no cuentan como subtítulos de diálogo', () => {
   assert.equal(evaluateMediaStreams(streams, { isAnime: true }).needsExternalSub, true);
 });
 
+test('Un anime con opción en castellano puede evitar la traducción externa', () => {
+  const context = {
+    isAnime: true,
+    mediaType: 'tv',
+    acceptedTitles: ['Fate Stay Night Unlimited Blade Works'],
+    episodeNumber: 1,
+    allowExternalSubFallback: true,
+    matchedByImdb: true,
+  };
+  const candidates = [
+    { title: '[Tenrai-Sensei] Fate Stay Night Unlimited Blade Works S01E01 [1080p][Dual Audio] ⚙️ NyaaSi', seeders: 238 },
+    { title: '[G] Fate Stay Night Unlimited Blade Works S01E01 [1080p][ESP] ⚙️ NyaaSi', seeders: 3 },
+  ];
+  const ranked = scoreAndFilterCandidates(candidates, context);
+  assert.equal(ranked.find((candidate) => candidate.title.startsWith('[G]'))?.usedExternalSubFallback, false);
+  assert.equal(ranked.find((candidate) => candidate.title.startsWith('[Tenrai-Sensei]'))?.usedExternalSubFallback, true);
+});
+
+test('Un subtítulo local se aplica solo al episodio exacto', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-local-subs-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const source = path.join(dataDir, 'subtitles', '61415', 'S01E03.es.srt');
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, '1\n00:00:01,000 --> 00:00:02,000\nHola');
+  const opts = {
+    dataDir,
+    tmdbId: 61415,
+    seasonNumber: 1,
+    destVideoPath: path.join(dataDir, 'library', 'episode.mkv'),
+    fetchImpl: async () => assert.fail('El subtítulo está localizado en disco'),
+  };
+  const subtitle = await fetchExternalSpanishSubtitle({ ...opts, episodeNumber: 3 });
+  assert.equal(subtitle, path.join(dataDir, 'library', 'episode.es.default.srt'));
+  assert.equal(fs.readFileSync(subtitle, 'utf8'), fs.readFileSync(source, 'utf8'));
+  assert.equal(await fetchExternalSpanishSubtitle({ ...opts, episodeNumber: 1 }), null);
+});
+
 test('Anime publica un ASS uniforme para subtítulos de texto y conserva la pista original', async (t) => {
   if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) {
     t.skip('Requiere FFmpeg y ffprobe');

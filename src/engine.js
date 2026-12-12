@@ -14,6 +14,7 @@ import {
   ensureUniformAnimeSubtitles,
   isUniformSubtitle,
   linkUniformSubtitle,
+  findLocalEpisodeSpanishSubtitle,
   fetchExternalSpanishSubtitle,
   hardlinkOrCopy,
 } from './media.js';
@@ -1273,7 +1274,8 @@ export class SebiEngine {
       merged = await this.#enrichLiveUdpSeeders(merged, { isLupa: true });
     }
 
-    if (item.is_anime && !allLanguages) {
+    if (item.is_anime && !allLanguages &&
+      !findLocalEpisodeSpanishSubtitle(cfg.dataDir, item.tmdb_id, ep.season_number, ep.episode_number)) {
       merged.sort((a, b) => Number(a.usedExternalSubFallback) - Number(b.usedExternalSubFallback));
     }
 
@@ -2723,6 +2725,7 @@ export class SebiEngine {
               .map((f) => path.join(cfg.downloadsRoot, f.name)),
           ].filter((p) => fs.existsSync(p));
           const extSub = await fetchExternalSpanishSubtitle({
+            dataDir: cfg.dataDir,
             subdlApiKey: cfg.subdlApiKey,
             imdbId: item.imdb_id,
             tmdbId: item.tmdb_id,

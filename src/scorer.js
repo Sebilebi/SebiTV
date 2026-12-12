@@ -984,7 +984,7 @@ export function scoreAndFilterCandidates(candidates, context) {
         continue;
       }
 
-      // Evaluar subtítulos requeridos según perfil (solo eximir subtítulos si el audio elegido ya es Castellano)
+      // Evaluar subtítulos requeridos según perfil y la excepción para doblaje en Castellano.
       const audioIsAlreadySpanish = matchedAudioCode === 'es-ES' && profile.allowSpanishAudioWithoutSubs;
 
       let subTierScore = 0;
@@ -1000,6 +1000,15 @@ export function scoreAndFilterCandidates(candidates, context) {
         subTierScore = 200;
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subOther)) {
         subTierScore = 100;
+      } else if (
+        isAnime &&
+        profile.allowSpanishAudioWithoutSubs &&
+        langInfo.hasExplicitCastellano &&
+        (profile.audioSecondary === 'es-ES' || profile.audioOther === 'es-ES')
+      ) {
+        // ffprobe puede aceptar el doblaje aunque el nombre del archivo también anuncie audio japonés.
+        subTierScore = 200;
+        audioTierScore = profile.audioSecondary === 'es-ES' ? 380 : 180;
       } else if (allowExternalSubFallback) {
         subTierScore = 40;
         usedExternalSubFallback = true;

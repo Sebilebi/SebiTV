@@ -1162,7 +1162,21 @@ async function extractEmbeddedEnglishSrt(sourceVideoPath, streams, signal) {
   }
 }
 
+export function findLocalEpisodeSpanishSubtitle(dataDir, tmdbId, seasonNumber, episodeNumber) {
+  if (!dataDir || !Number.isInteger(tmdbId) || !Number.isInteger(seasonNumber) || !Number.isInteger(episodeNumber)) {
+    return null;
+  }
+  const episodeCode = `S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`;
+  const episodePath = path.join(dataDir, 'subtitles', String(tmdbId), episodeCode);
+  for (const ext of SUBTITLE_EXTENSIONS) {
+    const local = `${episodePath}.es.${ext}`;
+    if (fs.statSync(local, { throwIfNoEntry: false })?.isFile()) return local;
+  }
+  return null;
+}
+
 export async function fetchExternalSpanishSubtitle({
+  dataDir,
   subdlApiKey,
   imdbId,
   tmdbId,
@@ -1177,6 +1191,14 @@ export async function fetchExternalSpanishSubtitle({
 }) {
   const baseNoExt = destVideoPath.slice(0, destVideoPath.length - path.extname(destVideoPath).length);
   const signal = AbortSignal.timeout(60000);
+
+  const local = findLocalEpisodeSpanishSubtitle(dataDir, tmdbId, seasonNumber, episodeNumber);
+  if (local) {
+    const finalSubPath = `${baseNoExt}.es.default${path.extname(local)}`;
+    fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
+    fs.copyFileSync(local, finalSubPath);
+    return finalSubPath;
+  }
 
   // 1. SubDL API (si el usuario configuró API Key en Ajustes)
   if (subdlApiKey) {
