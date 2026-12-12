@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 
 import {
   extractInfoHashFromMagnet,
@@ -31,6 +32,59 @@ import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } fr
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp, originalPlaybackSubtitles, stylePlaybackSubtitles } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
+
+test('Play abre la ficha con el servidor de Jellyfin y se cancela al salir de ella', () => {
+  const itemId = '1'.repeat(32);
+  const serverId = '2'.repeat(32);
+  const targetHash = `#/details?id=${itemId}&serverId=${serverId}`;
+  const location = { hash: '#/home' };
+  const timers = new Map();
+  let nextTimer = 0;
+  let clicks = 0;
+  const page = {
+    offsetParent: {},
+    querySelector: () => null,
+    querySelectorAll: () => [{ offsetParent: {}, click: () => clicks++ }],
+  };
+  const window = { location, addEventListener() {} };
+  const source = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.js', import.meta.url), 'utf8');
+  runInNewContext(source.replace(/\}\)\(\);\s*$/, 'window.navigateToItem = navigateToJellyfinItem; })();'), {
+    window,
+    document: {
+      readyState: 'loading',
+      addEventListener() {},
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: (selector) => selector.includes('.page.itemDetailPage') ? [page] : [],
+    },
+    CSS: { supports: () => false },
+    ResizeObserver: class {},
+    MutationObserver: class {},
+    XMLHttpRequest: class {},
+    localStorage: { getItem: () => JSON.stringify({ Servers: [{ Id: serverId, AccessToken: 'session' }] }) },
+    URLSearchParams,
+    setInterval(callback) {
+      timers.set(++nextTimer, callback);
+      return nextTimer;
+    },
+    clearInterval: (id) => timers.delete(id),
+    setTimeout() {},
+  });
+
+  window.navigateToItem(itemId, { autoPlay: true });
+  assert.equal(location.hash, targetHash);
+  location.hash = '#/home';
+  timers.get(nextTimer)();
+  assert.equal(timers.size, 0);
+  assert.equal(clicks, 0);
+
+  location.hash = `${targetHash}&context=movies`;
+  window.navigateToItem(itemId, { autoPlay: true });
+  assert.equal(location.hash, `${targetHash}&context=movies`);
+  timers.get(nextTimer)();
+  assert.equal(timers.size, 0);
+  assert.equal(clicks, 1);
+});
 
 test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', () => {
   const item = '1'.repeat(32);

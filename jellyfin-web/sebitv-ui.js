@@ -720,70 +720,76 @@
     }
   }
 
+  let pendingNativePlay;
+
   function navigateToJellyfinItem(jellyfinId, { autoPlay = false } = {}) {
-    closeOverlay();
-    const currentHash = window.location.hash || '';
-    const alreadyOnTarget = currentHash.includes(`id=${jellyfinId}`);
+    clearInterval(pendingNativePlay);
+    const currentHash = window.location.hash;
+    const prefix = currentHash.startsWith('#!/') ? '#!/' : '#/';
+    const [pageName, query] = currentHash.slice(prefix.length).split('?');
+    const currentParams = new URLSearchParams(query);
+    const alreadyOnTarget = pageName === 'details' && currentParams.get('id') === jellyfinId;
     const oldActivePage = alreadyOnTarget
       ? null
       : document.querySelector('.page.itemDetailPage:not(.hide), #itemDetailPage:not(.hide)');
 
-    const prefix = currentHash.startsWith('#!/') ? '#!/' : '#/';
-    window.location.hash = `${prefix}details?id=${encodeURIComponent(jellyfinId)}`;
+    const serverId = (alreadyOnTarget && currentParams.get('serverId')) || getCurrentJellyfinCredentials().serverId;
+    const targetParams = alreadyOnTarget ? currentParams : new URLSearchParams({ id: jellyfinId });
+    if (serverId) targetParams.set('serverId', serverId);
+    const targetHash = `${prefix}details?${targetParams}`;
+    closeOverlay();
+    if (targetHash !== currentHash) window.location.hash = targetHash;
 
     if (autoPlay) {
-      let attempts = 0;
-      setTimeout(() => {
-        const tryClickPlay = setInterval(() => {
-          attempts++;
-          const visiblePages = [
-            ...document.querySelectorAll('.page.itemDetailPage:not(.hide), #itemDetailPage:not(.hide)'),
-          ].filter((p) => p !== oldActivePage && p.offsetParent !== null);
-
-          for (const page of visiblePages) {
-            const btns = [...page.querySelectorAll('button.btnPlay')].filter((b) => b.offsetParent !== null);
-            if (btns.length > 0) {
-              const subtitles = page.querySelector('select.selectSubtitles');
-              if (subtitles && !subtitles.options.length && attempts < 5) continue;
-              const selectedSubtitle = subtitles?.selectedOptions[0];
-              if (selectedSubtitle && Number(selectedSubtitle.value) >= 0 && !/\b(forced|forzad[oa]s?)\b/i.test(selectedSubtitle.text)) {
-                const uniform = [...subtitles.options].find((option) => /^Estilo uniforme\b/i.test(option.text.trim()));
-                if (uniform) subtitles.value = uniform.value;
-              }
-              clearInterval(tryClickPlay);
-              btns[0].click();
-              setTimeout(syncHudVisibility, 120);
-              return;
-            }
+      const start = Date.now();
+      pendingNativePlay = setInterval(() => {
+        const elapsed = Date.now() - start;
+        if (window.location.hash !== targetHash || elapsed >= 20000) {
+          clearInterval(pendingNativePlay);
+          return;
+        }
+        const pages = document.querySelectorAll('.page.itemDetailPage:not(.hide), #itemDetailPage:not(.hide)');
+        for (const page of pages) {
+          if (page === oldActivePage || page.offsetParent === null) continue;
+          const button = [...page.querySelectorAll('button.btnPlay:not(:disabled)')].find((btn) => btn.offsetParent !== null);
+          if (!button) continue;
+          const subtitles = page.querySelector('select.selectSubtitles');
+          if (subtitles && !subtitles.options.length && elapsed < 1250) continue;
+          const selectedSubtitle = subtitles?.selectedOptions[0];
+          if (selectedSubtitle && Number(selectedSubtitle.value) >= 0 && !/\b(forced|forzad[oa]s?)\b/i.test(selectedSubtitle.text)) {
+            const uniform = [...subtitles.options].find((option) => /^Estilo uniforme\b/i.test(option.text.trim()));
+            if (uniform) subtitles.value = uniform.value;
           }
-
-          if (attempts >= 24) {
-            clearInterval(tryClickPlay);
-          }
-        }, 250);
-      }, alreadyOnTarget ? 100 : 400);
+          clearInterval(pendingNativePlay);
+          button.click();
+          setTimeout(syncHudVisibility, 120);
+          return;
+        }
+      }, 250);
     }
   }
 
   function getCurrentJellyfinCredentials() {
     let token = window.ApiClient?.accessToken?.() || window.ApiClient?._serverInfo?.AccessToken || null;
     let userId = window.ApiClient?.getCurrentUserId?.() || window.ApiClient?._serverInfo?.UserId || '';
-    if (!token) {
+    let serverId = window.ApiClient?.serverId?.() || window.ApiClient?._serverInfo?.Id || '';
+    if (!token || !serverId) {
       try {
         const raw = localStorage.getItem('jellyfin_credentials');
         if (raw) {
           const parsed = JSON.parse(raw);
-          const srv = (parsed.Servers || []).find((s) => s.AccessToken);
+          const srv = (parsed.Servers || []).find((s) => s.AccessToken && (!token || s.AccessToken === token));
           if (srv) {
-            token = srv.AccessToken;
-            userId = srv.UserId || '';
+            token ||= srv.AccessToken;
+            userId ||= srv.UserId || '';
+            serverId ||= srv.Id || '';
           }
         }
       } catch {
         // ignore
       }
     }
-    return { token, userId };
+    return { token, userId, serverId };
   }
 
   let tokenSyncInFlight = null;
