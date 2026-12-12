@@ -10,6 +10,20 @@
       ? window.location.origin
       : `${window.location.protocol}//${window.location.hostname}:${cfg.port || '8099'}`;
 
+  const captionBaseSize = 21;
+
+  function captionShadow(width, color, scale = 1) {
+    if (!width) return 'none';
+    const radius = width * scale;
+    // Sample a circle around the glyph with enough overlap to keep the edge smooth at video sizes.
+    const outline = Array.from({ length: 32 }, (_, index) => {
+      const angle = index * Math.PI / 16;
+      return `${0.83 * radius * Math.cos(angle)}px ${0.83 * radius * Math.sin(angle)}px ${radius * 0.18}px ${color}`;
+    });
+    outline.push(`0 ${scale * 0.75}px ${scale * 0.6}px ${color}`);
+    return outline.join(', ');
+  }
+
   // Use the browser's installed fonts for anime dialogue on both entry points.
   {
     const root = document.documentElement;
@@ -30,17 +44,12 @@
       const verticalInset = height * 0.05;
       const left = bounds.left + (bounds.width - width) / 2;
       const top = bounds.top + (bounds.height - height) / 2;
-      const border = style.outlineWidth * scale;
-      const shadow = style.outlineColor;
-      const offsets = [[-1, 0], [1, 0], [0, -1], [0, 1], [-0.71, -0.71], [-0.71, 0.71], [0.71, -0.71], [0.71, 0.71]];
-      const shadows = offsets.map(([x, y]) => `${x * border}px ${y * border}px 0 ${shadow}`);
-      shadows.push(`${scale}px ${scale}px ${0.5 * scale}px ${shadow}`);
-      root.style.setProperty('--sebitv-caption-size', `${style.size * 24 / normalSize * scale}px`);
+      root.style.setProperty('--sebitv-caption-size', `${style.size * captionBaseSize / normalSize * scale}px`);
       root.style.setProperty('--sebitv-caption-color', style.color);
       root.style.setProperty('--sebitv-caption-weight', style.bold ? '700' : '400');
       root.style.setProperty('--sebitv-caption-font', style.font === 'Arial' ? '"Trebuchet MS", "Liberation Sans", sans-serif'
         : style.font === 'Liberation Serif' ? '"Liberation Serif", "Times New Roman", serif' : '"Liberation Mono", "Courier New", monospace');
-      root.style.setProperty('--sebitv-caption-shadow', shadows.join(', '));
+      root.style.setProperty('--sebitv-caption-shadow', captionShadow(style.outlineWidth, style.outlineColor, scale));
       root.style.setProperty('--sebitv-caption-left', `${left + width / 64}px`);
       root.style.setProperty('--sebitv-caption-right', `${window.innerWidth - left - width + width / 64}px`);
       root.style.setProperty('--sebitv-caption-inset-y', `${(bounds.height - height) / 2 + verticalInset}px`);
@@ -2291,10 +2300,10 @@
         preview.dataset.position = appearance.position;
         const caption = preview.firstElementChild;
         caption.style.fontFamily = fonts.find(({ v }) => v === appearance.font)?.previewFamily || 'Arial, sans-serif';
-        caption.style.fontSize = `${appearance.size * 24 / defaults.size}px`;
+        caption.style.fontSize = `${appearance.size * captionBaseSize / defaults.size}px`;
         caption.style.color = appearance.color;
         caption.style.fontWeight = appearance.bold ? '700' : '400';
-        caption.style.webkitTextStroke = `${appearance.outlineWidth * 2}px ${appearance.outlineColor}`;
+        caption.style.textShadow = captionShadow(appearance.outlineWidth, appearance.outlineColor);
         const preset = sizePresets.find(({ value }) => value === appearance.size);
         const scaleLabel = formatScale.format(preset?.scale ?? appearance.size / defaults.size);
         subtitleCard.querySelector('output[for="pref-subtitle-size"]').value = `×${scaleLabel}`;

@@ -870,7 +870,7 @@
 
 .sebitv-subtitle-preview[data-position="top"] { align-items: start; }
 .sebitv-subtitle-preview[data-position="middle"] { align-items: center; }
-.sebitv-subtitle-preview span { paint-order: stroke fill; line-height: 1.15; }
+.sebitv-subtitle-preview span { line-height: 1.16; }
 
 .sebitv-uniform-captions .htmlvideoplayer::cue,
 .sebitv-uniform-captions .videoSubtitles .videoSubtitlesInner,
@@ -878,6 +878,7 @@
   font-family: var(--sebitv-caption-font) !important;
   font-size: var(--sebitv-caption-size) !important;
   font-weight: var(--sebitv-caption-weight) !important;
+  line-height: 1.16 !important;
   color: var(--sebitv-caption-color) !important;
   text-shadow: var(--sebitv-caption-shadow) !important;
   background-color: transparent !important;
@@ -887,6 +888,7 @@
 .sebitv-uniform-captions .htmlvideoplayer::-webkit-media-text-track-display {
   margin-left: 0 !important;
   max-width: none !important;
+  overflow: visible;
 }
 
 /* Chromium positions native cues inside the full video element and ignores lineAlign. */
