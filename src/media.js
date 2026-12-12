@@ -854,7 +854,7 @@ export function linkUniformSubtitle(source, destination, appearance) {
   }
 }
 
-export function uniformAnimeDialogue(ass, appearance = DEFAULT_PREFERENCES.subtitleAppearance) {
+function normalizedAnimeCues(ass) {
   const dialogue = [];
   for (const line of ass.split(/\r?\n/)) {
     const cue = /^Dialogue:\s*\d+,([^,]+),([^,]+),(?:[^,]*,){6}(.*)$/.exec(line);
@@ -868,8 +868,25 @@ export function uniformAnimeDialogue(ass, appearance = DEFAULT_PREFERENCES.subti
       return '';
     }).join('').trim();
     if (!text || !text.replace(/\\[Nnh]/g, '').trim()) continue;
-    dialogue.push(`Dialogue: 0,${cue[1]},${cue[2]},Default,,0,0,0,,${text}`);
+    dialogue.push({ start: cue[1], end: cue[2], text });
   }
+  return dialogue;
+}
+
+export function animeSubtitleTrackEvents(ass) {
+  const toTicks = (timestamp) => {
+    const [hours, minutes, seconds] = timestamp.split(':').map(Number);
+    return Math.round((hours * 3600 + minutes * 60 + seconds) * 10000000);
+  };
+  return normalizedAnimeCues(ass).map(({ start, end, text }) => ({
+    StartPositionTicks: toTicks(start),
+    EndPositionTicks: toTicks(end),
+    Text: text.replace(/\\h/g, '\u00a0'),
+  }));
+}
+
+export function uniformAnimeDialogue(ass, appearance = DEFAULT_PREFERENCES.subtitleAppearance) {
+  const dialogue = normalizedAnimeCues(ass).map(({ start, end, text }) => `Dialogue: 0,${start},${end},Default,,0,0,0,,${text}`);
   if (!dialogue.length) return null;
   let header = UNIFORM_ASS_HEADER.replace(DEFAULT_ASS_STYLE, assStyle(appearance));
   if (appearance.font !== 'Arial') {

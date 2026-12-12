@@ -10,13 +10,60 @@
       ? window.location.origin
       : `${window.location.protocol}//${window.location.hostname}:${cfg.port || '8099'}`;
 
-  // Jellyfin Web on the LAN sends playback requests directly to port 8096.
-  if (!isDefaultWebPort && !cfg.publicUrl) {
+  // Use the browser's installed fonts for anime dialogue on both entry points.
+  {
+    const root = document.documentElement;
+    let style;
+    let trackRequest = 0;
+    const normalSize = 23;
+    const resizeVideo = new ResizeObserver(() => applyCaptionStyle());
+
+    function applyCaptionStyle() {
+      const video = document.querySelector('video.htmlvideoplayer');
+      if (!style || !video?.clientHeight) return;
+      const ratio = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+      const scale = Math.min(video.clientHeight, video.clientWidth / ratio) / 360;
+      const border = style.outlineWidth * scale;
+      const shadow = style.outlineColor;
+      const offsets = [[-1, 0], [1, 0], [0, -1], [0, 1], [-0.71, -0.71], [-0.71, 0.71], [0.71, -0.71], [0.71, 0.71]];
+      const shadows = offsets.map(([x, y]) => `${x * border}px ${y * border}px 0 ${shadow}`);
+      shadows.push(`${scale}px ${scale}px ${0.5 * scale}px ${shadow}`);
+      root.style.setProperty('--sebitv-caption-size', `${style.size * 24 / normalSize * scale}px`);
+      root.style.setProperty('--sebitv-caption-color', style.color);
+      root.style.setProperty('--sebitv-caption-weight', style.bold ? '700' : '400');
+      root.style.setProperty('--sebitv-caption-font', style.font === 'Arial' ? '"Trebuchet MS", "Liberation Sans", sans-serif'
+        : style.font === 'Liberation Serif' ? '"Liberation Serif", "Times New Roman", serif' : '"Liberation Mono", "Courier New", monospace');
+      root.style.setProperty('--sebitv-caption-shadow', shadows.join(', '));
+      root.dataset.sebitvCaptionPosition = style.position;
+    }
+
+    document.addEventListener('loadedmetadata', (event) => {
+      if (!(event.target instanceof HTMLVideoElement)) return;
+      resizeVideo.disconnect();
+      resizeVideo.observe(event.target);
+      applyCaptionStyle();
+    }, true);
+
+    if (window.VTTCue) {
+      const Cue = window.VTTCue;
+      window.VTTCue = class extends Cue {
+        constructor(...args) {
+          super(...args);
+          if (!style) return;
+          this.snapToLines = false;
+          this.line = style.position === 'top' ? 5 : style.position === 'middle' ? 50 : 95;
+          this.lineAlign = style.position === 'top' ? 'start' : style.position === 'middle' ? 'center' : 'end';
+        }
+      };
+    }
+
     function styledPlaybackUrl(method, input) {
       if (String(method).toUpperCase() !== 'POST') return input;
       const url = new URL(input, window.location.href);
       const match = /^\/Items\/([a-f0-9-]{32,36})\/PlaybackInfo$/i.exec(url.pathname);
-      return url.origin === window.location.origin && match ? `${API_BASE}/api/web-playback/${match[1]}${url.search}` : input;
+      if (url.origin !== window.location.origin || !match) return input;
+      url.searchParams.set('sebitvCaptions', '1');
+      return `${API_BASE}/api/web-playback/${match[1]}${url.search}`;
     }
 
     const open = XMLHttpRequest.prototype.open;
@@ -24,13 +71,33 @@
       return open.call(this, method, styledPlaybackUrl(method, url), ...args);
     };
     const fetch = window.fetch;
-    window.fetch = function (input, options) {
+    window.fetch = async function (input, options) {
       const url = input instanceof Request ? input.url : input;
       const target = styledPlaybackUrl(options?.method ?? input?.method, url);
-      if (target === url) return fetch.call(this, input, options);
-      const request = input instanceof Request ? new Request(target, input) : target;
-      return fetch.call(this, request, options);
+      const request = target === url ? input : input instanceof Request ? new Request(target, input) : target;
+      const pathname = new URL(target, window.location.href).pathname;
+      const styled = pathname.startsWith('/api/styled-subtitles/') && pathname.endsWith('/Stream.js');
+      const subtitleRequest = styled || /\/Subtitles\/\d+(?:\/\d+)?\/Stream\.js$/i.test(pathname);
+      const order = subtitleRequest ? ++trackRequest : trackRequest;
+      const response = await fetch.call(this, request, options);
+      if (subtitleRequest) {
+        const appearance = styled && response.ok ? (await response.clone().json().catch(() => null))?.SebiTVSubtitleAppearance : null;
+        if (order === trackRequest) {
+          style = appearance;
+          root.classList.toggle('sebitv-uniform-captions', Boolean(style));
+          applyCaptionStyle();
+        }
+      }
+      return response;
     };
+
+    window.addEventListener('hashchange', () => {
+      if (/^#!?\/video\b/.test(window.location.hash)) return;
+      trackRequest++;
+      style = null;
+      resizeVideo.disconnect();
+      root.classList.remove('sebitv-uniform-captions');
+    });
   }
 
   const state = {
@@ -2206,7 +2273,7 @@
         preview.dataset.position = appearance.position;
         const caption = preview.firstElementChild;
         caption.style.fontFamily = fonts.find(({ v }) => v === appearance.font)?.previewFamily || 'Arial, sans-serif';
-        caption.style.fontSize = `${appearance.size}px`;
+        caption.style.fontSize = `${appearance.size * 24 / defaults.size}px`;
         caption.style.color = appearance.color;
         caption.style.fontWeight = appearance.bold ? '700' : '400';
         caption.style.webkitTextStroke = `${appearance.outlineWidth * 2}px ${appearance.outlineColor}`;

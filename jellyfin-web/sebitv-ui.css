@@ -872,6 +872,21 @@
 .sebitv-subtitle-preview[data-position="middle"] { align-items: center; }
 .sebitv-subtitle-preview span { paint-order: stroke fill; line-height: 1.15; }
 
+.sebitv-uniform-captions .htmlvideoplayer::cue,
+.sebitv-uniform-captions .videoSubtitles .videoSubtitlesInner,
+.sebitv-uniform-captions .videoSubtitles .videoSecondarySubtitlesInner {
+  font-family: var(--sebitv-caption-font) !important;
+  font-size: var(--sebitv-caption-size) !important;
+  font-weight: var(--sebitv-caption-weight) !important;
+  color: var(--sebitv-caption-color) !important;
+  text-shadow: var(--sebitv-caption-shadow) !important;
+  background-color: transparent !important;
+}
+
+.sebitv-uniform-captions[data-sebitv-caption-position="bottom"] .videoSubtitles { top: auto !important; bottom: 5% !important; }
+.sebitv-uniform-captions[data-sebitv-caption-position="top"] .videoSubtitles { top: 5% !important; bottom: auto !important; }
+.sebitv-uniform-captions[data-sebitv-caption-position="middle"] .videoSubtitles { top: 50% !important; bottom: auto !important; transform: translateY(-50%); }
+
 .sebitv-subtitle-size { grid-column: 1 / -1; }
 
 .sebitv-subtitle-size-label {

@@ -10,7 +10,7 @@ import { JellyfinClient } from './jellyfin.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
-import { uniformAnimeDialogue } from './media.js';
+import { animeSubtitleTrackEvents, uniformAnimeDialogue } from './media.js';
 import {
   RemoteAuthGate,
   isExternalDomainRequest,
@@ -20,10 +20,10 @@ import {
 } from './remote-gate.js';
 
 const PLAYBACK_INFO = /^\/(?:users\/[a-f0-9-]+\/)?items\/[a-f0-9-]+\/playbackinfo$/i;
-const STYLE_SUBTITLE = /^\/api\/styled-subtitles\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.ass$/i;
+const STYLE_SUBTITLE = /^\/api\/styled-subtitles\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(ass|js)$/i;
 const JELLYFIN_TEXT_SUBTITLE = /^\/Videos\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/Subtitles\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(?:ass|ssa|srt|vtt|js)$/i;
 
-export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = '') {
+export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = '', browserCaptions = false) {
   let changed = false;
   for (const source of payload?.MediaSources || []) {
     if (!isAnimeSource(source.Path)) continue;
@@ -33,9 +33,10 @@ export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = ''
       const match = deliveryPath.match(JELLYFIN_TEXT_SUBTITLE);
       if (!match) continue;
       const [, item, mediaSource, index, ticks = '0'] = match;
-      stream.DeliveryUrl = `${subtitleBase}/api/styled-subtitles/${item}/${mediaSource}/${index}/${ticks}/Stream.ass${query ? `?${query}` : ''}`;
+      const codec = browserCaptions ? 'vtt' : 'ass';
+      stream.DeliveryUrl = `${subtitleBase}/api/styled-subtitles/${item}/${mediaSource}/${index}/${ticks}/Stream.${codec}${query ? `?${query}` : ''}`;
       stream.IsExternalUrl = Boolean(subtitleBase);
-      stream.Codec = 'ass';
+      stream.Codec = codec;
       changed = true;
     }
   }
@@ -191,19 +192,19 @@ export function createSebiApp() {
     }
 
     try {
-      const localPlayback = !isExternal && req.method === 'POST' && /^\/api\/web-playback\/([a-f0-9-]{32,36})$/i.exec(pathname);
-      if (localPlayback) {
-        req.url = `/Items/${localPlayback[1]}/PlaybackInfo${url.search}`;
+      const webPlayback = req.method === 'POST' && /^\/api\/web-playback\/([a-f0-9-]{32,36})$/i.exec(pathname);
+      if (webPlayback) {
+        req.url = `/Items/${webPlayback[1]}/PlaybackInfo${url.search}`;
         res.setHeader('Access-Control-Allow-Origin', '*');
         await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, (payload) =>
-          stylePlaybackSubtitles(payload, isManagedAnimePath, `http://${req.headers.host}`)
+          stylePlaybackSubtitles(payload, isManagedAnimePath, isExternal ? '' : `http://${req.headers.host}`, url.searchParams.has('sebitvCaptions'))
         );
         return;
       }
 
       const subtitle = req.method === 'GET' && STYLE_SUBTITLE.exec(pathname);
       if (subtitle) {
-        const [, item, mediaSource, index, ticks = '0'] = subtitle;
+        const [, item, mediaSource, index, ticks = '0', format] = subtitle;
         const token = [...url.searchParams].find(([key]) => key.toLowerCase() === 'apikey' || key.toLowerCase() === 'api_key')?.[1];
         const cfg = getConfig();
         const headers = { 'X-Emby-Token': token || '', Authorization: `MediaBrowser Token="${token || ''}"` };
@@ -224,6 +225,10 @@ export function createSebiApp() {
         if (!upstream.ok) return reject();
         const original = await upstream.text();
         const appearance = getPreferences(db, auth.userId).subtitleAppearance;
+        if (format.toLowerCase() === 'js') {
+          sendJson(res, 200, { TrackEvents: animeSubtitleTrackEvents(original), SebiTVSubtitleAppearance: appearance });
+          return;
+        }
         const normalized = uniformAnimeDialogue(original, appearance);
         res.writeHead(200, {
           'Content-Type': 'text/x-ssa; charset=utf-8',

@@ -18,6 +18,7 @@ import {
   assertValidProbedVideo,
   ensureUniformAnimeSubtitles,
   uniformAnimeDialogue,
+  animeSubtitleTrackEvents,
   evaluateMediaStreams,
   extractRar4StoredFiles,
   fetchExternalSpanishSubtitle,
@@ -59,12 +60,23 @@ test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', 
   assert.equal(local.MediaStreams[0].IsExternalUrl, true);
   assert.match(local.MediaStreams[0].DeliveryUrl, /^http:\/\/127\.0\.0\.1:8099\/api\/styled-subtitles\//);
 
+  const browser = { Path: '/anime/Episode.mkv', MediaStreams: [track(3, 'spa', 'ass'), track(4, 'eng', 'vtt')] };
+  stylePlaybackSubtitles({ MediaSources: [browser] }, () => true, '', true);
+  for (const [position, stream] of browser.MediaStreams.entries()) {
+    assert.equal(stream.Codec, 'vtt');
+    assert.equal(stream.Index, position + 3);
+    assert.match(stream.DeliveryUrl, /^\/api\/styled-subtitles\/.*\/Stream\.vtt\?ApiKey=/);
+  }
+
   const originalCue = (phrase) => `Dialogue: 1,0:00:01.25,0:00:03.40,Original,,0,0,0,,{\\fnScript\\fs50}${phrase}`;
   const [es, en] = ['Hola', 'Hello'].map((phrase) => uniformAnimeDialogue(originalCue(phrase)));
   assert.equal(es.split('\n').find((line) => line.startsWith('Style:')), en.split('\n').find((line) => line.startsWith('Style:')));
   assert.match(es, /0:00:01\.25,0:00:03\.40,Default,,0,0,0,,Hola/);
   assert.match(en, /0:00:01\.25,0:00:03\.40,Default,,0,0,0,,Hello/);
   assert.doesNotMatch(es + en, /Script\\fs50/);
+  assert.deepEqual(animeSubtitleTrackEvents(originalCue('Hola\\NMundo')), [
+    { StartPositionTicks: 12500000, EndPositionTicks: 34000000, Text: 'Hola\\NMundo' },
+  ]);
 });
 
 test('La traducción de subtítulos abandona todos los lotes tras un HTTP 429', async () => {

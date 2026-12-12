@@ -10,7 +10,7 @@ const DEFAULT_SUBTITLE_SIZE = 23;
 export const SUBTITLE_APPEARANCE_OPTIONS = {
   defaults: { font: 'Arial', size: DEFAULT_SUBTITLE_SIZE, color: '#ffffff', outlineColor: '#000000', outlineWidth: 2, position: 'bottom', bold: false },
   fonts: [
-    { v: 'Arial', l: 'Sin remates', previewFamily: 'Arial, sans-serif' },
+    { v: 'Arial', l: 'Trebuchet MS (Crunchyroll)', previewFamily: '"Trebuchet MS", "Liberation Sans", sans-serif' },
     { v: 'Liberation Serif', l: 'Con remates', previewFamily: '"Times New Roman", serif' },
     { v: 'Liberation Mono', l: 'Monoespaciada', previewFamily: '"Courier New", monospace' },
   ],
