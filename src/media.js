@@ -945,7 +945,10 @@ export function styleAnimeAss(ass, appearance = DEFAULT_PREFERENCES.subtitleAppe
 
     fields[eventStyle] = name;
     for (const index of eventMargins) fields[index] = '0';
-    lines[i] = `Dialogue: ${fields.join(',')},${text.replace(/\{[^}]*\}/g, '')}`;
+    // Explicit dialogue alignment can keep speech clear of an authored sign, even with custom typography.
+    const position = overrides.match(/\\(?:an[1-9]|a\d+)\b/i)?.[0] || (alignment !== 2 && alignment ? `\\an${alignment}` : '');
+    const plainText = text.replace(/\{[^}]*\}/g, '');
+    lines[i] = `Dialogue: ${fields.join(',')},${position ? `{${position}}` : ''}${plainText}`;
     changed = true;
   }
   if (!changed) return lines.join('\n');

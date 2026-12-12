@@ -113,7 +113,7 @@ test('El ASS personalizado conserva el karaoke, los carteles y las máscaras sob
   assert.ok(lines.includes('Dialogue: 5,0:07:04.16,0:07:05.66,SebiTV Dialogue,NTP,0,0,0,,En nuestra próxima historia, hoy'));
   assert.ok(lines.includes('Dialogue: 0,0:03:06.65,0:03:09.07,SebiTV Dialogue,,0,0,0,,Siempre estuviste ahí'));
   assert.ok(lines.includes(simpleKaraoke.replace(String.raw`{\k12}`, String.raw`{\an8}{\k12}`)));
-  assert.ok(lines.includes('Dialogue: 5,0:07:14.17,0:07:18.97,SebiTV Dialogue,NTP,0,0,0,,Según informes'));
+  assert.ok(lines.includes(String.raw`Dialogue: 5,0:07:14.17,0:07:18.97,SebiTV Dialogue,NTP,0,0,0,,{\an8}Según informes`));
 });
 
 test('El modo original excluye el ASS generado y conserva la pista y el estilo del vídeo', () => {
