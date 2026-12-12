@@ -625,6 +625,13 @@
           for (const page of visiblePages) {
             const btns = [...page.querySelectorAll('button.btnPlay')].filter((b) => b.offsetParent !== null);
             if (btns.length > 0) {
+              const subtitles = page.querySelector('select.selectSubtitles');
+              if (subtitles && !subtitles.options.length && attempts < 5) continue;
+              const selectedSubtitle = subtitles?.selectedOptions[0];
+              if (selectedSubtitle && Number(selectedSubtitle.value) >= 0 && !/\b(forced|forzad[oa]s?)\b/i.test(selectedSubtitle.text)) {
+                const uniform = [...subtitles.options].find((option) => /^Estilo uniforme\b/i.test(option.text.trim()));
+                if (uniform) subtitles.value = uniform.value;
+              }
               clearInterval(tryClickPlay);
               btns[0].click();
               setTimeout(syncHudVisibility, 120);
