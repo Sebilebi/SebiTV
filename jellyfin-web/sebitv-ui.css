@@ -872,6 +872,32 @@
 .sebitv-subtitle-preview[data-position="middle"] { align-items: center; }
 .sebitv-subtitle-preview span { paint-order: stroke fill; line-height: 1.15; }
 
+.sebitv-subtitle-size { grid-column: 1 / -1; }
+
+.sebitv-subtitle-size-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.sebitv-subtitle-size-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.sebitv-subtitle-size-presets .sebitv-pill-btn {
+  justify-content: center;
+  min-height: 36px;
+  padding: 6px;
+}
+
+.sebitv-subtitle-size-presets .sebitv-pill-btn[aria-pressed="true"] {
+  color: var(--sebi-accent);
+  border-color: var(--sebi-accent);
+}
+
 .sebitv-subtitle-controls input[type="range"] { padding: 0; accent-color: var(--sebi-accent); }
 .sebitv-subtitle-controls input[type="color"] { min-height: 32px; padding: 2px 6px; cursor: pointer; }
 .sebitv-subtitle-controls output { font-size: 12px; color: var(--sebi-muted); }

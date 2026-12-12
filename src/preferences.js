@@ -5,16 +5,17 @@
  */
 
 const VALID_VIDEO_QUALITIES = new Set(['best', '4k', '1080p', '720p', 'sd']);
+const DEFAULT_SUBTITLE_SIZE = 23;
 
 export const SUBTITLE_APPEARANCE_OPTIONS = {
-  defaults: { font: 'Arial', size: 23, color: '#ffffff', outlineColor: '#000000', outlineWidth: 2, position: 'bottom', bold: false },
+  defaults: { font: 'Arial', size: DEFAULT_SUBTITLE_SIZE, color: '#ffffff', outlineColor: '#000000', outlineWidth: 2, position: 'bottom', bold: false },
   fonts: [
     { v: 'Arial', l: 'Sin remates', previewFamily: 'Arial, sans-serif' },
     { v: 'Liberation Serif', l: 'Con remates', previewFamily: '"Times New Roman", serif' },
     { v: 'Liberation Mono', l: 'Monoespaciada', previewFamily: '"Courier New", monospace' },
   ],
   positions: [{ v: 'bottom', l: 'Abajo' }, { v: 'middle', l: 'Centro' }, { v: 'top', l: 'Arriba' }],
-  size: { min: 16, max: 36 },
+  size: { min: 16, max: DEFAULT_SUBTITLE_SIZE * 2, scales: [1, 1.25, 1.5, 2] },
   outlineWidth: { min: 0, max: 4 },
 };
 

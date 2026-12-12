@@ -2058,9 +2058,9 @@ test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por
     assert.match(fs.readFileSync(personalized, 'utf8'), /Style: Default,Arial,30,&H0000D7FF,.*,&H80000000,-1,0,0,0,100,100,0,0,1,2,0.6,8,/);
     assert.match(fs.readFileSync(personalized, 'utf8'), /Dialogue: 0,0:00:00.25,0:00:01.75,Default,,0,0,0,,Hola/);
     assert.match(fs.readFileSync(sebiSubtitle, 'utf8'), /Style: Default,Arial,23,&H00FFFFFF/);
-    savePreferences(db, { subtitleAppearance: { size: 27 } }, 'user-icasen');
+    savePreferences(db, { subtitleAppearance: { size: 46 } }, 'user-icasen');
     engine.applySubtitleAppearanceForUser('user-icasen');
-    assert.match(fs.readFileSync(personalized, 'utf8'), /Style: Default,Arial,27,&H0000D7FF/);
+    assert.match(fs.readFileSync(personalized, 'utf8'), /Style: Default,Arial,46,&H0000D7FF/);
     savePreferences(db, { subtitleAppearance: defaults }, 'user-icasen');
     engine.applySubtitleAppearanceForUser('user-icasen');
     assert.equal(fs.statSync(personalized).ino, fs.statSync(poolSubtitle).ino);
@@ -2630,6 +2630,8 @@ test('v1.8.3: Logs y Ajustes solo son visibles y accesibles para cuentas de Jell
     assert.equal(guestPrefs.status, 200);
     const guestDefaults = await guestPrefs.json();
     assert.deepEqual(guestDefaults.preferences.subtitleAppearance, guestDefaults.subtitleAppearanceOptions.defaults);
+    assert.deepEqual(guestDefaults.subtitleAppearanceOptions.size.scales, [1, 1.25, 1.5, 2]);
+    assert.equal(guestDefaults.subtitleAppearanceOptions.size.max, guestDefaults.preferences.subtitleAppearance.size * 2);
     const guestAppearance = await fetch(`${baseUrl}/api/preferences`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-guest-amigo' },

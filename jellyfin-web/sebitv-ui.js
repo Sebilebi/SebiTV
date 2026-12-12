@@ -2047,6 +2047,8 @@
       const rg = preferences.regular || {};
       const { defaults, fonts, positions, size, outlineWidth } = subtitleAppearanceOptions;
       let savedAppearance = preferences.subtitleAppearance;
+      const formatScale = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
+      const sizePresets = size.scales.map((scale) => ({ scale, value: Math.round(defaults.size * scale) }));
 
       body.innerHTML = `
         <div class="sebitv-section-title" style="margin-top:4px;">${ico('tune')}<span>Preferencias de Calidad, Idioma y Subtítulos</span></div>
@@ -2063,7 +2065,13 @@
             <div class="sebitv-subtitle-controls sebitv-form-group">
               <div><label for="pref-subtitle-font">Fuente</label>${buildSelect('pref-subtitle-font', fonts, savedAppearance.font)}</div>
               <div><label for="pref-subtitle-position">Posición</label>${buildSelect('pref-subtitle-position', positions, savedAppearance.position)}</div>
-              <div><label for="pref-subtitle-size">Tamaño</label><input id="pref-subtitle-size" type="range" min="${size.min}" max="${size.max}"><output for="pref-subtitle-size"></output></div>
+              <div class="sebitv-subtitle-size">
+                <div class="sebitv-subtitle-size-label"><label for="pref-subtitle-size">Tamaño</label><output for="pref-subtitle-size"></output></div>
+                <div class="sebitv-subtitle-size-presets" role="group" aria-label="Escalas de tamaño">
+                  ${sizePresets.map(({ scale, value }) => `<button type="button" class="sebitv-pill-btn secondary" data-size="${value}" aria-pressed="false">×${formatScale.format(scale)}</button>`).join('')}
+                </div>
+                <input id="pref-subtitle-size" type="range" min="${size.min}" max="${size.max}">
+              </div>
               <div><label for="pref-subtitle-outlineWidth">Grosor del borde</label><input id="pref-subtitle-outlineWidth" type="range" min="${outlineWidth.min}" max="${outlineWidth.max}"><output for="pref-subtitle-outlineWidth"></output></div>
               <div><label for="pref-subtitle-color">Color del texto</label><input id="pref-subtitle-color" type="color"></div>
               <div><label for="pref-subtitle-outlineColor">Color del borde</label><input id="pref-subtitle-outlineColor" type="color"></div>
@@ -2166,6 +2174,7 @@
       const subtitleCard = body.querySelector('.sebitv-subtitle-card');
       const preview = subtitleCard.querySelector('.sebitv-subtitle-preview');
       const controls = Object.fromEntries(Object.keys(defaults).map((field) => [field, subtitleCard.querySelector(`#pref-subtitle-${field}`)]));
+      const sizeButtons = subtitleCard.querySelectorAll('.sebitv-subtitle-size-presets button');
       const readAppearance = () => Object.fromEntries(Object.entries(controls).map(([field, control]) => [
         field, control.type === 'checkbox' ? control.checked : control.type === 'range' ? control.valueAsNumber : control.value,
       ]));
@@ -2178,7 +2187,11 @@
         caption.style.color = appearance.color;
         caption.style.fontWeight = appearance.bold ? '700' : '400';
         caption.style.webkitTextStroke = `${appearance.outlineWidth * 2}px ${appearance.outlineColor}`;
-        subtitleCard.querySelector('output[for="pref-subtitle-size"]').value = appearance.size;
+        const preset = sizePresets.find(({ value }) => value === appearance.size);
+        const scaleLabel = formatScale.format(preset?.scale ?? appearance.size / defaults.size);
+        subtitleCard.querySelector('output[for="pref-subtitle-size"]').value = `×${scaleLabel}`;
+        controls.size.setAttribute('aria-valuetext', `${scaleLabel} veces el tamaño normal`);
+        for (const button of sizeButtons) button.setAttribute('aria-pressed', Number(button.dataset.size) === appearance.size);
         subtitleCard.querySelector('output[for="pref-subtitle-outlineWidth"]').value = appearance.outlineWidth;
       };
       const setAppearance = (appearance) => {
@@ -2190,6 +2203,12 @@
       };
       setAppearance(savedAppearance);
       subtitleCard.addEventListener('input', renderPreview);
+      for (const button of sizeButtons) {
+        button.onclick = () => {
+          controls.size.value = button.dataset.size;
+          renderPreview();
+        };
+      }
       subtitleCard.querySelector('.sebitv-subtitle-reset').onclick = () => setAppearance(defaults);
 
       const save = body.querySelector('#sebitv-save-prefs');
