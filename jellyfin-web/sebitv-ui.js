@@ -76,9 +76,10 @@
           this.positionAlign = 'center';
           this.position = 50;
           this.size = 96.875;
-          this.snapToLines = hasWebkitCueDisplay && style.position !== 'middle';
+          this.snapToLines = hasWebkitCueDisplay && style.position === 'top';
+          // Chromium can lift a snapped bottom cue an extra line depending on the viewport height.
           this.line = style.position === 'middle' ? 50
-            : style.position === 'top' ? (this.snapToLines ? 0 : 5) : (this.snapToLines ? -1 : 95);
+            : style.position === 'top' ? (this.snapToLines ? 0 : 5) : (hasWebkitCueDisplay ? 100 : 95);
           this.lineAlign = style.position === 'top' ? 'start' : style.position === 'middle' ? 'center' : 'end';
         }
       };
