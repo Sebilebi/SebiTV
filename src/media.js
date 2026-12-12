@@ -854,7 +854,7 @@ export function linkUniformSubtitle(source, destination, appearance) {
   }
 }
 
-function uniformAnimeDialogue(ass) {
+export function uniformAnimeDialogue(ass, appearance = DEFAULT_PREFERENCES.subtitleAppearance) {
   const dialogue = [];
   for (const line of ass.split(/\r?\n/)) {
     const cue = /^Dialogue:\s*\d+,([^,]+),([^,]+),(?:[^,]*,){6}(.*)$/.exec(line);
@@ -864,13 +864,18 @@ function uniformAnimeDialogue(ass) {
     let drawing = false;
     const text = cue[3].split(/(\{[^}]*\})/).map((chunk, index) => {
       if (index % 2 === 0) return drawing ? '' : chunk;
-      for (const mode of chunk.matchAll(/\\p(\d+)/gi)) drawing = Number(mode[1]) > 0;
+      for (const mode of chunk.matchAll(/\\(?:p(\d+)|r)/gi)) drawing = Number(mode[1] || 0) > 0;
       return '';
     }).join('').trim();
     if (!text || !text.replace(/\\[Nnh]/g, '').trim()) continue;
     dialogue.push(`Dialogue: 0,${cue[1]},${cue[2]},Default,,0,0,0,,${text}`);
   }
-  return dialogue.length ? UNIFORM_ASS_HEADER + dialogue.join('\n') + '\n' : null;
+  if (!dialogue.length) return null;
+  let header = UNIFORM_ASS_HEADER.replace(DEFAULT_ASS_STYLE, assStyle(appearance));
+  if (appearance.font !== 'Arial') {
+    header = header.replace('\n[Events]\n', () => `\n[Fonts]\n${assFontAttachment(appearance.font, appearance.bold)}\n\n[Events]\n`);
+  }
+  return header + dialogue.join('\n') + '\n';
 }
 
 export async function ensureUniformAnimeSubtitles(videoPath, selection = {}) {

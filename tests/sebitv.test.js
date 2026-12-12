@@ -17,6 +17,7 @@ import { inspectReleaseLanguages } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
   ensureUniformAnimeSubtitles,
+  uniformAnimeDialogue,
   evaluateMediaStreams,
   extractRar4StoredFiles,
   fetchExternalSpanishSubtitle,
@@ -26,8 +27,45 @@ import {
 } from '../src/media.js';
 import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
-import { createSebiApp } from '../src/server.js';
+import { createSebiApp, stylePlaybackSubtitles } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
+
+test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', () => {
+  const item = '1'.repeat(32);
+  const source = '2'.repeat(32);
+  const track = (Index, Language, Codec) => ({
+    Index, Language, Codec, Type: 'Subtitle', IsTextSubtitleStream: true, DeliveryMethod: 'External',
+    DeliveryUrl: `/Videos/${item}/${source}/Subtitles/${Index}/0/Stream.${Codec}?ApiKey=session-token`,
+  });
+  const spanish = track(3, 'spa', 'ass');
+  const english = track(4, 'eng', 'vtt');
+  const graphical = { ...track(5, 'jpn', 'sup'), IsTextSubtitleStream: false };
+  const regular = track(6, 'eng', 'ass');
+  const burn = { ...track(7, 'eng', 'ass'), DeliveryMethod: 'Encode' };
+  const media = { Path: '/anime/Episode.mkv', DefaultSubtitleStreamIndex: 4, MediaStreams: [spanish, english, graphical, burn] };
+  const payload = { MediaSources: [media, { Path: '/series/Episode.mkv', MediaStreams: [regular] }] };
+  assert.equal(stylePlaybackSubtitles(payload, (file) => file.startsWith('/anime/')), payload);
+  assert.equal(media.DefaultSubtitleStreamIndex, 4);
+  for (const [entry, index, language] of [[spanish, 3, 'spa'], [english, 4, 'eng']]) {
+    assert.equal(entry.Index, index);
+    assert.equal(entry.Language, language);
+    assert.equal(entry.Codec, 'ass');
+    assert.equal(entry.DeliveryUrl, `/api/styled-subtitles/${item}/${source}/${index}/0/Stream.ass?ApiKey=session-token`);
+  }
+  for (const entry of [graphical, burn, regular]) assert.match(entry.DeliveryUrl, /^\/Videos\//);
+
+  const local = { Path: '/anime/Episode.mkv', MediaStreams: [track(3, 'spa', 'ass')] };
+  stylePlaybackSubtitles({ MediaSources: [local] }, () => true, 'http://127.0.0.1:8099');
+  assert.equal(local.MediaStreams[0].IsExternalUrl, true);
+  assert.match(local.MediaStreams[0].DeliveryUrl, /^http:\/\/127\.0\.0\.1:8099\/api\/styled-subtitles\//);
+
+  const originalCue = (phrase) => `Dialogue: 1,0:00:01.25,0:00:03.40,Original,,0,0,0,,{\\fnScript\\fs50}${phrase}`;
+  const [es, en] = ['Hola', 'Hello'].map((phrase) => uniformAnimeDialogue(originalCue(phrase)));
+  assert.equal(es.split('\n').find((line) => line.startsWith('Style:')), en.split('\n').find((line) => line.startsWith('Style:')));
+  assert.match(es, /0:00:01\.25,0:00:03\.40,Default,,0,0,0,,Hola/);
+  assert.match(en, /0:00:01\.25,0:00:03\.40,Default,,0,0,0,,Hello/);
+  assert.doesNotMatch(es + en, /Script\\fs50/);
+});
 
 test('La traducción de subtítulos abandona todos los lotes tras un HTTP 429', async () => {
   const srt = [

@@ -10,6 +10,7 @@ import { JellyfinClient } from './jellyfin.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
+import { uniformAnimeDialogue } from './media.js';
 import {
   RemoteAuthGate,
   isExternalDomainRequest,
@@ -17,6 +18,29 @@ import {
   proxyPlaybackInfoToJellyfin,
   attachJellyfinWebSocketProxy,
 } from './remote-gate.js';
+
+const PLAYBACK_INFO = /^\/(?:users\/[a-f0-9-]+\/)?items\/[a-f0-9-]+\/playbackinfo$/i;
+const STYLE_SUBTITLE = /^\/api\/styled-subtitles\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.ass$/i;
+const JELLYFIN_TEXT_SUBTITLE = /^\/Videos\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/Subtitles\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(?:ass|ssa|srt|vtt|js)$/i;
+
+export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = '') {
+  let changed = false;
+  for (const source of payload?.MediaSources || []) {
+    if (!isAnimeSource(source.Path)) continue;
+    for (const stream of source.MediaStreams || []) {
+      if (stream.Type !== 'Subtitle' || !stream.IsTextSubtitleStream || stream.DeliveryMethod !== 'External' || stream.IsExternalUrl) continue;
+      const [deliveryPath, query = ''] = String(stream.DeliveryUrl || '').split('?');
+      const match = deliveryPath.match(JELLYFIN_TEXT_SUBTITLE);
+      if (!match) continue;
+      const [, item, mediaSource, index, ticks = '0'] = match;
+      stream.DeliveryUrl = `${subtitleBase}/api/styled-subtitles/${item}/${mediaSource}/${index}/${ticks}/Stream.ass${query ? `?${query}` : ''}`;
+      stream.IsExternalUrl = Boolean(subtitleBase);
+      stream.Codec = 'ass';
+      changed = true;
+    }
+  }
+  return changed ? payload : null;
+}
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -51,6 +75,19 @@ export function createSebiApp() {
   const engine = new SebiEngine({ getConfig, db, catalog, indexers, qbit, jellyfin });
   const remoteGate = new RemoteAuthGate(db, getConfig, jellyfin);
   const callerAuthCache = new Map(); // token -> { userId, isAdmin, ts }
+
+  const isManagedAnimePath = (filePath) => {
+    if (typeof filePath !== 'string') return false;
+    const root = `${getConfig().jellyfinMediaRoot.replace(/\/+$/, '')}/users/`;
+    if (!filePath.startsWith(root)) return false;
+    const [uid, library, folder, file] = filePath.slice(root.length).split('/');
+    if (!/^[a-f0-9]{32}$/i.test(uid) || !folder || !file) return false;
+    if (library === 'anime') return true;
+    if (library !== 'movies') return false;
+    return db.listAvailableMovies().some((movie) =>
+      movie.is_anime && jellyfin.toJellyfinPath(engine.getUserMovieFilePath(uid, movie) || '') === filePath
+    );
+  };
 
   const resolveCallerAuth = async (req, url, body = null) => {
     const rawTok = String(
@@ -147,13 +184,56 @@ export function createSebiApp() {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Jellyfin-Token, X-Jellyfin-User',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Emby-Authorization, X-Emby-Token, X-Jellyfin-Token, X-Jellyfin-User',
       });
       res.end();
       return;
     }
 
     try {
+      const localPlayback = !isExternal && req.method === 'POST' && /^\/api\/web-playback\/([a-f0-9-]{32,36})$/i.exec(pathname);
+      if (localPlayback) {
+        req.url = `/Items/${localPlayback[1]}/PlaybackInfo${url.search}`;
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, (payload) =>
+          stylePlaybackSubtitles(payload, isManagedAnimePath, `http://${req.headers.host}`)
+        );
+        return;
+      }
+
+      const subtitle = req.method === 'GET' && STYLE_SUBTITLE.exec(pathname);
+      if (subtitle) {
+        const [, item, mediaSource, index, ticks = '0'] = subtitle;
+        const token = [...url.searchParams].find(([key]) => key.toLowerCase() === 'apikey' || key.toLowerCase() === 'api_key')?.[1];
+        const cfg = getConfig();
+        const headers = { 'X-Emby-Token': token || '', Authorization: `MediaBrowser Token="${token || ''}"` };
+        const reject = () => sendJson(res, 404, { error: 'Subtítulo no disponible' });
+        if (!token || !/^[a-zA-Z0-9_-]{1,256}$/.test(token)) return reject();
+        const auth = await jellyfin.verifyUserToken(token);
+        if (!auth.ok || !auth.userId) return reject();
+        const playback = await fetch(`${cfg.jellyfinUrl}/Items/${item}/PlaybackInfo?UserId=${encodeURIComponent(auth.userId)}`, {
+          headers, signal: AbortSignal.timeout(8000), redirect: 'error',
+        });
+        if (!playback.ok) return reject();
+        const source = (await playback.json()).MediaSources?.find((entry) => entry.Id === mediaSource);
+        const stream = source?.MediaStreams?.find((entry) => entry.Type === 'Subtitle' && entry.Index === Number(index) && entry.IsTextSubtitleStream);
+        if (!stream || !isManagedAnimePath(source.Path)) return reject();
+        const upstream = await fetch(`${cfg.jellyfinUrl}/Videos/${item}/${mediaSource}/Subtitles/${index}/${ticks}/Stream.ass`, {
+          headers, signal: AbortSignal.timeout(20000), redirect: 'error',
+        });
+        if (!upstream.ok) return reject();
+        const original = await upstream.text();
+        const appearance = getPreferences(db, auth.userId).subtitleAppearance;
+        const normalized = uniformAnimeDialogue(original, appearance);
+        res.writeHead(200, {
+          'Content-Type': 'text/x-ssa; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'private, no-store',
+        });
+        res.end(normalized || original);
+        return;
+      }
+
       // 0. Servir activos del plugin web en vivo sin caché para que nunca queden desactualizados en Jellyfin
       if (req.method === 'GET' && (pathname === '/ui/sebitv-ui.js' || pathname === '/ui/sebitv-ui.css')) {
         const fileName = pathname.endsWith('.css') ? 'sebitv-ui.css' : 'sebitv-ui.js';
@@ -1231,8 +1311,11 @@ export function createSebiApp() {
             });
             return;
           }
-          if (req.method === 'POST' && /^(?:\/users\/[^/]+)?\/items\/[^/]+\/playbackinfo$/i.test(pathname)) {
-            await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname);
+          if (req.method === 'POST' && PLAYBACK_INFO.test(pathname)) {
+            const webClient = /Client="Jellyfin(?:%20| )Web"/i.test(`${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`);
+            await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, webClient
+              ? (payload) => stylePlaybackSubtitles(payload, isManagedAnimePath)
+              : undefined);
             return;
           }
           proxyHttpToJellyfin(req, res, getConfig().jellyfinUrl);

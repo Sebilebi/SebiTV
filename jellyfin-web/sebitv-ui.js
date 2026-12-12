@@ -10,6 +10,29 @@
       ? window.location.origin
       : `${window.location.protocol}//${window.location.hostname}:${cfg.port || '8099'}`;
 
+  // Jellyfin Web on the LAN sends playback requests directly to port 8096.
+  if (!isDefaultWebPort && !cfg.publicUrl) {
+    function styledPlaybackUrl(method, input) {
+      if (String(method).toUpperCase() !== 'POST') return input;
+      const url = new URL(input, window.location.href);
+      const match = /^\/Items\/([a-f0-9-]{32,36})\/PlaybackInfo$/i.exec(url.pathname);
+      return url.origin === window.location.origin && match ? `${API_BASE}/api/web-playback/${match[1]}${url.search}` : input;
+    }
+
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url, ...args) {
+      return open.call(this, method, styledPlaybackUrl(method, url), ...args);
+    };
+    const fetch = window.fetch;
+    window.fetch = function (input, options) {
+      const url = input instanceof Request ? input.url : input;
+      const target = styledPlaybackUrl(options?.method ?? input?.method, url);
+      if (target === url) return fetch.call(this, input, options);
+      const request = input instanceof Request ? new Request(target, input) : target;
+      return fetch.call(this, request, options);
+    };
+  }
+
   const state = {
     overlayOpen: false,
     currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'pair' | 'storage' | 'logs' | 'settings'

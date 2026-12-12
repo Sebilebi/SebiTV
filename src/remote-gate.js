@@ -1070,7 +1070,7 @@ export function sanitizeAndroidPlaybackInfoPayload(payload, authHeader = '') {
   };
 }
 
-export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathname = '') {
+export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathname = '', transformJson) {
   if (req.headers['content-encoding']) {
     proxyHttpToJellyfin(req, res, jellyfinUrl);
     return;
@@ -1096,7 +1096,7 @@ export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathnam
 
   const rawBuf = Buffer.concat(chunks);
   if (rawBuf.length === 0) {
-    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf, transformJson });
     return;
   }
 
@@ -1104,14 +1104,14 @@ export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathnam
   try {
     parsed = JSON.parse(rawBuf.toString('utf8'));
   } catch {
-    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf, transformJson });
     return;
   }
 
   const authHdr = `${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`;
   const sanitized = sanitizeAndroidPlaybackInfoPayload(parsed, authHdr);
   if (!sanitized.modified) {
-    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf });
+    proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: rawBuf, transformJson });
     return;
   }
 
@@ -1142,7 +1142,7 @@ export async function proxyPlaybackInfoToJellyfin(req, res, jellyfinUrl, pathnam
   proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody: patchedBuf });
 }
 
-export function proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody = null } = {}) {
+export function proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody = null, transformJson } = {}) {
   const target = new URL(jellyfinUrl);
   const lib = target.protocol === 'https:' ? https : http;
   const fwdHeaders = { ...req.headers };
@@ -1156,6 +1156,7 @@ export function proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody = null
     fwdHeaders['x-real-ip'] = req.headers['cf-connecting-ip'];
   }
   fwdHeaders.host = target.host;
+  if (transformJson) fwdHeaders['accept-encoding'] = 'identity';
 
   let bodyBuf = null;
   if (overrideBody !== null) {
@@ -1174,7 +1175,30 @@ export function proxyHttpToJellyfin(req, res, jellyfinUrl, { overrideBody = null
       method: req.method,
       headers: fwdHeaders,
     },
-    (upRes) => {
+    async (upRes) => {
+      if (transformJson && upRes.statusCode === 200 && !upRes.headers['content-encoding']) {
+        try {
+          const bytes = [];
+          for await (const chunk of upRes) bytes.push(chunk);
+          const original = Buffer.concat(bytes);
+          let output = original;
+          try {
+            const changed = transformJson(JSON.parse(original));
+            if (changed) output = Buffer.from(JSON.stringify(changed));
+          } catch {
+            // Return the unmodified playback response if it cannot be rewritten.
+          }
+          const headers = { ...upRes.headers, 'content-length': output.length };
+          delete headers['transfer-encoding'];
+          if (output !== original) delete headers.etag;
+          res.writeHead(200, headers);
+          res.end(output);
+        } catch {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        }
+        return;
+      }
       res.writeHead(upRes.statusCode || 502, upRes.headers);
       upRes.pipe(res);
     }
