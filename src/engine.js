@@ -12,6 +12,8 @@ import {
   evaluateMediaStreams,
   applyMkvTrackDefaults,
   ensureUniformAnimeSubtitles,
+  isUniformSubtitle,
+  linkUniformSubtitle,
   fetchExternalSpanishSubtitle,
   hardlinkOrCopy,
 } from './media.js';
@@ -373,7 +375,7 @@ export class SebiEngine {
     return path.join(this.getUserItemFolderPath(uid, item), seasonFolder, path.basename(ep.file_path));
   }
 
-  #linkSidecarFiles(srcVideoPath, destVideoPath) {
+  #linkSidecarFiles(srcVideoPath, destVideoPath, userId) {
     const poolDir = path.dirname(srcVideoPath);
     const videoName = path.basename(srcVideoPath);
     const basePrefix = path.basename(srcVideoPath, path.extname(srcVideoPath));
@@ -382,7 +384,12 @@ export class SebiEngine {
       if (f !== videoName && f.startsWith(`${basePrefix}.`) && /\.(srt|ass|ssa|vtt|sub|idx)$/i.test(f)) {
         const source = path.join(poolDir, f);
         const destDir = path.dirname(destVideoPath);
-        hardlinkOrCopy(source, path.join(destDir, f));
+        const dest = path.join(destDir, f);
+        if (isUniformSubtitle(f, basePrefix)) {
+          linkUniformSubtitle(source, dest, getPreferences(this.db, userId).subtitleAppearance);
+        } else {
+          hardlinkOrCopy(source, dest);
+        }
         // Retire the old linked default only after the preserved original is linked.
         if (f === `${basePrefix}.Original.es${path.extname(f)}`) {
           const oldDefault = path.join(destDir, `${basePrefix}.es.default${path.extname(f)}`);
@@ -391,6 +398,31 @@ export class SebiEngine {
           }
         }
       }
+    }
+  }
+
+  applySubtitleAppearanceForUser(userId) {
+    const uid = SebiDatabase.normalizeUserId(userId);
+    if (uid === 'default') return;
+    const appearance = getPreferences(this.db, uid).subtitleAppearance;
+    const update = (poolVideo, userVideo) => {
+      if (!userVideo || !fs.existsSync(userVideo) || !fs.existsSync(poolVideo)) return;
+      const { dir, name } = path.parse(poolVideo);
+      for (const file of fs.readdirSync(dir).filter((entry) => isUniformSubtitle(entry, name))) {
+        linkUniformSubtitle(path.join(dir, file), path.join(path.dirname(userVideo), file), appearance);
+      }
+    };
+
+    for (const { user_id, item_id } of this.db.listAllLinkedUserItems()) {
+      if (user_id !== uid) continue;
+      const item = this.db.getCatalogItemById(item_id);
+      if (item?.is_anime && item.media_type === 'movie') update(item.file_path, this.getUserMovieFilePath(uid, item));
+    }
+    for (const { user_id, episode_id, item_id } of this.db.listAllLinkedUserEpisodes()) {
+      if (user_id !== uid) continue;
+      const item = this.db.getCatalogItemById(item_id);
+      const ep = this.db.getEpisodeById(episode_id);
+      if (item?.is_anime && ep) update(ep.file_path, this.getUserEpisodeFilePath(uid, item, ep));
     }
   }
 
@@ -419,7 +451,7 @@ export class SebiEngine {
       const linked = ep ? episodeLinks.filter((entry) => entry.episode_id === ep.id) : this.db.listUserLinkedMovies(item.id);
       for (const { user_id: uid } of linked) {
         const dest = ep ? this.getUserEpisodeFilePath(uid, item, ep) : this.getUserMovieFilePath(uid, item);
-        if (fs.existsSync(videoPath) && fs.existsSync(dest)) this.#linkSidecarFiles(videoPath, dest);
+        if (fs.existsSync(videoPath) && fs.existsSync(dest)) this.#linkSidecarFiles(videoPath, dest, uid);
       }
       updated++;
     }
@@ -445,7 +477,7 @@ export class SebiEngine {
     }
     const dest = path.join(userDir, path.basename(item.file_path));
     hardlinkOrCopy(item.file_path, dest);
-    this.#linkSidecarFiles(item.file_path, dest);
+    this.#linkSidecarFiles(item.file_path, dest, uid);
     this.db.setUserItemState(uid, item.id, { linked: true, wanted: false });
     if (notify) {
       await this.jellyfin.notifyMediaUpdated(dest, 'Created');
@@ -487,7 +519,7 @@ export class SebiEngine {
     }
     const dest = this.getUserEpisodeFilePath(uid, item, ep);
     hardlinkOrCopy(ep.file_path, dest);
-    this.#linkSidecarFiles(ep.file_path, dest);
+    this.#linkSidecarFiles(ep.file_path, dest, uid);
 
     this.db.setUserEpisodeState(uid, ep.id, item.id, { linked: true, wanted: false });
     this.db.setUserItemState(uid, item.id, { linked: true, wanted: false });

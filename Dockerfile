@@ -6,6 +6,7 @@ FROM node:24-alpine
 # libarchive-tools (bsdtar) sirve de respaldo para RAR comprimidos / RAR5
 RUN apk add --no-cache \
     ffmpeg \
+    font-liberation \
     libarchive-tools \
     mkvtoolnix \
     tzdata \

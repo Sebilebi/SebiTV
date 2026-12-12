@@ -9,7 +9,7 @@ import { QbitClient } from './qbit.js';
 import { JellyfinClient } from './jellyfin.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
-import { getPreferences, savePreferences } from './preferences.js';
+import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
 import {
   RemoteAuthGate,
   isExternalDomainRequest,
@@ -440,15 +440,21 @@ export function createSebiApp() {
       // 2b. Perfiles de Preferencias de Idioma y Subtítulos por Usuario (Anime vs Series/Películas)
       if (req.method === 'GET' && pathname === '/api/preferences') {
         const callerUid = await resolveCallerUserId(req, url);
-        sendJson(res, 200, { ok: true, preferences: getPreferences(db, callerUid) });
+        sendJson(res, 200, { ok: true, preferences: getPreferences(db, callerUid), subtitleAppearanceOptions: SUBTITLE_APPEARANCE_OPTIONS });
         return;
       }
 
       if (req.method === 'POST' && pathname === '/api/preferences') {
         const body = await readJsonBody(req);
-        const callerUid = await resolveCallerUserId(req, url, body);
+        const { authenticated, userId: callerUid } = await resolveCallerAuth(req, url, body);
+        const savingAppearance = Object.hasOwn(body, 'subtitleAppearance');
+        if (savingAppearance && !authenticated) {
+          sendJson(res, 401, { error: 'Inicia sesión en Jellyfin para personalizar tus subtítulos.' });
+          return;
+        }
         const updated = savePreferences(db, body, callerUid);
-        logger.user('preferences.saved', 'Preferencias de idioma y calidad actualizadas por el usuario', {
+        if (savingAppearance) engine.applySubtitleAppearanceForUser(callerUid);
+        logger.user('preferences.saved', 'Preferencias actualizadas por el usuario', {
           userId: callerUid,
           ...updated,
         });

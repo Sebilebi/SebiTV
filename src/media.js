@@ -779,6 +779,15 @@ const FOREIGN_NON_EN_SUB_FILE_RE =
   /(?:^|[\s._/-])(fre|fra|french|ger|deu|german|ita|italian|por|pt|portuguese|rus|russian|ara|arabic|chi|zho|chinese|kor|korean|tur|turkish|pol|polish|dut|nld|dutch|bul|srp|scc|vie|ind|tha|per|fas|rum|ron|cze|ces|hun|gre|ell|heb|swe|nor|dan|fin|jpn|jap|japanese)(?:$|[\s._/-])/i;
 const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const SUBTITLE_EXTENSIONS = ['srt', 'ass', 'ssa', 'vtt'];
+const SUBTITLE_ALIGNMENT = { bottom: 2, middle: 5, top: 8 };
+const embeddedFonts = new Map();
+
+function assStyle({ font, size, color, outlineColor, outlineWidth, position, bold }) {
+  const assColor = (hex) => `&H00${hex.slice(5, 7)}${hex.slice(3, 5)}${hex.slice(1, 3)}`.toUpperCase();
+  return `Style: Default,${font},${size},${assColor(color)},${assColor(color)},${assColor(outlineColor)},&H80000000,${bold ? -1 : 0},0,0,0,100,100,0,0,1,${outlineWidth},0.6,${SUBTITLE_ALIGNMENT[position]},26,26,21,1`;
+}
+
+const DEFAULT_ASS_STYLE = assStyle(DEFAULT_PREFERENCES.subtitleAppearance);
 const UNIFORM_ASS_HEADER = `[Script Info]
 ScriptType: v4.00+
 PlayResX: 640
@@ -788,11 +797,60 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,23,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0.6,2,26,26,21,1
+${DEFAULT_ASS_STYLE}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 `;
+
+export function isUniformSubtitle(name, videoStem) {
+  return name.startsWith(`${videoStem}.Estilo uniforme.`) && name.endsWith('.default.ass');
+}
+
+function assFontAttachment(font, bold) {
+  const filename = `${font.replaceAll(' ', '')}-${bold ? 'Bold' : 'Regular'}.ttf`;
+  if (!embeddedFonts.has(filename)) {
+    const bytes = fs.readFileSync(path.join('/usr/share/fonts/liberation', filename));
+    // ASS font attachments encode each six-bit group as an ASCII character offset by 33.
+    let encoded = '';
+    for (let offset = 0; offset < bytes.length; offset += 3) {
+      const first = bytes[offset];
+      const second = bytes[offset + 1] ?? 0;
+      const third = bytes[offset + 2] ?? 0;
+      const group = [first >> 2, ((first & 3) << 4) | (second >> 4), ((second & 15) << 2) | (third >> 6), third & 63];
+      for (let i = 0; i < Math.min(bytes.length - offset + 1, 4); i++) encoded += String.fromCharCode(group[i] + 33);
+    }
+    embeddedFonts.set(filename, `fontname: ${filename.toLowerCase()}\n${encoded.match(/.{1,80}/g).join('\n')}`);
+  }
+  return embeddedFonts.get(filename);
+}
+
+export function linkUniformSubtitle(source, destination, appearance) {
+  const style = assStyle(appearance);
+  const defaultStyle = style === DEFAULT_ASS_STYLE;
+  const existing = fs.statSync(destination, { throwIfNoEntry: false });
+  if (defaultStyle && existing) {
+    const shared = fs.statSync(source);
+    if (shared.dev === existing.dev && shared.ino === existing.ino) return;
+  }
+
+  let contents;
+  if (!defaultStyle) {
+    contents = fs.readFileSync(source, 'utf8').replace(/^Style: Default,[^\r\n]*/m, () => style);
+    if (appearance.font !== 'Arial') {
+      contents = contents.replace('\n[Events]\n', () => `\n[Fonts]\n${assFontAttachment(appearance.font, appearance.bold)}\n\n[Events]\n`);
+    }
+    if (existing && fs.readFileSync(destination, 'utf8') === contents) return;
+  }
+  const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
+  try {
+    if (defaultStyle) hardlinkOrCopy(source, temporary);
+    else fs.writeFileSync(temporary, contents, { flag: 'wx' });
+    fs.renameSync(temporary, destination);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
 
 function uniformAnimeDialogue(ass) {
   const dialogue = [];
@@ -817,9 +875,7 @@ export async function ensureUniformAnimeSubtitles(videoPath, selection = {}) {
   const base = path.join(path.dirname(videoPath), path.parse(videoPath).name);
   const dir = path.dirname(videoPath);
   const stem = path.basename(base);
-  const existing = fs.readdirSync(dir).find((name) =>
-    name.startsWith(`${stem}.Estilo uniforme.`) && name.endsWith('.default.ass')
-  );
+  const existing = fs.readdirSync(dir).find((name) => isUniformSubtitle(name, stem));
   if (existing) return path.join(dir, existing);
 
   const external = selection.externalSubtitle ?? (selection.streams ? null : SUBTITLE_EXTENSIONS

@@ -2001,6 +2001,12 @@ test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por
       const epRow = db.getEpisodeByCoords(item.id, 1, n);
       const poolEpFile = path.join(poolShowDir, 'Season 01', `Naruto - S01E0${n}.mkv`);
       fs.writeFileSync(poolEpFile, `FAKE_MKV_DATA_EP_${n}`);
+      if (n === 1) {
+        fs.writeFileSync(poolEpFile.replace(/\.mkv$/, '.Estilo uniforme.es.default.ass'), [
+          'Style: Default,Arial,23,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0.6,2,26,26,21,1',
+          'Dialogue: 0,0:00:00.25,0:00:01.75,Default,,0,0,0,,Hola',
+        ].join('\n'));
+      }
       db.updateEpisodeState(epRow.id, {
         status: 'available',
         filePath: poolEpFile,
@@ -2027,9 +2033,15 @@ test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por
     assert.equal(viewForIcasenBefore.episodes[0].watched, false);
 
     // 3. Preferencias independientes por cuenta
-    savePreferences(db, { anime: { videoQuality: '4k' } }, 'user-icasen');
+    savePreferences(db, { anime: { videoQuality: '4k' }, subtitleAppearance: { size: 30, color: '#FFD700', position: 'top', bold: true } }, 'user-icasen');
     assert.equal(getPreferences(db, 'user-icasen').anime.videoQuality, '4k');
     assert.equal(getPreferences(db, 'user-sebilebi').anime.videoQuality, '1080p');
+    const defaults = getPreferences(db, 'user-sebilebi').subtitleAppearance;
+    assert.equal(defaults.size, 23);
+    const invalid = savePreferences(db, { subtitleAppearance: { size: 300, color: '#fffff\n', font: 'Line\n,break' } }, 'user-icasen');
+    assert.equal(invalid.subtitleAppearance.size, 30);
+    assert.equal(invalid.subtitleAppearance.color, '#ffd700');
+    assert.equal(invalid.subtitleAppearance.font, 'Arial');
 
     // 4. iCasen pulsa Descargar/Activar en el Capítulo 1 -> se enlaza por hardlink en 0 s SIN buscar ni descargar torrents otra vez
     await engine.requestEpisodeDownload(epIds[0], { userId: 'user-icasen' });
@@ -2039,6 +2051,19 @@ test('v1.8.0: Aislamiento multi-usuario por perfil, activación instantánea por
     const icasenEp1Path = engine.getUserEpisodeFilePath('user-icasen', item, db.getEpisodeById(epIds[0]));
     assert.equal(fs.existsSync(icasenEp1Path), true);
     assert.equal(fs.statSync(poolEp1Path).ino, fs.statSync(icasenEp1Path).ino); // Mismo inodo físico (0 MB extra)
+    const subtitlePath = (video) => video.replace(/\.mkv$/, '.Estilo uniforme.es.default.ass');
+    const poolSubtitle = subtitlePath(poolEp1Path);
+    const personalized = subtitlePath(icasenEp1Path);
+    const sebiSubtitle = subtitlePath(engine.getUserEpisodeFilePath('user-sebilebi', item, db.getEpisodeById(epIds[0])));
+    assert.match(fs.readFileSync(personalized, 'utf8'), /Style: Default,Arial,30,&H0000D7FF,.*,&H80000000,-1,0,0,0,100,100,0,0,1,2,0.6,8,/);
+    assert.match(fs.readFileSync(personalized, 'utf8'), /Dialogue: 0,0:00:00.25,0:00:01.75,Default,,0,0,0,,Hola/);
+    assert.match(fs.readFileSync(sebiSubtitle, 'utf8'), /Style: Default,Arial,23,&H00FFFFFF/);
+    savePreferences(db, { subtitleAppearance: { size: 27 } }, 'user-icasen');
+    engine.applySubtitleAppearanceForUser('user-icasen');
+    assert.match(fs.readFileSync(personalized, 'utf8'), /Style: Default,Arial,27,&H0000D7FF/);
+    savePreferences(db, { subtitleAppearance: defaults }, 'user-icasen');
+    engine.applySubtitleAppearanceForUser('user-icasen');
+    assert.equal(fs.statSync(personalized).ino, fs.statSync(poolSubtitle).ino);
 
     const viewForIcasenAfter = await engine.getRichCatalogItem(item.id, { userId: 'user-icasen' });
     assert.equal(viewForIcasenAfter.episodes[0].status, 'available');
@@ -2603,6 +2628,23 @@ test('v1.8.3: Logs y Ajustes solo son visibles y accesibles para cuentas de Jell
       headers: { 'X-Jellyfin-Token': 'tok-guest-amigo' },
     });
     assert.equal(guestPrefs.status, 200);
+    const guestDefaults = await guestPrefs.json();
+    assert.deepEqual(guestDefaults.preferences.subtitleAppearance, guestDefaults.subtitleAppearanceOptions.defaults);
+    const guestAppearance = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-guest-amigo' },
+      body: JSON.stringify({ subtitleAppearance: { size: 28, color: '#ffdd88' } }),
+    });
+    assert.equal(guestAppearance.status, 200);
+    assert.equal((await guestAppearance.json()).preferences.subtitleAppearance.size, 28);
+    const spoofedAppearance = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-User': '11111111-2222-3333-4444-555555555555' },
+      body: JSON.stringify({ subtitleAppearance: { size: 30 } }),
+    });
+    assert.equal(spoofedAppearance.status, 401);
+    const adminPreferences = await fetch(`${baseUrl}/api/preferences`, { headers: { 'X-Jellyfin-Token': 'tok-admin-sebi' } });
+    assert.equal((await adminPreferences.json()).preferences.subtitleAppearance.size, 23);
 
     // 5. El usuario ADMINISTRADOR sí tiene acceso completo (200 OK) a /api/logs, /api/logs/raw y /api/settings
     for (const ep of ['/api/logs', '/api/logs/raw', '/api/settings']) {

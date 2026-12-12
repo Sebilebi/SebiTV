@@ -6,7 +6,35 @@
 
 const VALID_VIDEO_QUALITIES = new Set(['best', '4k', '1080p', '720p', 'sd']);
 
+export const SUBTITLE_APPEARANCE_OPTIONS = {
+  defaults: { font: 'Arial', size: 23, color: '#ffffff', outlineColor: '#000000', outlineWidth: 2, position: 'bottom', bold: false },
+  fonts: [
+    { v: 'Arial', l: 'Sin remates', previewFamily: 'Arial, sans-serif' },
+    { v: 'Liberation Serif', l: 'Con remates', previewFamily: '"Times New Roman", serif' },
+    { v: 'Liberation Mono', l: 'Monoespaciada', previewFamily: '"Courier New", monospace' },
+  ],
+  positions: [{ v: 'bottom', l: 'Abajo' }, { v: 'middle', l: 'Centro' }, { v: 'top', l: 'Arriba' }],
+  size: { min: 16, max: 36 },
+  outlineWidth: { min: 0, max: 4 },
+};
+
+function normalizeSubtitleAppearance(raw, defaults = SUBTITLE_APPEARANCE_OPTIONS.defaults) {
+  const { fonts, positions, size, outlineWidth } = SUBTITLE_APPEARANCE_OPTIONS;
+  const color = (value, fallback) => typeof value === 'string' && /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : fallback;
+  const integer = (value, bounds, fallback) => Number.isInteger(value) && value >= bounds.min && value <= bounds.max ? value : fallback;
+  return {
+    font: fonts.some(({ v }) => v === raw?.font) ? raw.font : defaults.font,
+    size: integer(raw?.size, size, defaults.size),
+    color: color(raw?.color, defaults.color),
+    outlineColor: color(raw?.outlineColor, defaults.outlineColor),
+    outlineWidth: integer(raw?.outlineWidth, outlineWidth, defaults.outlineWidth),
+    position: positions.some(({ v }) => v === raw?.position) ? raw.position : defaults.position,
+    bold: typeof raw?.bold === 'boolean' ? raw.bold : defaults.bold,
+  };
+}
+
 export const DEFAULT_PREFERENCES = {
+  subtitleAppearance: SUBTITLE_APPEARANCE_OPTIONS.defaults,
   anime: {
     audioPrimary: 'ja', // 'ja' | 'es-ES' | 'es-419' | 'en' | 'any'
     audioSecondary: 'es-ES', // 'ja' | 'es-ES' | 'es-419' | 'en' | 'any' | 'none'
@@ -50,13 +78,15 @@ function normalizePrefUserId(userId) {
 
 export function getPreferences(db, userId = null) {
   const uid = normalizePrefUserId(userId);
-  const raw = (uid ? db?.getSetting?.(`languagePreferences:${uid}`) : null) || db?.getSetting?.('languagePreferences');
+  const personal = uid ? db?.getSetting?.(`languagePreferences:${uid}`) : null;
+  const raw = personal || db?.getSetting?.('languagePreferences');
   if (!raw) return structuredClone(DEFAULT_PREFERENCES);
   try {
     const parsed = JSON.parse(raw);
     return {
       anime: normalizeProfile(DEFAULT_PREFERENCES.anime, parsed.anime),
       regular: normalizeProfile(DEFAULT_PREFERENCES.regular, parsed.regular),
+      subtitleAppearance: normalizeSubtitleAppearance(personal ? parsed.subtitleAppearance : null),
     };
   } catch {
     return structuredClone(DEFAULT_PREFERENCES);
@@ -69,6 +99,7 @@ export function savePreferences(db, incoming = {}, userId = null) {
   const next = {
     anime: normalizeProfile(current.anime, incoming.anime),
     regular: normalizeProfile(current.regular, incoming.regular),
+    subtitleAppearance: normalizeSubtitleAppearance(incoming.subtitleAppearance, current.subtitleAppearance),
   };
   if (uid) {
     db.setSetting(`languagePreferences:${uid}`, JSON.stringify(next));

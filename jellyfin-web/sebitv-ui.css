@@ -835,6 +835,61 @@
   color: var(--sebi-text);
 }
 
+.sebitv-subtitle-card {
+  margin-bottom: 18px;
+}
+
+.sebitv-subtitle-settings,
+.sebitv-subtitle-controls {
+  display: grid;
+  gap: 14px;
+}
+
+.sebitv-subtitle-settings {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+}
+
+.sebitv-subtitle-controls {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  margin-bottom: 0;
+}
+
+.sebitv-subtitle-preview {
+  display: flex;
+  justify-content: center;
+  align-items: end;
+  box-sizing: border-box;
+  min-height: 150px;
+  padding: 18px;
+  text-align: center;
+  background: linear-gradient(140deg, #27384a, #141b2a);
+  border: 1px solid var(--sebi-border);
+  border-radius: var(--sebi-radius);
+}
+
+.sebitv-subtitle-preview[data-position="top"] { align-items: start; }
+.sebitv-subtitle-preview[data-position="middle"] { align-items: center; }
+.sebitv-subtitle-preview span { paint-order: stroke fill; line-height: 1.15; }
+
+.sebitv-subtitle-controls input[type="range"] { padding: 0; accent-color: var(--sebi-accent); }
+.sebitv-subtitle-controls input[type="color"] { min-height: 32px; padding: 2px 6px; cursor: pointer; }
+.sebitv-subtitle-controls output { font-size: 12px; color: var(--sebi-muted); }
+.sebitv-subtitle-controls .sebitv-subtitle-bold { display: flex; align-items: center; align-self: center; margin: 0; }
+.sebitv-subtitle-controls .sebitv-subtitle-bold input { width: auto; }
+.sebitv-subtitle-reset { justify-content: center; white-space: normal; }
+
+.sebitv-pref-save {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 0;
+  background: var(--sebi-bg);
+}
+
 .sebitv-select {
   width: 100%;
   background: var(--sebi-surface-2);

@@ -2042,15 +2042,36 @@
     `;
 
     try {
-      const { preferences } = await api('/api/preferences');
+      const { preferences, subtitleAppearanceOptions } = await api('/api/preferences');
       const an = preferences.anime || {};
       const rg = preferences.regular || {};
+      const { defaults, fonts, positions, size, outlineWidth } = subtitleAppearanceOptions;
+      let savedAppearance = preferences.subtitleAppearance;
 
       body.innerHTML = `
         <div class="sebitv-section-title" style="margin-top:4px;">${ico('tune')}<span>Preferencias de Calidad, Idioma y Subtítulos</span></div>
         <p style="color:var(--sebi-muted);font-size:13px;margin-top:-4px;margin-bottom:16px;">
           El botón <strong>Descargar</strong> aplica automáticamente el idioma, subtítulo y resolución configurados aquí para cada categoría. Para escoger una copia puntual manualmente, utiliza el botón de <strong>Explorador de Versiones</strong>.
         </p>
+
+        <section class="sebitv-pref-card sebitv-subtitle-card" aria-labelledby="sebitv-subtitle-heading">
+          <h3 class="sebitv-pref-card-header" id="sebitv-subtitle-heading">Apariencia de subtítulos de anime</h3>
+          <div class="sebitv-subtitle-settings">
+            <div class="sebitv-subtitle-preview" role="img" aria-label="Vista previa del estilo de subtítulos">
+              <span>¿Listo para el siguiente episodio?</span>
+            </div>
+            <div class="sebitv-subtitle-controls sebitv-form-group">
+              <div><label for="pref-subtitle-font">Fuente</label>${buildSelect('pref-subtitle-font', fonts, savedAppearance.font)}</div>
+              <div><label for="pref-subtitle-position">Posición</label>${buildSelect('pref-subtitle-position', positions, savedAppearance.position)}</div>
+              <div><label for="pref-subtitle-size">Tamaño</label><input id="pref-subtitle-size" type="range" min="${size.min}" max="${size.max}"><output for="pref-subtitle-size"></output></div>
+              <div><label for="pref-subtitle-outlineWidth">Grosor del borde</label><input id="pref-subtitle-outlineWidth" type="range" min="${outlineWidth.min}" max="${outlineWidth.max}"><output for="pref-subtitle-outlineWidth"></output></div>
+              <div><label for="pref-subtitle-color">Color del texto</label><input id="pref-subtitle-color" type="color"></div>
+              <div><label for="pref-subtitle-outlineColor">Color del borde</label><input id="pref-subtitle-outlineColor" type="color"></div>
+              <label class="sebitv-checkbox-label sebitv-subtitle-bold"><input id="pref-subtitle-bold" type="checkbox"><span>Negrita</span></label>
+              <button type="button" class="sebitv-pill-btn secondary sebitv-subtitle-reset">Restaurar estilo Crunchyroll</button>
+            </div>
+          </div>
+        </section>
 
         <div class="sebitv-pref-grid">
           <div class="sebitv-pref-card">
@@ -2136,14 +2157,47 @@
           </div>
         </div>
 
-        <div style="display:flex;align-items:center;gap:12px;">
-          <button class="sebitv-pill-btn" id="sebitv-save-prefs">${ico('check', 'sm')}<span>Guardar Preferencias</span></button>
-          <span id="sebitv-prefs-msg" style="font-size:13px;color:var(--sebi-green);"></span>
+        <div class="sebitv-pref-save">
+          <button type="button" class="sebitv-pill-btn" id="sebitv-save-prefs">${ico('check', 'sm')}<span>Guardar preferencias</span></button>
+          <span id="sebitv-prefs-msg" role="status" style="font-size:13px;"></span>
         </div>
       `;
 
-      document.getElementById('sebitv-save-prefs').onclick = async () => {
+      const subtitleCard = body.querySelector('.sebitv-subtitle-card');
+      const preview = subtitleCard.querySelector('.sebitv-subtitle-preview');
+      const controls = Object.fromEntries(Object.keys(defaults).map((field) => [field, subtitleCard.querySelector(`#pref-subtitle-${field}`)]));
+      const readAppearance = () => Object.fromEntries(Object.entries(controls).map(([field, control]) => [
+        field, control.type === 'checkbox' ? control.checked : control.type === 'range' ? control.valueAsNumber : control.value,
+      ]));
+      const renderPreview = () => {
+        const appearance = readAppearance();
+        preview.dataset.position = appearance.position;
+        const caption = preview.firstElementChild;
+        caption.style.fontFamily = fonts.find(({ v }) => v === appearance.font)?.previewFamily || 'Arial, sans-serif';
+        caption.style.fontSize = `${appearance.size}px`;
+        caption.style.color = appearance.color;
+        caption.style.fontWeight = appearance.bold ? '700' : '400';
+        caption.style.webkitTextStroke = `${appearance.outlineWidth * 2}px ${appearance.outlineColor}`;
+        subtitleCard.querySelector('output[for="pref-subtitle-size"]').value = appearance.size;
+        subtitleCard.querySelector('output[for="pref-subtitle-outlineWidth"]').value = appearance.outlineWidth;
+      };
+      const setAppearance = (appearance) => {
+        for (const [field, value] of Object.entries(appearance)) {
+          if (controls[field].type === 'checkbox') controls[field].checked = value;
+          else controls[field].value = value;
+        }
+        renderPreview();
+      };
+      setAppearance(savedAppearance);
+      subtitleCard.addEventListener('input', renderPreview);
+      subtitleCard.querySelector('.sebitv-subtitle-reset').onclick = () => setAppearance(defaults);
+
+      const save = body.querySelector('#sebitv-save-prefs');
+      const message = body.querySelector('#sebitv-prefs-msg');
+      save.onclick = async () => {
+        const appearance = readAppearance();
         const payload = {
+          ...(Object.keys(defaults).some((field) => appearance[field] !== savedAppearance[field]) && { subtitleAppearance: appearance }),
           anime: {
             videoQuality: document.getElementById('pref-an-quality').value,
             allowQualityFallback: document.getElementById('pref-an-q-fallback').checked,
@@ -2167,8 +2221,19 @@
             allowSpanishAudioWithoutSubs: true,
           },
         };
-        await api('/api/preferences', { method: 'POST', body: JSON.stringify(payload) });
-        document.getElementById('sebitv-prefs-msg').innerHTML = `${ico('check', 'sm')} Preferencias guardadas correctamente`;
+        save.disabled = true;
+        message.textContent = '';
+        try {
+          const result = await api('/api/preferences', { method: 'POST', body: JSON.stringify(payload) });
+          savedAppearance = result.preferences.subtitleAppearance;
+          message.style.color = 'var(--sebi-green)';
+          message.textContent = 'Preferencias guardadas';
+        } catch (err) {
+          message.style.color = 'var(--sebi-red)';
+          message.textContent = err.message;
+        } finally {
+          save.disabled = false;
+        }
       };
     } catch (err) {
       body.innerHTML = `<p style="color:var(--sebi-red)">${esc(err.message)}</p>`;
