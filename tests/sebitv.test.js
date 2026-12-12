@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 import {
   extractInfoHashFromMagnet,
@@ -15,6 +16,7 @@ import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFile
 import { inspectReleaseLanguages } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
+  ensureUniformAnimeSubtitles,
   evaluateMediaStreams,
   extractRar4StoredFiles,
   fetchExternalSpanishSubtitle,
@@ -26,6 +28,55 @@ import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } fr
 import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
+
+test('Anime publica un ASS uniforme para subtítulos de texto y conserva la pista original', async (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) {
+    t.skip('Requiere FFmpeg y ffprobe');
+    return;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-uniform-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'styled.ass');
+  const ass = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Fansub,FancyFont,70,&H0000FFFF,&H000000FF,&H00000000,&H00000000,1,1,0,0,100,100,0,0,1,3,2,8,20,20,20,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:00.25,0:00:01.75,Fansub,,5,5,5,,{\\pos(20,50)\\fs70\\c&H00FF00&}Hola, ¿qué tal?\\NSegunda línea
+Dialogue: 2,0:00:00.60,0:00:01.25,Fansub,,0,0,0,,{\\p1}m 0 0 l 20 20{\\p0}
+`;
+  fs.writeFileSync(input, ass);
+  const video = path.join(dir, 'Episodio.mkv');
+  execFileSync('ffmpeg', [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=gray:s=320x180:d=2', '-i', input,
+    '-c:v', 'mpeg4', '-c:s', 'copy', '-metadata:s:s:0', 'language=spa', '-disposition:s:0', 'default', video,
+  ]);
+  const styled = await ensureUniformAnimeSubtitles(video);
+  assert.equal(styled, path.join(dir, 'Episodio.Estilo uniforme.es.default.ass'));
+  const actual = fs.readFileSync(styled, 'utf8');
+  assert.match(actual, /Style: Default,Arial,23,&H00FFFFFF/);
+  assert.ok(actual.includes('Dialogue: 0,0:00:00.25,0:00:01.75,Default,,0,0,0,,Hola, ¿qué tal?\\NSegunda línea'));
+  assert.doesNotMatch(actual, /FancyFont|\\pos|\\fs70|m 0 0 l 20 20/);
+  assert.match(execFileSync('ffmpeg', ['-v', 'error', '-i', video, '-map', '0:s:0', '-c:s', 'copy', '-f', 'ass', 'pipe:1'], { encoding: 'utf8' }), /FancyFont/);
+  assert.equal(await ensureUniformAnimeSubtitles(video), styled);
+
+  const externalVideo = path.join(dir, 'Otro.mkv');
+  fs.copyFileSync(video, externalVideo);
+  const external = path.join(dir, 'Otro.es.default.srt');
+  const srt = '1\n00:00:00,250 --> 00:00:01,750\n¡Subtítulo externo!\n';
+  fs.writeFileSync(external, srt);
+  const styledExternal = await ensureUniformAnimeSubtitles(externalVideo);
+  assert.match(fs.readFileSync(styledExternal, 'utf8'), /¡Subtítulo externo!/);
+  assert.equal(fs.readFileSync(path.join(dir, 'Otro.Original.es.srt'), 'utf8'), srt);
+  assert.equal(fs.existsSync(external), false);
+
+  const graphical = [{ codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle', disposition: { default: 1 } }];
+  assert.equal(await ensureUniformAnimeSubtitles(path.join(dir, 'PGS.mkv'), { streams: graphical, trackNumber: 1 }), null);
+});
 
 test('Parser de ext.to y Nyaa extraen filas, tamaños, semillas e IDs correctamente', () => {
   const sampleExtHtml = `
@@ -4042,11 +4093,21 @@ test('v1.8.10: eliminación inmediata de torrents completados (sin semilla), bor
     });
     const ep10 = db.getEpisodeByCoords(item.id, 2, 10);
 
-    // Simular archivo descargado en /downloads (si ffprobe no está en Windows usa fallback limpio; en Linux con ffprobe salta prueba de finalize con mkv real si hace falta)
     const epDlRel = 'BlackClover_S02E10/Black Clover - S02E10.mkv';
     const epDlAbs = path.join(downloadsRoot, epDlRel);
     fs.mkdirSync(path.dirname(epDlAbs), { recursive: true });
-    fs.writeFileSync(epDlAbs, 'VIDEO_DATA_EP10');
+    const hasFfmpeg = spawnSync('ffmpeg', ['-version']).status === 0;
+    if (hasFfmpeg) {
+      const subtitle = path.join(tmpDir, 'dialogue.srt');
+      fs.writeFileSync(subtitle, '1\n00:00:00,250 --> 00:00:01,750\nHola\n');
+      execFileSync('ffmpeg', [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=gray:s=320x180:d=2',
+        '-f', 'lavfi', '-i', 'sine=d=2', '-i', subtitle, '-c:v', 'mpeg4', '-c:a', 'aac', '-c:s', 'srt',
+        '-metadata:s:a:0', 'language=jpn', '-metadata:s:s:0', 'language=spa', epDlAbs,
+      ]);
+    } else {
+      fs.writeFileSync(epDlAbs, 'VIDEO_DATA_EP10');
+    }
 
     const epHash = 'aaaa1111bbbb2222cccc3333dddd4444eeee5555';
     liveTorrents.set(epHash, {
@@ -4109,20 +4170,16 @@ test('v1.8.10: eliminación inmediata de torrents completados (sin semilla), bor
     // El torrent externo de categoría 'manual' NO se toca
     assert.equal(liveTorrents.has(externalHash), true, 'Torrents manuales fuera de categoría sebitv no deben tocarse');
 
-    // Si el entorno de test no tenía ffprobe, ep10 se finalizó a 'available' y su torrent también fue eliminado de qBittorrent
     const ep10AfterTick = db.getEpisodeById(ep10.id);
-    if (ep10AfterTick.status === 'available') {
-      assert.equal(liveTorrents.has(epHash), false, 'Al finalizar el episodio su torrent se elimina al instante de qBittorrent');
-      assert.equal(ep10AfterTick.torrent_hash, null);
-      assert.equal(fs.existsSync(ep10AfterTick.file_path), true, 'El archivo en _pool sigue intacto tras borrar de qBittorrent');
-      assert.equal(fs.existsSync(epDlAbs), false, 'El duplicado/enlace en /downloads queda purgado');
-    } else {
-      // Fallback para entornos con ffprobe instalado donde VIDEO_DATA_EP10 no es un MKV real
-      const poolFile = path.join(poolShowDir, 'Season 02', 'Black Clover - S02E10.mkv');
-      fs.mkdirSync(path.dirname(poolFile), { recursive: true });
-      fs.writeFileSync(poolFile, 'POOL_DATA_EP10');
-      db.updateEpisodeState(ep10.id, { status: 'available', filePath: poolFile, torrentHash: null });
-      await engine.linkEpisodeForUser('user-sebilebi', item, db.getEpisodeById(ep10.id), { notify: false });
+    assert.equal(ep10AfterTick.status, 'available');
+    assert.equal(liveTorrents.has(epHash), false, 'Al finalizar el episodio su torrent se elimina al instante de qBittorrent');
+    assert.equal(ep10AfterTick.torrent_hash, null);
+    assert.equal(fs.existsSync(ep10AfterTick.file_path), true, 'El archivo en _pool sigue intacto tras borrar de qBittorrent');
+    assert.equal(fs.existsSync(epDlAbs), false, 'El duplicado/enlace en /downloads queda purgado');
+    if (hasFfmpeg) {
+      const userVideo = engine.getUserEpisodeFilePath('user-sebilebi', item, ep10AfterTick);
+      const userSubtitle = userVideo.replace(/\.mkv$/, '.Estilo uniforme.es.default.ass');
+      assert.match(fs.readFileSync(userSubtitle, 'utf8'), /Dialogue:.*Hola/);
     }
 
     // 2b. REGRESIÓN CRÍTICA BLACK CLOVER: con user_seasons.pinned = 1 y user_items.pinned = 1 activos para Sebilebi,

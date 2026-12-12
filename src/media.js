@@ -778,6 +778,90 @@ const SPANISH_SUB_FILE_RE =
 const FOREIGN_NON_EN_SUB_FILE_RE =
   /(?:^|[\s._/-])(fre|fra|french|ger|deu|german|ita|italian|por|pt|portuguese|rus|russian|ara|arabic|chi|zho|chinese|kor|korean|tur|turkish|pol|polish|dut|nld|dutch|bul|srp|scc|vie|ind|tha|per|fas|rum|ron|cze|ces|hun|gre|ell|heb|swe|nor|dan|fin|jpn|jap|japanese)(?:$|[\s._/-])/i;
 const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
+const SUBTITLE_EXTENSIONS = ['srt', 'ass', 'ssa', 'vtt'];
+const UNIFORM_ASS_HEADER = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+ScaledBorderAndShadow: yes
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,23,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0.6,2,26,26,21,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+
+function uniformAnimeDialogue(ass) {
+  const dialogue = [];
+  for (const line of ass.split(/\r?\n/)) {
+    const cue = /^Dialogue:\s*\d+,([^,]+),([^,]+),(?:[^,]*,){6}(.*)$/.exec(line);
+    if (!cue) continue;
+
+    // Drop inline styling and vector drawings. The original track keeps the typesetting.
+    let drawing = false;
+    const text = cue[3].split(/(\{[^}]*\})/).map((chunk, index) => {
+      if (index % 2 === 0) return drawing ? '' : chunk;
+      for (const mode of chunk.matchAll(/\\p(\d+)/gi)) drawing = Number(mode[1]) > 0;
+      return '';
+    }).join('').trim();
+    if (!text || !text.replace(/\\[Nnh]/g, '').trim()) continue;
+    dialogue.push(`Dialogue: 0,${cue[1]},${cue[2]},Default,,0,0,0,,${text}`);
+  }
+  return dialogue.length ? UNIFORM_ASS_HEADER + dialogue.join('\n') + '\n' : null;
+}
+
+export async function ensureUniformAnimeSubtitles(videoPath, selection = {}) {
+  const base = path.join(path.dirname(videoPath), path.parse(videoPath).name);
+  const dir = path.dirname(videoPath);
+  const stem = path.basename(base);
+  const existing = fs.readdirSync(dir).find((name) =>
+    name.startsWith(`${stem}.Estilo uniforme.`) && name.endsWith('.default.ass')
+  );
+  if (existing) return path.join(dir, existing);
+
+  const external = selection.externalSubtitle ?? (selection.streams ? null : SUBTITLE_EXTENSIONS
+    .map((ext) => `${base}.es.default.${ext}`).find((file) => fs.existsSync(file)));
+  let streamIndex = 0;
+  let language = 'es';
+  if (!external) {
+    const subtitles = (selection.streams ?? await probeMediaStreams(videoPath))
+      .filter((stream) => stream.codec_type === 'subtitle');
+    streamIndex = selection.trackNumber ? selection.trackNumber - 1 : subtitles.findIndex((stream) => stream.disposition?.default);
+    const stream = subtitles[streamIndex];
+    if (!stream || !TEXT_SUB_CODECS.has(stream.codec_name) || stream.disposition?.forced || /\b(signs|songs|forced|forzado)\b/i.test(titleTag(stream))) {
+      return null;
+    }
+    const tag = langTag(stream);
+    language = selection.language || tag;
+    if (language === 'spa' || language === 'castilian') language = 'es';
+    if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(language) || language === 'any') language = 'und';
+  }
+
+  const { stdout } = await execFileAsync('ffmpeg', [
+    '-nostdin', '-v', 'error', '-i', external || videoPath, '-map', `0:s:${streamIndex}`,
+    '-c:s', 'ass', '-f', 'ass', 'pipe:1',
+  ], { maxBuffer: 8 * 1024 * 1024, timeout: 25000 });
+  const ass = uniformAnimeDialogue(stdout);
+  if (!ass || !fs.existsSync(videoPath)) return null;
+
+  const target = `${base}.Estilo uniforme.${language}.default.ass`;
+  const temporary = `${target}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, ass, { flag: 'wx' });
+    if (external) {
+      const original = external.replace(/\.es\.default(?=\.[^.]+$)/, '.Original.es');
+      if (original !== external) hardlinkOrCopy(external, original);
+    }
+    fs.renameSync(temporary, target);
+    if (external && /\.es\.default\.[^.]+$/.test(external)) fs.unlinkSync(external);
+    return target;
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
 
 function parseSrtCues(rawText = '') {
   const normalized = String(rawText || '')

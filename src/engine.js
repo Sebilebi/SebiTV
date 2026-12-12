@@ -11,6 +11,7 @@ import {
   validateMovieDuration,
   evaluateMediaStreams,
   applyMkvTrackDefaults,
+  ensureUniformAnimeSubtitles,
   fetchExternalSpanishSubtitle,
   hardlinkOrCopy,
 } from './media.js';
@@ -186,6 +187,7 @@ export class SebiEngine {
     await this.cleanupCompletedQbitTorrents();
     await this.enforceSlidingWindowFromSessions();
     await this.cleanupExpiredMovies();
+    await this.#backfillUniformAnimeSubtitles();
   }
 
   async #ensureQbitNoSeedPreferences() {
@@ -377,10 +379,53 @@ export class SebiEngine {
     const basePrefix = path.basename(srcVideoPath, path.extname(srcVideoPath));
     if (!fs.existsSync(poolDir)) return;
     for (const f of fs.readdirSync(poolDir)) {
-      if (f !== videoName && f.startsWith(basePrefix) && /\.(srt|ass|ssa|vtt|sub|idx)$/i.test(f)) {
-        hardlinkOrCopy(path.join(poolDir, f), path.join(path.dirname(destVideoPath), f));
+      if (f !== videoName && f.startsWith(`${basePrefix}.`) && /\.(srt|ass|ssa|vtt|sub|idx)$/i.test(f)) {
+        const source = path.join(poolDir, f);
+        const destDir = path.dirname(destVideoPath);
+        hardlinkOrCopy(source, path.join(destDir, f));
+        // Retire the old linked default only after the preserved original is linked.
+        if (f === `${basePrefix}.Original.es${path.extname(f)}`) {
+          const oldDefault = path.join(destDir, `${basePrefix}.es.default${path.extname(f)}`);
+          if (fs.existsSync(oldDefault) && fs.readFileSync(oldDefault).equals(fs.readFileSync(source))) {
+            fs.unlinkSync(oldDefault);
+          }
+        }
       }
     }
+  }
+
+  async #ensureAnimeSubtitle(videoPath, selection) {
+    try {
+      return await ensureUniformAnimeSubtitles(videoPath, selection);
+    } catch (err) {
+      logger.warn('MEDIA', 'anime.uniform_subtitle_failed', `No se pudo preparar el subtítulo de estilo uniforme: ${path.basename(videoPath)}`, { code: err.code });
+      return null;
+    }
+  }
+
+  async #backfillUniformAnimeSubtitles() {
+    if (this.db.getSetting('uniformAnimeSubtitlesV1')) return;
+    let updated = 0;
+    const episodes = this.db.listAvailableEpisodes().map((ep) => ({
+      ep,
+      item: this.db.getCatalogItemById(ep.item_id),
+    }));
+    const movies = this.db.listAvailableMovies().map((item) => ({ item, ep: null }));
+    const episodeLinks = this.db.listAllLinkedUserEpisodes();
+    for (const { item, ep } of [...episodes, ...movies]) {
+      const { file_path: videoPath } = ep || item;
+      if (!item?.is_anime || !videoPath || !fs.existsSync(videoPath)) continue;
+      if (!(await this.#ensureAnimeSubtitle(videoPath))) continue;
+      const linked = ep ? episodeLinks.filter((entry) => entry.episode_id === ep.id) : this.db.listUserLinkedMovies(item.id);
+      for (const { user_id: uid } of linked) {
+        const dest = ep ? this.getUserEpisodeFilePath(uid, item, ep) : this.getUserMovieFilePath(uid, item);
+        if (fs.existsSync(videoPath) && fs.existsSync(dest)) this.#linkSidecarFiles(videoPath, dest);
+      }
+      updated++;
+    }
+    if (updated) await this.jellyfin.refreshLibraries();
+    this.db.setSetting('uniformAnimeSubtitlesV1', '1');
+    logger.info('MEDIA', 'anime.uniform_subtitle_backfill', `Pistas de estilo uniforme verificadas en la biblioteca de anime: ${updated}`);
   }
 
   async linkMovieForUser(userId, item, { notify = true } = {}) {
@@ -2565,6 +2610,7 @@ export class SebiEngine {
       const initUid = this.episodeInitiatingUser.get(ep.id) || null;
       const preferences = getPreferences(this.db, initUid);
       let evalResult = { valid: true, totalAudioTracks: 0, totalSubTracks: 0 };
+      let externalSubtitle;
       if (streams.length > 0) {
         evalResult = evaluateMediaStreams(streams, {
           isAnime: Boolean(item.is_anime),
@@ -2617,6 +2663,7 @@ export class SebiEngine {
             streams,
           });
           if (extSub) {
+            externalSubtitle = extSub;
             evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
             logger.info('MEDIA', 'episode.external_sub_ok', `Subtítulo externo español listo: ${extSub}`, {
               episodeId: ep.id,
@@ -2682,6 +2729,14 @@ export class SebiEngine {
       hardlinkOrCopy(effectiveSrcPath, destPath);
       if (streams.length > 0) {
         await applyMkvTrackDefaults(destPath, evalResult);
+        if (item.is_anime && !evalResult.disableAllFullSubs && (externalSubtitle || evalResult.preferredSubTrackNumber)) {
+          await this.#ensureAnimeSubtitle(destPath, {
+            streams,
+            externalSubtitle,
+            trackNumber: evalResult.manualOverride ? null : evalResult.preferredSubTrackNumber,
+            language: evalResult.repairSubLang,
+          });
+        }
       }
 
       this.db.updateEpisodeState(ep.id, {
@@ -2846,6 +2901,7 @@ export class SebiEngine {
 
       if (streams.length > 0) {
         const preferences = getPreferences(this.db, movInitUid);
+        let externalSubtitle;
         let evalResult = evaluateMediaStreams(streams, {
           isAnime: Boolean(movie.is_anime),
           preferences,
@@ -2889,6 +2945,7 @@ export class SebiEngine {
             streams,
           });
           if (extSub) {
+            externalSubtitle = extSub;
             evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
             logger.info('MEDIA', 'movie.external_sub_ok', `Subtítulo externo español listo para película: ${extSub}`, {
               itemId: movie.id,
@@ -2947,6 +3004,14 @@ export class SebiEngine {
         });
         hardlinkOrCopy(effectiveSrcPath, destPath);
         await applyMkvTrackDefaults(destPath, evalResult);
+        if (movie.is_anime && !evalResult.disableAllFullSubs && (externalSubtitle || evalResult.preferredSubTrackNumber)) {
+          await this.#ensureAnimeSubtitle(destPath, {
+            streams,
+            externalSubtitle,
+            trackNumber: evalResult.manualOverride ? null : evalResult.preferredSubTrackNumber,
+            language: evalResult.repairSubLang,
+          });
+        }
       } else {
         const latestMovBeforeLink2 = this.db.getCatalogItemById(movie.id);
         if (!latestMovBeforeLink2 || latestMovBeforeLink2.status === 'virtual') {
