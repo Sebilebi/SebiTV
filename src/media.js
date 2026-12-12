@@ -4,8 +4,10 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DEFAULT_PREFERENCES, inspectReleaseLanguages } from './preferences.js';
+import { logger } from './logger.js';
 
 const execFileAsync = promisify(execFile);
+const PARTIAL_SUBTITLE_TITLE_RE = /\b(signs|songs|forced|forzado)\b|\bs\s*&\s*s\b/i;
 
 export function sanitizeFileName(name = '') {
   return String(name)
@@ -123,7 +125,7 @@ function findSubtitleStreamForCode(subStreams, code) {
 
   const fullSubs = subStreams
     .map((s, pos) => ({ s, pos, lang: langTag(s), title: titleTag(s) }))
-    .filter(({ s, title }) => !s.disposition?.forced && !/\b(signs|songs|forced|forzado)\b/i.test(title));
+    .filter(({ s, title }) => !s.disposition?.forced && !PARTIAL_SUBTITLE_TITLE_RE.test(title));
 
   if (code === 'any') {
     return fullSubs[0] ? { ...fullSubs[0], subKind: fullSubs[0].lang || 'any' } : null;
@@ -956,12 +958,11 @@ function readSubtitleFileUtf8(filePath) {
 /**
  * Traduce un archivo SRT (p. ej. English.srt incluido en un WEBRip/YTS sin subtítulos españoles
  * en OpenSubtitles/SubDL) preservando al 100% los timestamps e índices originales.
- * ponytail: usa el endpoint gratuito translate.googleapis.com gtx en lotes secuenciales (~15-20s por película);
- * si el volumen creciese mucho, migrar a DeepL o LibreTranslate local.
+ * Usa lotes secuenciales con un plazo máximo para que el fallo del servicio permita probar otra fuente.
  */
 export async function translateSrtToSpanish(
   rawSrt = '',
-  { fetchImpl = fetch, sourceLang = 'en', targetLang = 'es', maxChunkChars = 3200, delayMs = 80 } = {}
+  { fetchImpl = fetch, sourceLang = 'en', targetLang = 'es', maxChunkChars = 3200, delayMs = 80, signal } = {}
 ) {
   const cues = parseSrtCues(rawSrt);
   if (cues.length === 0) return null;
@@ -983,6 +984,8 @@ export async function translateSrtToSpanish(
 
   const outCues = [];
   let translatedCount = 0;
+  const deadline = AbortSignal.timeout(35000);
+  const translationSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
 
   for (let ci = 0; ci < chunks.length; ci++) {
     const chunk = chunks[ci];
@@ -990,6 +993,10 @@ export async function translateSrtToSpanish(
     let translatedMap = null;
 
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (translationSignal.aborted) {
+        logger.warn('MEDIA', 'subtitle.translation_timeout', 'Se agotó el tiempo para traducir los subtítulos.');
+        return null;
+      }
       try {
         const res = await fetchImpl(
           `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
@@ -1002,9 +1009,13 @@ export async function translateSrtToSpanish(
               'User-Agent': 'Mozilla/5.0',
             },
             body: new URLSearchParams({ q: payload }).toString(),
-            signal: AbortSignal.timeout(15000),
+            signal: AbortSignal.any([translationSignal, AbortSignal.timeout(8000)]),
           }
         );
+        if (res.status === 403 || res.status === 429) {
+          logger.warn('MEDIA', 'subtitle.translation_unavailable', `El traductor rechazó la petición (HTTP ${res.status}).`);
+          return null;
+        }
         if (res.ok) {
           const data = await res.json();
           const joined = (Array.isArray(data?.[0]) ? data[0] : []).map((seg) => seg?.[0] || '').join('');
@@ -1054,6 +1065,7 @@ async function fetchOpenSubtitlesV3Spanish({
   episodeNumber,
   releaseName = '',
   fetchImpl = fetch,
+  signal,
 }) {
   if (!imdbId || !/^tt\d+$/i.test(String(imdbId).trim())) return null;
   const isTv = seasonNumber !== undefined && seasonNumber !== null;
@@ -1062,7 +1074,7 @@ async function fetchOpenSubtitlesV3Spanish({
     : `https://opensubtitles-v3.strem.io/subtitles/movie/${encodeURIComponent(imdbId)}.json`;
 
   try {
-    const res = await fetchImpl(url, { signal: AbortSignal.timeout(10000) });
+    const res = await fetchImpl(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]) });
     if (!res.ok) return null;
     const data = await res.json();
     const relLow = String(releaseName || '').toLowerCase();
@@ -1095,7 +1107,7 @@ async function fetchOpenSubtitlesV3Spanish({
     const sorted = [...spanish].sort((a, b) => scoreEntry(b) - scoreEntry(a));
     for (const chosen of sorted.slice(0, 2)) {
       try {
-        const subRes = await fetchImpl(chosen.url, { signal: AbortSignal.timeout(12000) });
+        const subRes = await fetchImpl(chosen.url, { signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]) });
         if (!subRes.ok) continue;
         const text = await subRes.text();
         if (text.length < 100 || (!text.includes('-->') && !text.includes('[Events]'))) continue;
@@ -1111,7 +1123,7 @@ async function fetchOpenSubtitlesV3Spanish({
   }
 }
 
-async function extractEmbeddedEnglishSrt(sourceVideoPath, streams = []) {
+async function extractEmbeddedEnglishSrt(sourceVideoPath, streams, signal) {
   if (!sourceVideoPath || !fs.existsSync(sourceVideoPath)) return null;
   const subStreams = (streams || []).filter((s) => s.codec_type === 'subtitle');
   if (subStreams.length === 0) return null;
@@ -1128,7 +1140,7 @@ async function extractEmbeddedEnglishSrt(sourceVideoPath, streams = []) {
       ({ s, codec, title }) =>
         TEXT_SUB_CODECS.has(codec) &&
         !s.disposition?.forced &&
-        !/\b(signs|songs|forced|forzado)\b/i.test(title)
+        !PARTIAL_SUBTITLE_TITLE_RE.test(title)
     );
   if (textSubs.length === 0) return null;
 
@@ -1142,7 +1154,7 @@ async function extractEmbeddedEnglishSrt(sourceVideoPath, streams = []) {
     const { stdout } = await execFileAsync(
       'ffmpeg',
       ['-y', '-v', 'error', '-i', sourceVideoPath, '-map', `0:s:${chosen.pos}`, '-f', 'srt', 'pipe:1'],
-      { maxBuffer: 20 * 1024 * 1024, timeout: 25000 }
+      { maxBuffer: 20 * 1024 * 1024, timeout: 25000, signal }
     );
     return stdout && stdout.includes('-->') ? stdout : null;
   } catch {
@@ -1164,6 +1176,7 @@ export async function fetchExternalSpanishSubtitle({
   fetchImpl = fetch,
 }) {
   const baseNoExt = destVideoPath.slice(0, destVideoPath.length - path.extname(destVideoPath).length);
+  const signal = AbortSignal.timeout(60000);
 
   // 1. SubDL API (si el usuario configuró API Key en Ajustes)
   if (subdlApiKey) {
@@ -1181,7 +1194,7 @@ export async function fetchExternalSpanishSubtitle({
     url.searchParams.set('languages', 'ES');
 
     try {
-      const res = await fetchImpl(url, { signal: AbortSignal.timeout(12000) });
+      const res = await fetchImpl(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]) });
       if (res.ok) {
         const data = await res.json();
         const subs = data?.subtitles || [];
@@ -1195,14 +1208,14 @@ export async function fetchExternalSpanishSubtitle({
           const chosen = sorted[0];
           if (chosen?.url) {
             const dlUrl = chosen.url.startsWith('http') ? chosen.url : `https://dl.subdl.com${chosen.url}`;
-            const zipRes = await fetchImpl(dlUrl, { signal: AbortSignal.timeout(15000) });
+            const zipRes = await fetchImpl(dlUrl, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) });
             if (zipRes.ok) {
               const buf = Buffer.from(await zipRes.arrayBuffer());
               if (buf[0] === 0x50 && buf[1] === 0x4b) {
                 const tmpZip = `${destVideoPath}.subtmp.zip`;
                 fs.writeFileSync(tmpZip, buf);
                 try {
-                  const { stdout } = await execFileAsync('unzip', ['-Z1', tmpZip]);
+                  const { stdout } = await execFileAsync('unzip', ['-Z1', tmpZip], { signal });
                   const subEntry = stdout
                     .split('\n')
                     .map((l) => l.trim())
@@ -1213,6 +1226,7 @@ export async function fetchExternalSpanishSubtitle({
                     const { stdout: subContent } = await execFileAsync('unzip', ['-p', tmpZip, subEntry], {
                       encoding: 'buffer',
                       maxBuffer: 20 * 1024 * 1024,
+                      signal,
                     });
                     fs.writeFileSync(finalSubPath, subContent);
                     return finalSubPath;
@@ -1237,6 +1251,7 @@ export async function fetchExternalSpanishSubtitle({
     episodeNumber,
     releaseName,
     fetchImpl,
+    signal,
   });
   if (osv3?.content) {
     const finalSubPath = `${baseNoExt}.es.default${osv3.ext}`;
@@ -1287,6 +1302,7 @@ export async function fetchExternalSpanishSubtitle({
           const { stdout } = await execFileAsync('ffmpeg', ['-y', '-v', 'error', '-i', engLocal, '-f', 'srt', 'pipe:1'], {
             maxBuffer: 20 * 1024 * 1024,
             timeout: 20000,
+            signal,
           });
           rawText = stdout;
         } catch {
@@ -1296,7 +1312,7 @@ export async function fetchExternalSpanishSubtitle({
         rawText = readSubtitleFileUtf8(engLocal);
       }
       if (rawText) {
-        const translated = await translateSrtToSpanish(rawText, { fetchImpl });
+        const translated = await translateSrtToSpanish(rawText, { fetchImpl, signal });
         if (translated) {
           const finalSubPath = `${baseNoExt}.es.default.srt`;
           fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });
@@ -1309,9 +1325,9 @@ export async function fetchExternalSpanishSubtitle({
 
   // 4. Último recurso: extraer pista de subtítulos inglesa embebida (ej. MKV SubsPlease sin Spanish en OpenSubtitles) y traducirla
   if (sourceVideoPath && streams.length > 0) {
-    const embeddedSrt = await extractEmbeddedEnglishSrt(sourceVideoPath, streams);
+    const embeddedSrt = await extractEmbeddedEnglishSrt(sourceVideoPath, streams, signal);
     if (embeddedSrt) {
-      const translated = await translateSrtToSpanish(embeddedSrt, { fetchImpl });
+      const translated = await translateSrtToSpanish(embeddedSrt, { fetchImpl, signal });
       if (translated) {
         const finalSubPath = `${baseNoExt}.es.default.srt`;
         fs.mkdirSync(path.dirname(finalSubPath), { recursive: true });

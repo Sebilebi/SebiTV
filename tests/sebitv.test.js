@@ -29,6 +29,34 @@ import { SebiDatabase } from '../src/db.js';
 import { createSebiApp } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
 
+test('La traducción de subtítulos abandona todos los lotes tras un HTTP 429', async () => {
+  const srt = [
+    '1\n00:00:01,000 --> 00:00:02,000\nWhere are you going?',
+    '2\n00:00:04,000 --> 00:00:06,000\nWait here!',
+  ].join('\n\n');
+  let requests = 0;
+  const translated = await translateSrtToSpanish(srt, {
+    maxChunkChars: 20,
+    delayMs: 0,
+    fetchImpl: async () => {
+      requests++;
+      return new Response(null, { status: 429 });
+    },
+  });
+  assert.equal(translated, null);
+  assert.equal(requests, 1);
+});
+
+test('Las pistas S&S de anime no cuentan como subtítulos de diálogo', () => {
+  const streams = [
+    { codec_type: 'video' },
+    { codec_type: 'audio', tags: { language: 'jpn' } },
+    { codec_type: 'subtitle', tags: { language: 'spa', title: 'S&S' } },
+    { codec_type: 'subtitle', tags: { language: 'eng', title: 'Dialog - ENG' } },
+  ];
+  assert.equal(evaluateMediaStreams(streams, { isAnime: true }).needsExternalSub, true);
+});
+
 test('Anime publica un ASS uniforme para subtítulos de texto y conserva la pista original', async (t) => {
   if (spawnSync('ffmpeg', ['-version']).status !== 0 || spawnSync('ffprobe', ['-version']).status !== 0) {
     t.skip('Requiere FFmpeg y ffprobe');
@@ -4194,7 +4222,8 @@ test('v1.8.10: eliminación inmediata de torrents completados (sin semilla), bor
     db.setUserSeasonPinned('user-sebilebi', item.id, 2, true);
     db.setUserEpisodeState('user-sebilebi', ep10.id, item.id, { wanted: true, pinned: true });
     db.updateEpisodeState(ep10.id, {
-      status: 'downloading',
+      status: 'processing',
+      progress: 97.6,
       torrentHash: epHash,
       torrentFileIndex: 0,
       torrentIsPack: false,

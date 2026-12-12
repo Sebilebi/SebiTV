@@ -170,6 +170,9 @@ export class SebiEngine {
       this.stateSanitizedOnce = true;
       try {
         this.db.db
+          .prepare("UPDATE episodes SET status = 'queued', status_message = 'En cola' WHERE status = 'searching'")
+          .run();
+        this.db.db
           .prepare("UPDATE episodes SET status_message = NULL WHERE status = 'missing' AND status_message LIKE 'Descargando%'")
           .run();
         this.db.db
@@ -1270,6 +1273,10 @@ export class SebiEngine {
       merged = await this.#enrichLiveUdpSeeders(merged, { isLupa: true });
     }
 
+    if (item.is_anime && !allLanguages) {
+      merged.sort((a, b) => Number(a.usedExternalSubFallback) - Number(b.usedExternalSubFallback));
+    }
+
     logger.info(
       'SCORER',
       allLanguages ? 'lupa.episode_candidates' : 'episode.candidates',
@@ -2272,27 +2279,36 @@ export class SebiEngine {
 
   async syncActiveDownloads() {
     const cfg = this.getConfig();
-    const activeEps = this.db.getActiveEpisodeDownloads().filter((e) => e.status === 'downloading' && e.torrent_hash);
+    const activeEps = this.db.getActiveEpisodeDownloads()
+      .filter((e) => e.status === 'processing' || (e.status === 'downloading' && e.torrent_hash));
     const activeMovies = this.db
       .getActiveMovieDownloads()
-      .filter((m) => m.status === 'downloading' && m.torrent_hash);
+      .filter((m) => m.status === 'processing' || (m.status === 'downloading' && m.torrent_hash));
 
     if (activeEps.length === 0 && activeMovies.length === 0) return;
 
     const hashes = [
-      ...new Set([...activeEps.map((e) => e.torrent_hash), ...activeMovies.map((m) => m.torrent_hash)]),
+      ...new Set([...activeEps, ...activeMovies].map((media) => media.torrent_hash).filter(Boolean)),
     ];
     let torrents = [];
     try {
-      torrents = await this.qbit.getTorrents(hashes);
+      if (hashes.length > 0) torrents = await this.qbit.getTorrents(hashes);
     } catch {
       return;
     }
     const torrentMap = new Map(torrents.map((t) => [t.hash.toLowerCase(), t]));
 
     // 1. Actualizar episodios en descarga
-    for (const ep of activeEps) {
-      const tor = torrentMap.get(ep.torrent_hash.toLowerCase());
+    for (const entry of activeEps) {
+      const ep = this.db.getEpisodeById(entry.id);
+      if (!ep || ep.status !== entry.status || ep.torrent_hash !== entry.torrent_hash) continue;
+      const tor = torrentMap.get(ep.torrent_hash?.toLowerCase());
+      if (!tor && ep.status === 'processing') {
+        this.db.updateEpisodeState(ep.id, {
+          status: 'queued', statusMessage: 'En cola', progress: 0, downloadSpeed: 0,
+          torrentHash: null, torrentFileIndex: null, torrentIsPack: false,
+        });
+      }
       if (!tor) continue;
 
       let files = [];
@@ -2345,9 +2361,16 @@ export class SebiEngine {
         (isSeedingState && rawProg >= 0.998) || (rawProg >= 0.998 && dlSpeed === 0);
 
       if (rawProg >= 1 || readyNearComplete) {
+        const freshEp = this.db.getEpisodeById(ep.id);
+        if (freshEp?.status !== ep.status || freshEp.torrent_hash !== ep.torrent_hash) continue;
         this.stalledTracker.delete(stallKey);
         this.noAltSlowKeys.delete(stallKey);
         await this.#finalizeEpisodeDownload(ep, targetFile, cfg, files);
+        continue;
+      }
+
+      if (ep.status === 'processing') {
+        this.db.updateEpisodeState(ep.id, { status: 'downloading', progress: pct, statusMessage: `Descargando ${displayPct}%` });
         continue;
       }
 
@@ -2407,8 +2430,16 @@ export class SebiEngine {
     }
 
     // 2. Actualizar películas en descarga
-    for (const movie of activeMovies) {
-      const tor = torrentMap.get(movie.torrent_hash.toLowerCase());
+    for (const entry of activeMovies) {
+      const movie = this.db.getCatalogItemById(entry.id);
+      if (!movie || movie.status !== entry.status || movie.torrent_hash !== entry.torrent_hash) continue;
+      const tor = torrentMap.get(movie.torrent_hash?.toLowerCase());
+      if (!tor && movie.status === 'processing') {
+        this.db.updateMovieDownloadState(movie.id, {
+          status: 'error', statusMessage: 'El archivo pendiente de verificar ya no está en qBittorrent. Vuelve a descargarlo.',
+          progress: 0, downloadSpeed: 0, torrentHash: null, torrentFileIndex: null,
+        });
+      }
       if (!tor) continue;
 
       let files = [];
@@ -2460,9 +2491,16 @@ export class SebiEngine {
         (isSeedingState && rawProg >= 0.998) || (rawProg >= 0.998 && dlSpeed === 0);
 
       if (rawProg >= 1 || readyNearComplete) {
+        const freshMovie = this.db.getCatalogItemById(movie.id);
+        if (freshMovie?.status !== movie.status || freshMovie.torrent_hash !== movie.torrent_hash) continue;
         this.stalledTracker.delete(stallKey);
         this.noAltSlowKeys.delete(stallKey);
         await this.#finalizeMovieDownload(movie, movieFile, cfg, files);
+        continue;
+      }
+
+      if (movie.status === 'processing') {
+        this.db.updateMovieDownloadState(movie.id, { status: 'downloading', progress: pct, statusMessage: `Descargando ${Math.floor(rawProg * 100)}%` });
         continue;
       }
 
@@ -2520,7 +2558,7 @@ export class SebiEngine {
     logger.info(
       'MEDIA',
       'episode.finalize.start',
-      `Descarga al 100%, validando audio y subtítulos: "${item.title}" S${pad2(ep.season_number)}E${pad2(
+      `Validando audio y subtítulos: "${item.title}" S${pad2(ep.season_number)}E${pad2(
         ep.episode_number
       )}`,
       {
@@ -2530,8 +2568,11 @@ export class SebiEngine {
     );
     this.db.updateEpisodeState(ep.id, {
       status: 'processing',
+      progress: Math.floor((targetFile.progress || 0) * 100),
+      downloadSpeed: 0,
       statusMessage: 'Verificando pistas de audio y subtítulos...',
     });
+    const initUid = this.episodeInitiatingUser.get(ep.id) || this.db.hasOtherUserWantingEpisode(ep.id, 'default') || 'default';
 
     const srcPath = path.join(cfg.downloadsRoot, targetFile.name);
     if (!fs.existsSync(srcPath)) {
@@ -2624,7 +2665,7 @@ export class SebiEngine {
           });
           await this.requestEpisodeDownload(ep.id, {
             pin: Boolean(ep.pinned),
-            userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+            userId: initUid,
             isAutoRetry: true,
           });
           return;
@@ -2639,7 +2680,6 @@ export class SebiEngine {
       const destFileName = `${safeShow} - S${pad2(ep.season_number)}E${pad2(ep.episode_number)}${ext}`;
       const destPath = path.join(item.folder_path, seasonFolder, destFileName);
 
-      const initUid = this.episodeInitiatingUser.get(ep.id) || null;
       const preferences = getPreferences(this.db, initUid);
       let evalResult = { valid: true, totalAudioTracks: 0, totalSubTracks: 0 };
       let externalSubtitle;
@@ -2694,6 +2734,8 @@ export class SebiEngine {
             sourceVideoPath: effectiveSrcPath,
             streams,
           });
+          const currentEp = this.db.getEpisodeById(ep.id);
+          if (currentEp?.status !== 'processing' || currentEp.torrent_hash !== ep.torrent_hash) return;
           if (extSub) {
             externalSubtitle = extSub;
             evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
@@ -2746,7 +2788,7 @@ export class SebiEngine {
 
           await this.requestEpisodeDownload(ep.id, {
             pin: Boolean(ep.pinned),
-            userId: this.episodeInitiatingUser.get(ep.id) || 'default',
+            userId: initUid,
             isAutoRetry: true,
           });
           return;
@@ -2816,8 +2858,11 @@ export class SebiEngine {
   async #finalizeMovieDownload(movie, movieFile, cfg, torrentFiles = []) {
     this.db.updateMovieDownloadState(movie.id, {
       status: 'processing',
+      progress: Math.floor((movieFile.progress || 0) * 100),
+      downloadSpeed: 0,
       statusMessage: 'Verificando audio y subtítulos...',
     });
+    const movInitUid = this.movieInitiatingUser.get(movie.id) || this.db.hasOtherUserWantingMovie(movie.id, 'default') || 'default';
 
     const srcPath = path.join(cfg.downloadsRoot, movieFile.name);
     if (!fs.existsSync(srcPath)) {
@@ -2912,7 +2957,7 @@ export class SebiEngine {
           });
           await this.requestMovieDownload(movie.tmdb_id, {
             pin: Boolean(movie.pinned),
-            userId: this.movieInitiatingUser.get(movie.id) || 'default',
+            userId: movInitUid,
             isAutoRetry: true,
           });
           return;
@@ -2925,7 +2970,6 @@ export class SebiEngine {
       const label = movie.year ? `${safeTitle} (${movie.year})` : safeTitle;
       const destPath = path.join(movie.folder_path, `${label}${ext}`);
 
-      const movInitUid = this.movieInitiatingUser.get(movie.id) || null;
       const latestMovBeforeLink = this.db.getCatalogItemById(movie.id);
       if (!latestMovBeforeLink || latestMovBeforeLink.status === 'virtual') {
         return;
@@ -2976,6 +3020,8 @@ export class SebiEngine {
             sourceVideoPath: effectiveSrcPath,
             streams,
           });
+          const currentMovie = this.db.getCatalogItemById(movie.id);
+          if (currentMovie?.status !== 'processing' || currentMovie.torrent_hash !== movie.torrent_hash) return;
           if (extSub) {
             externalSubtitle = extSub;
             evalResult = { ...evalResult, valid: true, subKind: 'external-es' };
@@ -3014,7 +3060,7 @@ export class SebiEngine {
           });
           await this.requestMovieDownload(movie.tmdb_id, {
             pin: Boolean(movie.pinned),
-            userId: this.movieInitiatingUser.get(movie.id) || 'default',
+            userId: movInitUid,
             isAutoRetry: true,
           });
           return;

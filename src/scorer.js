@@ -933,6 +933,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     const prefQuality = String(profile.videoQuality || '1080p').toLowerCase();
     const allowQualityFallback = profile.allowQualityFallback !== false;
     let score = 0;
+    let usedExternalSubFallback = false;
 
     if (allLanguages) {
       // MODO LUPA 🔍: No descartar ningún idioma, subtítulo ni resolución; devolver todas las opciones etiquetadas
@@ -987,7 +988,6 @@ export function scoreAndFilterCandidates(candidates, context) {
       const audioIsAlreadySpanish = matchedAudioCode === 'es-ES' && profile.allowSpanishAudioWithoutSubs;
 
       let subTierScore = 0;
-      let usedExternalSubFallback = false;
       if (profile.subPrimary === 'off' || audioIsAlreadySpanish) {
         subTierScore = 200;
       } else if (matchSubtitlePreferenceTier(langInfo, profile.subPrimary)) {
@@ -1072,6 +1072,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       ...cand,
       isPack,
       score,
+      usedExternalSubFallback,
       resolution: langInfo.resolution,
       codecTags: langInfo.codecTags,
       displayTitle: langInfo.displayTitle,

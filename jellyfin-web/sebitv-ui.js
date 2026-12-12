@@ -3909,7 +3909,7 @@
           banner.innerHTML = `
             <div style="display:flex;align-items:center;gap:8px;">
               ${ep.status === 'paused' ? ico('pause', 'sm') : ep.status === 'queued' ? ico('clock', 'sm') : ico('spinner', 'sm sebitv-spin')}
-              <span><strong>${ep.status === 'paused' ? 'Descarga en pausa' : ep.status === 'queued' ? 'En cola' : 'Descargando capítulo'}:</strong> ${Math.round(ep.progress || 0)}% — ${esc(
+              <span><strong>${ep.status === 'paused' ? 'Descarga en pausa' : ep.status === 'queued' ? 'En cola' : ep.status === 'processing' ? 'Preparando capítulo' : 'Descargando capítulo'}:</strong> ${Math.round(ep.progress || 0)}% — ${esc(
                 ep.status_message || ep.status
               )}.</span>
             </div>
