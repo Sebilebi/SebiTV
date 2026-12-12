@@ -13,7 +13,7 @@ import {
   parseTorrentioStreams,
 } from '../src/indexers.js';
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
-import { inspectReleaseLanguages } from '../src/preferences.js';
+import { getPreferences, inspectReleaseLanguages, savePreferences } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
   ensureUniformAnimeSubtitles,
@@ -28,7 +28,7 @@ import {
 } from '../src/media.js';
 import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
-import { createSebiApp, stylePlaybackSubtitles } from '../src/server.js';
+import { createSebiApp, originalPlaybackSubtitles, stylePlaybackSubtitles } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
 
 test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', () => {
@@ -77,6 +77,43 @@ test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', 
   assert.deepEqual(animeSubtitleTrackEvents(originalCue('Hola\\NMundo')), [
     { StartPositionTicks: 12500000, EndPositionTicks: 34000000, Text: 'Hola\\NMundo' },
   ]);
+});
+
+test('El modo original excluye el ASS generado y conserva la pista y el estilo del vídeo', () => {
+  const generated = { Index: 0, Type: 'Subtitle', Codec: 'ass', Language: 'spa', IsExternal: true,
+    Path: '/anime/Episode.Estilo uniforme.es.default.ass' };
+  const original = { Index: 1, Type: 'Subtitle', Codec: 'ass', Language: 'spa', IsExternal: true,
+    Path: '/anime/Episode.Original.es.ass', Title: 'Original', DeliveryUrl: '/Videos/Original/Stream.ass' };
+  const video = { Index: 2, Type: 'Video' };
+  const signs = { Index: 3, Type: 'Subtitle', Codec: 'ass', Language: 'spa', Title: 'S&S', IsDefault: true };
+  const english = { Index: 4, Type: 'Subtitle', Codec: 'ass', Language: 'eng', DeliveryUrl: '/Videos/English/Stream.ass' };
+  const dialogue = { Index: 5, Type: 'Subtitle', Codec: 'ass', Language: 'spa', Title: 'Dialog' };
+  const media = { Path: '/anime/Episode.mkv', DefaultSubtitleStreamIndex: 0, DefaultSecondarySubtitleStreamIndex: 1,
+    MediaStreams: [generated, original, video, signs, english, dialogue] };
+  const uncoupled = { ...media, DefaultSubtitleStreamIndex: -1, DefaultSecondarySubtitleStreamIndex: -1 };
+  const embedded = { ...media, DefaultSecondarySubtitleStreamIndex: 4, MediaStreams: [generated, video, signs, english, dialogue] };
+  const regular = { ...media, Path: '/series/Episode.mkv' };
+  const untouched = structuredClone(regular);
+  const payload = { MediaSources: [media, uncoupled, embedded, regular] };
+  assert.equal(originalPlaybackSubtitles(payload, (file) => file.startsWith('/anime/')), payload);
+  assert.equal(media.DefaultSubtitleStreamIndex, original.Index);
+  assert.equal(media.DefaultSecondarySubtitleStreamIndex, -1);
+  assert.deepEqual(media.MediaStreams, [{ Index: 0, Type: 'Data' }, original, video, signs, english, dialogue]);
+  assert.equal(uncoupled.DefaultSubtitleStreamIndex, -1);
+  assert.equal(embedded.DefaultSubtitleStreamIndex, dialogue.Index);
+  assert.equal(embedded.DefaultSecondarySubtitleStreamIndex, english.Index);
+  assert.deepEqual(regular, untouched);
+});
+
+test('Elegir el original es personal y conserva los ajustes de estilo guardados', () => {
+  const settings = new Map([['languagePreferences:one', JSON.stringify({ subtitleAppearance: { size: 32 } })]]);
+  const db = { getSetting: (key) => settings.get(key), setSetting: (key, value) => settings.set(key, value) };
+  assert.equal(getPreferences(db, 'one').subtitleMode, 'custom');
+  savePreferences(db, { subtitleMode: 'original' }, 'one');
+  assert.equal(getPreferences(db, 'one').subtitleMode, 'original');
+  assert.equal(getPreferences(db, 'two').subtitleMode, 'custom');
+  savePreferences(db, { subtitleMode: 'custom' }, 'one');
+  assert.equal(getPreferences(db, 'one').subtitleAppearance.size, 32);
 });
 
 test('La traducción de subtítulos abandona todos los lotes tras un HTTP 429', async () => {
@@ -2760,6 +2797,12 @@ test('v1.8.3: Logs y Ajustes solo son visibles y accesibles para cuentas de Jell
       body: JSON.stringify({ subtitleAppearance: { size: 30 } }),
     });
     assert.equal(spoofedAppearance.status, 401);
+    const spoofedMode = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-User': '11111111-2222-3333-4444-555555555555' },
+      body: JSON.stringify({ subtitleMode: 'original' }),
+    });
+    assert.equal(spoofedMode.status, 401);
     const adminPreferences = await fetch(`${baseUrl}/api/preferences`, { headers: { 'X-Jellyfin-Token': 'tok-admin-sebi' } });
     assert.equal((await adminPreferences.json()).preferences.subtitleAppearance.size, 23);
 

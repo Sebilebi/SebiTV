@@ -10,7 +10,7 @@ import { JellyfinClient } from './jellyfin.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
-import { animeSubtitleTrackEvents, uniformAnimeDialogue } from './media.js';
+import { animeSubtitleTrackEvents, isUniformSubtitle, uniformAnimeDialogue } from './media.js';
 import {
   RemoteAuthGate,
   isExternalDomainRequest,
@@ -39,6 +39,38 @@ export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = ''
       stream.Codec = codec;
       changed = true;
     }
+  }
+  return changed ? payload : null;
+}
+
+export function originalPlaybackSubtitles(payload, isAnimeSource) {
+  let changed = false;
+  for (const source of payload?.MediaSources || []) {
+    if (!isAnimeSource(source.Path) || !source.MediaStreams) continue;
+    const stem = path.posix.parse(source.Path).name;
+    const generated = (stream) => stream.Type === 'Subtitle' && stream.IsExternal && (
+      stream.Path ? isUniformSubtitle(path.posix.basename(stream.Path), stem) : stream.Title === 'Estilo uniforme'
+    );
+    const synthetic = source.MediaStreams.filter(generated);
+    if (!synthetic.length) continue;
+    const originals = source.MediaStreams.filter((stream) => stream.Type === 'Subtitle' && !generated(stream));
+    const originalIndex = (index) => {
+      const uniform = synthetic.find((stream) => stream.Index === index);
+      if (!uniform) return index;
+      const sameLanguage = originals.filter((stream) => stream.Language === uniform.Language && !stream.IsForced &&
+        !/\b(?:signs|songs|forced|forzado)\b|\bs\s*&\s*s\b/i.test(stream.Title || ''));
+      const replacement = sameLanguage.find((stream) => stream.IsExternal && stream.Title === 'Original')
+        ?? sameLanguage.find((stream) => stream.IsDefault) ?? sameLanguage[0];
+      return replacement?.Index ?? -1;
+    };
+    source.DefaultSubtitleStreamIndex = originalIndex(source.DefaultSubtitleStreamIndex);
+    const secondary = originalIndex(source.DefaultSecondarySubtitleStreamIndex);
+    if (secondary != null) {
+      source.DefaultSecondarySubtitleStreamIndex = secondary === source.DefaultSubtitleStreamIndex ? -1 : secondary;
+    }
+    // Jellyfin Web also uses array positions as stream indices. Keep each slot but omit generated tracks from CC.
+    source.MediaStreams = source.MediaStreams.map((stream) => generated(stream) ? { Index: stream.Index, Type: 'Data' } : stream);
+    changed = true;
   }
   return changed ? payload : null;
 }
@@ -90,9 +122,9 @@ export function createSebiApp() {
     );
   };
 
-  const resolveCallerAuth = async (req, url, body = null) => {
+  const resolveCallerAuth = async (req, url, body = null, playbackToken = '') => {
     const rawTok = String(
-      req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || ''
+      playbackToken || req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || ''
     ).trim();
     const rawUser = String(
       req.headers['x-jellyfin-user'] || url.searchParams.get('userId') || body?.userId || ''
@@ -117,6 +149,15 @@ export function createSebiApp() {
       isAdmin: false,
       hasToken: false,
     };
+  };
+
+  const webSubtitleTransform = async (req, url, base = '', browserCaptions = false) => {
+    const { token } = RemoteAuthGate.extractJellyfinAuth(req, url);
+    const auth = token ? await resolveCallerAuth(req, url, null, token) : null;
+    if (auth?.authenticated && getPreferences(db, auth.userId).subtitleMode === 'original') {
+      return (payload) => originalPlaybackSubtitles(payload, isManagedAnimePath);
+    }
+    return (payload) => stylePlaybackSubtitles(payload, isManagedAnimePath, base, browserCaptions);
   };
 
   const resolveCallerUserId = async (req, url, body = null) => {
@@ -194,11 +235,10 @@ export function createSebiApp() {
     try {
       const webPlayback = req.method === 'POST' && /^\/api\/web-playback\/([a-f0-9-]{32,36})$/i.exec(pathname);
       if (webPlayback) {
+        const transform = await webSubtitleTransform(req, url, isExternal ? '' : `http://${req.headers.host}`, url.searchParams.has('sebitvCaptions'));
         req.url = `/Items/${webPlayback[1]}/PlaybackInfo${url.search}`;
         res.setHeader('Access-Control-Allow-Origin', '*');
-        await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, (payload) =>
-          stylePlaybackSubtitles(payload, isManagedAnimePath, isExternal ? '' : `http://${req.headers.host}`, url.searchParams.has('sebitvCaptions'))
-        );
+        await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, transform);
         return;
       }
 
@@ -533,7 +573,7 @@ export function createSebiApp() {
         const body = await readJsonBody(req);
         const { authenticated, userId: callerUid } = await resolveCallerAuth(req, url, body);
         const savingAppearance = Object.hasOwn(body, 'subtitleAppearance');
-        if (savingAppearance && !authenticated) {
+        if ((savingAppearance || Object.hasOwn(body, 'subtitleMode')) && !authenticated) {
           sendJson(res, 401, { error: 'Inicia sesión en Jellyfin para personalizar tus subtítulos.' });
           return;
         }
@@ -1318,9 +1358,8 @@ export function createSebiApp() {
           }
           if (req.method === 'POST' && PLAYBACK_INFO.test(pathname)) {
             const webClient = /Client="Jellyfin(?:%20| )Web"/i.test(`${req.headers.authorization || ''} ${req.headers['x-emby-authorization'] || ''}`);
-            await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, webClient
-              ? (payload) => stylePlaybackSubtitles(payload, isManagedAnimePath)
-              : undefined);
+            const transform = webClient ? await webSubtitleTransform(req, url) : undefined;
+            await proxyPlaybackInfoToJellyfin(req, res, getConfig().jellyfinUrl, pathname, transform);
             return;
           }
           proxyHttpToJellyfin(req, res, getConfig().jellyfinUrl);

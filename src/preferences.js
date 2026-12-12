@@ -35,6 +35,7 @@ function normalizeSubtitleAppearance(raw, defaults = SUBTITLE_APPEARANCE_OPTIONS
 }
 
 export const DEFAULT_PREFERENCES = {
+  subtitleMode: 'custom',
   subtitleAppearance: SUBTITLE_APPEARANCE_OPTIONS.defaults,
   anime: {
     audioPrimary: 'ja', // 'ja' | 'es-ES' | 'es-419' | 'en' | 'any'
@@ -87,6 +88,7 @@ export function getPreferences(db, userId = null) {
     return {
       anime: normalizeProfile(DEFAULT_PREFERENCES.anime, parsed.anime),
       regular: normalizeProfile(DEFAULT_PREFERENCES.regular, parsed.regular),
+      subtitleMode: personal && parsed.subtitleMode === 'original' ? 'original' : DEFAULT_PREFERENCES.subtitleMode,
       subtitleAppearance: normalizeSubtitleAppearance(personal ? parsed.subtitleAppearance : null),
     };
   } catch {
@@ -100,6 +102,7 @@ export function savePreferences(db, incoming = {}, userId = null) {
   const next = {
     anime: normalizeProfile(current.anime, incoming.anime),
     regular: normalizeProfile(current.regular, incoming.regular),
+    subtitleMode: ['custom', 'original'].includes(incoming.subtitleMode) ? incoming.subtitleMode : current.subtitleMode,
     subtitleAppearance: normalizeSubtitleAppearance(incoming.subtitleAppearance, current.subtitleAppearance),
   };
   if (uid) {

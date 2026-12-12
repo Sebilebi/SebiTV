@@ -2165,6 +2165,8 @@
       const rg = preferences.regular || {};
       const { defaults, fonts, positions, size, outlineWidth } = subtitleAppearanceOptions;
       let savedAppearance = preferences.subtitleAppearance;
+      let savedMode = preferences.subtitleMode;
+      const subtitleModes = [{ v: 'custom', l: 'Estilo personalizado' }, { v: 'original', l: 'Original del vídeo' }];
       const formatScale = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
       const sizePresets = size.scales.map((scale) => ({ scale, value: Math.round(defaults.size * scale) }));
 
@@ -2176,6 +2178,11 @@
 
         <section class="sebitv-pref-card sebitv-subtitle-card" aria-labelledby="sebitv-subtitle-heading">
           <h3 class="sebitv-pref-card-header" id="sebitv-subtitle-heading">Apariencia de subtítulos de anime</h3>
+          <div class="sebitv-form-group">
+            <label for="pref-subtitle-mode">Estilo de reproducción web</label>
+            ${buildSelect('pref-subtitle-mode', subtitleModes, savedMode)}
+            <p id="sebitv-subtitle-original-help" class="sebitv-subtitle-original-help" hidden>Usa la pista original del vídeo con su fuente, posiciones y efectos. Se aplica al volver a abrir el vídeo.</p>
+          </div>
           <div class="sebitv-subtitle-settings">
             <div class="sebitv-subtitle-preview" role="img" aria-label="Vista previa del estilo de subtítulos">
               <span>¿Listo para el siguiente episodio?</span>
@@ -2290,6 +2297,9 @@
       `;
 
       const subtitleCard = body.querySelector('.sebitv-subtitle-card');
+      const mode = subtitleCard.querySelector('#pref-subtitle-mode');
+      const originalHelp = subtitleCard.querySelector('#sebitv-subtitle-original-help');
+      const subtitleSettings = subtitleCard.querySelector('.sebitv-subtitle-settings');
       const preview = subtitleCard.querySelector('.sebitv-subtitle-preview');
       const controls = Object.fromEntries(Object.keys(defaults).map((field) => [field, subtitleCard.querySelector(`#pref-subtitle-${field}`)]));
       const sizeButtons = subtitleCard.querySelectorAll('.sebitv-subtitle-size-presets button');
@@ -2297,6 +2307,10 @@
         field, control.type === 'checkbox' ? control.checked : control.type === 'range' ? control.valueAsNumber : control.value,
       ]));
       const renderPreview = () => {
+        const original = mode.value === 'original';
+        subtitleSettings.hidden = original;
+        originalHelp.hidden = !original;
+        if (original) return;
         const appearance = readAppearance();
         preview.dataset.position = appearance.position;
         const caption = preview.firstElementChild;
@@ -2334,6 +2348,7 @@
       save.onclick = async () => {
         const appearance = readAppearance();
         const payload = {
+          ...(mode.value !== savedMode && { subtitleMode: mode.value }),
           ...(Object.keys(defaults).some((field) => appearance[field] !== savedAppearance[field]) && { subtitleAppearance: appearance }),
           anime: {
             videoQuality: document.getElementById('pref-an-quality').value,
@@ -2363,6 +2378,7 @@
         try {
           const result = await api('/api/preferences', { method: 'POST', body: JSON.stringify(payload) });
           savedAppearance = result.preferences.subtitleAppearance;
+          savedMode = result.preferences.subtitleMode;
           message.style.color = 'var(--sebi-green)';
           message.textContent = 'Preferencias guardadas';
         } catch (err) {
