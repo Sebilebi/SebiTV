@@ -782,11 +782,14 @@ const FOREIGN_NON_EN_SUB_FILE_RE =
 const TEXT_SUB_CODECS = new Set(['subrip', 'srt', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const SUBTITLE_EXTENSIONS = ['srt', 'ass', 'ssa', 'vtt'];
 const SUBTITLE_ALIGNMENT = { bottom: 2, middle: 5, top: 8 };
+const ASS_STYLE_FORMAT = 'Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding';
 const embeddedFonts = new Map();
 
-function assStyle({ font, size, color, outlineColor, outlineWidth, position, bold }) {
+function assStyle({ font, size, color, outlineColor, outlineWidth, position, bold }, {
+  name = 'Default', marginX = 26, marginY = 21, shadow = 0.6,
+} = {}) {
   const assColor = (hex) => `&H00${hex.slice(5, 7)}${hex.slice(3, 5)}${hex.slice(1, 3)}`.toUpperCase();
-  return `Style: Default,${font},${size},${assColor(color)},${assColor(color)},${assColor(outlineColor)},&H80000000,${bold ? -1 : 0},0,0,0,100,100,0,0,1,${outlineWidth},0.6,${SUBTITLE_ALIGNMENT[position]},26,26,21,1`;
+  return `Style: ${name},${font},${size},${assColor(color)},${assColor(color)},${assColor(outlineColor)},&H80000000,${bold ? -1 : 0},0,0,0,100,100,0,0,1,${outlineWidth},${shadow},${SUBTITLE_ALIGNMENT[position]},${marginX},${marginX},${marginY},1`;
 }
 
 const DEFAULT_ASS_STYLE = assStyle(DEFAULT_PREFERENCES.subtitleAppearance);
@@ -798,7 +801,7 @@ ScaledBorderAndShadow: yes
 WrapStyle: 0
 
 [V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Format: ${ASS_STYLE_FORMAT}
 ${DEFAULT_ASS_STYLE}
 
 [Events]
@@ -893,6 +896,79 @@ export function uniformAnimeDialogue(ass, appearance = DEFAULT_PREFERENCES.subti
     header = header.replace('\n[Events]\n', () => `\n[Fonts]\n${assFontAttachment(appearance.font, appearance.bold)}\n\n[Events]\n`);
   }
   return header + dialogue.join('\n') + '\n';
+}
+
+export function styleAnimeAss(ass, appearance = DEFAULT_PREFERENCES.subtitleAppearance, embedFont = false) {
+  const lines = ass.split(/\r?\n/);
+  const stylesStart = lines.findIndex((line) => /^\[V4\+ Styles\]\s*$/i.test(line));
+  const eventsStart = lines.findIndex((line) => /^\[Events\]\s*$/i.test(line));
+  if (stylesStart < 0 || eventsStart <= stylesStart) return ass;
+  const format = (start) => (lines[start + 1]?.match(/^Format:\s*(.*)$/i)?.[1] || '').toLowerCase().split(/\s*,\s*/);
+  const styles = format(stylesStart);
+  const events = format(eventsStart);
+  const styleName = styles.indexOf('name');
+  const styleAlignment = styles.indexOf('alignment');
+  const eventStyle = events.indexOf('style');
+  const effect = events.indexOf('effect');
+  const eventMargins = ['marginl', 'marginr', 'marginv'].map((margin) => events.indexOf(margin)).filter((index) => index >= 0);
+  if ([styleName, styleAlignment, eventStyle, effect].includes(-1) || events.at(-1) !== 'text') return ass;
+
+  const alignments = new Map(lines.slice(stylesStart + 2, eventsStart).flatMap((line) => {
+    const style = /^Style:\s*(.*)$/i.exec(line)?.[1]?.split(',');
+    return style?.[styleName] ? [[style[styleName].trim().toLowerCase(), Number(style[styleAlignment])]] : [];
+  }));
+  let name = 'SebiTV Dialogue';
+  while (alignments.has(name.toLowerCase())) name += 'X';
+
+  let changed = false;
+  for (let i = eventsStart + 2; i < lines.length && !/^\s*\[/.test(lines[i]); i++) {
+    const body = /^Dialogue:\s*(.*)$/i.exec(lines[i])?.[1];
+    if (!body) continue;
+    const fields = body.split(',', events.length - 1);
+    if (fields.length !== events.length - 1) continue;
+    const text = body.slice(fields.join(',').length + 1);
+    const originalStyle = fields[eventStyle].trim().toLowerCase();
+    const overrides = (text.match(/\{[^}]*\}/g) || []).join('');
+    const alignment = alignments.get(originalStyle) ?? 2;
+    const positioned = /\\(?:pos|move|org|i?clip)\s*\(|\\p\s*[1-9]\d*/i.test(overrides);
+    const aligned = /\\(?:an[1-9]|a\d+)\b/i.test(overrides);
+    const karaoke = /\\k[oft]?\s*\d/i.test(overrides);
+    const typesetStyle = /(?:\bsigns?\d*\b|cartel|karaoke|rom[ae]n?ji|kanji|furigana|ruby|logo|title)/i.test(originalStyle);
+    const dialogueStyle = /^(?:default|dialog(?:ue|o)?|main)(?:[\s_-]|$)/i.test(originalStyle);
+    if (karaoke && !positioned && !aligned && alignment === 2 && !fields[effect].trim()) {
+      lines[i] = `Dialogue: ${fields.join(',')},{\\an8}${text}`;
+      continue;
+    }
+    // Keep authored timing, coordinates, vector masks and compositing on the special events.
+    if (positioned || karaoke || typesetStyle || fields[effect].trim() || /\\t\s*\(/i.test(overrides)) continue;
+    if ((aligned || alignment !== 2) && !dialogueStyle) continue;
+
+    fields[eventStyle] = name;
+    for (const index of eventMargins) fields[index] = '0';
+    lines[i] = `Dialogue: ${fields.join(',')},${text.replace(/\{[^}]*\}/g, '')}`;
+    changed = true;
+  }
+  if (!changed) return lines.join('\n');
+
+  const pixelDimension = (axis) => Number(new RegExp(`^PlayRes${axis}:\\s*(\\d+)`, 'mi').exec(ass)?.[1]);
+  const width = pixelDimension('X') || (pixelDimension('Y') || 288) * 4 / 3;
+  const height = pixelDimension('Y') || width * 3 / 4;
+  const scale = height / 360;
+  const font = appearance.font === 'Arial' ? 'Liberation Sans' : appearance.font;
+  const presetSize = DEFAULT_PREFERENCES.subtitleAppearance.size;
+  const canonical = assStyle({ ...appearance, font, size: appearance.size * 24 / presetSize * scale,
+    outlineWidth: appearance.outlineWidth * scale }, {
+    name, marginX: Math.round(width / 64), marginY: Math.round(height * 0.05), shadow: 0.75 * scale,
+  }).slice('Style: '.length).split(',');
+  const settings = new Map(ASS_STYLE_FORMAT.toLowerCase().split(', ').map((field, index) => [field, canonical[index]]));
+  lines.splice(stylesStart + 2, 0, `Style: ${styles.map((field) => settings.get(field) ?? '').join(',')}`);
+  if (embedFont) {
+    const attachment = assFontAttachment(font, appearance.bold);
+    const fonts = lines.findIndex((line) => /^\[Fonts\]\s*$/i.test(line));
+    if (fonts < 0) lines.push('', '[Fonts]', attachment, '');
+    else lines.splice(fonts + 1, 0, attachment, '');
+  }
+  return lines.join('\n');
 }
 
 export async function ensureUniformAnimeSubtitles(videoPath, selection = {}) {

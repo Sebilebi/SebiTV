@@ -10,7 +10,7 @@ import { JellyfinClient } from './jellyfin.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
-import { animeSubtitleTrackEvents, isUniformSubtitle, uniformAnimeDialogue } from './media.js';
+import { animeSubtitleTrackEvents, isUniformSubtitle, styleAnimeAss } from './media.js';
 import {
   RemoteAuthGate,
   isExternalDomainRequest,
@@ -22,18 +22,37 @@ import {
 const PLAYBACK_INFO = /^\/(?:users\/[a-f0-9-]+\/)?items\/[a-f0-9-]+\/playbackinfo$/i;
 const STYLE_SUBTITLE = /^\/api\/styled-subtitles\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(ass|js)$/i;
 const JELLYFIN_TEXT_SUBTITLE = /^\/Videos\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/Subtitles\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(?:ass|ssa|srt|vtt|js)$/i;
+const ASS_CODECS = new Set(['ass', 'ssa']);
+
+function isGeneratedAnimeTrack(source, stream) {
+  return stream.Type === 'Subtitle' && stream.IsExternal && (stream.Path
+    ? isUniformSubtitle(path.posix.basename(stream.Path), path.posix.parse(source.Path).name)
+    : stream.Title === 'Estilo uniforme');
+}
+
+function originalAnimeTrack(source, uniform) {
+  const sameLanguage = source.MediaStreams.filter((stream) => stream.Type === 'Subtitle' &&
+    stream.Language === uniform.Language && !isGeneratedAnimeTrack(source, stream) && !stream.IsForced &&
+    !/\b(?:signs|songs|forced|forzado)\b|\bs\s*&\s*s\b/i.test(stream.Title || ''));
+  return sameLanguage.find((stream) => stream.IsExternal && stream.Title === 'Original')
+    ?? sameLanguage.find((stream) => stream.IsDefault) ?? sameLanguage[0];
+}
 
 export function stylePlaybackSubtitles(payload, isAnimeSource, subtitleBase = '', browserCaptions = false) {
   let changed = false;
   for (const source of payload?.MediaSources || []) {
     if (!isAnimeSource(source.Path)) continue;
-    for (const stream of source.MediaStreams || []) {
+    const streams = source.MediaStreams || [];
+    const originalCodecs = new Map(streams.map((stream) => [stream.Index, stream.Codec]));
+    for (const stream of streams) {
       if (stream.Type !== 'Subtitle' || !stream.IsTextSubtitleStream || stream.DeliveryMethod !== 'External' || stream.IsExternalUrl) continue;
       const [deliveryPath, query = ''] = String(stream.DeliveryUrl || '').split('?');
       const match = deliveryPath.match(JELLYFIN_TEXT_SUBTITLE);
       if (!match) continue;
       const [, item, mediaSource, index, ticks = '0'] = match;
-      const codec = browserCaptions ? 'vtt' : 'ass';
+      const original = isGeneratedAnimeTrack(source, stream) ? originalAnimeTrack(source, stream) : stream;
+      const hasAss = ASS_CODECS.has(String(originalCodecs.get(original?.Index ?? stream.Index) || '').toLowerCase());
+      const codec = browserCaptions && !hasAss ? 'vtt' : 'ass';
       stream.DeliveryUrl = `${subtitleBase}/api/styled-subtitles/${item}/${mediaSource}/${index}/${ticks}/Stream.${codec}${query ? `?${query}` : ''}`;
       stream.IsExternalUrl = Boolean(subtitleBase);
       stream.Codec = codec;
@@ -47,21 +66,13 @@ export function originalPlaybackSubtitles(payload, isAnimeSource) {
   let changed = false;
   for (const source of payload?.MediaSources || []) {
     if (!isAnimeSource(source.Path) || !source.MediaStreams) continue;
-    const stem = path.posix.parse(source.Path).name;
-    const generated = (stream) => stream.Type === 'Subtitle' && stream.IsExternal && (
-      stream.Path ? isUniformSubtitle(path.posix.basename(stream.Path), stem) : stream.Title === 'Estilo uniforme'
-    );
+    const generated = (stream) => isGeneratedAnimeTrack(source, stream);
     const synthetic = source.MediaStreams.filter(generated);
     if (!synthetic.length) continue;
-    const originals = source.MediaStreams.filter((stream) => stream.Type === 'Subtitle' && !generated(stream));
     const originalIndex = (index) => {
       const uniform = synthetic.find((stream) => stream.Index === index);
       if (!uniform) return index;
-      const sameLanguage = originals.filter((stream) => stream.Language === uniform.Language && !stream.IsForced &&
-        !/\b(?:signs|songs|forced|forzado)\b|\bs\s*&\s*s\b/i.test(stream.Title || ''));
-      const replacement = sameLanguage.find((stream) => stream.IsExternal && stream.Title === 'Original')
-        ?? sameLanguage.find((stream) => stream.IsDefault) ?? sameLanguage[0];
-      return replacement?.Index ?? -1;
+      return originalAnimeTrack(source, uniform)?.Index ?? -1;
     };
     source.DefaultSubtitleStreamIndex = originalIndex(source.DefaultSubtitleStreamIndex);
     const secondary = originalIndex(source.DefaultSecondarySubtitleStreamIndex);
@@ -259,7 +270,10 @@ export function createSebiApp() {
         const source = (await playback.json()).MediaSources?.find((entry) => entry.Id === mediaSource);
         const stream = source?.MediaStreams?.find((entry) => entry.Type === 'Subtitle' && entry.Index === Number(index) && entry.IsTextSubtitleStream);
         if (!stream || !isManagedAnimePath(source.Path)) return reject();
-        const upstream = await fetch(`${cfg.jellyfinUrl}/Videos/${item}/${mediaSource}/Subtitles/${index}/${ticks}/Stream.ass`, {
+        // The generated ASS from older downloads already lost its layers. Recover the matching original first.
+        const candidate = isGeneratedAnimeTrack(source, stream) ? originalAnimeTrack(source, stream) : null;
+        const originalIndex = candidate?.IsTextSubtitleStream ? candidate.Index : stream.Index;
+        const upstream = await fetch(`${cfg.jellyfinUrl}/Videos/${item}/${mediaSource}/Subtitles/${originalIndex}/${ticks}/Stream.ass`, {
           headers, signal: AbortSignal.timeout(20000), redirect: 'error',
         });
         if (!upstream.ok) return reject();
@@ -269,13 +283,13 @@ export function createSebiApp() {
           sendJson(res, 200, { TrackEvents: animeSubtitleTrackEvents(original), SebiTVSubtitleAppearance: appearance });
           return;
         }
-        const normalized = uniformAnimeDialogue(original, appearance);
+        const styledAss = styleAnimeAss(original, appearance, true);
         res.writeHead(200, {
           'Content-Type': 'text/x-ssa; charset=utf-8',
           'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'private, no-store',
         });
-        res.end(normalized || original);
+        res.end(styledAss);
         return;
       }
 

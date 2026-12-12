@@ -18,6 +18,7 @@ import {
   assertValidProbedVideo,
   ensureUniformAnimeSubtitles,
   uniformAnimeDialogue,
+  styleAnimeAss,
   animeSubtitleTrackEvents,
   evaluateMediaStreams,
   extractRar4StoredFiles,
@@ -62,10 +63,18 @@ test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', 
 
   const browser = { Path: '/anime/Episode.mkv', MediaStreams: [track(3, 'spa', 'ass'), track(4, 'eng', 'vtt')] };
   stylePlaybackSubtitles({ MediaSources: [browser] }, () => true, '', true);
-  for (const [position, stream] of browser.MediaStreams.entries()) {
-    assert.equal(stream.Codec, 'vtt');
-    assert.equal(stream.Index, position + 3);
-    assert.match(stream.DeliveryUrl, /^\/api\/styled-subtitles\/.*\/Stream\.vtt\?ApiKey=/);
+  assert.deepEqual(browser.MediaStreams.map(({ Index, Codec }) => [Index, Codec]), [[3, 'ass'], [4, 'vtt']]);
+  assert.match(browser.MediaStreams[0].DeliveryUrl, /^\/api\/styled-subtitles\/.*\/Stream\.ass\?ApiKey=/);
+  assert.match(browser.MediaStreams[1].DeliveryUrl, /^\/api\/styled-subtitles\/.*\/Stream\.vtt\?ApiKey=/);
+
+  const generated = { ...track(0, 'spa', 'ass'), IsExternal: true, Path: '/anime/Episode.Estilo uniforme.es.default.ass' };
+  const external = { ...track(1, 'spa', 'ass'), IsExternal: true, Title: 'Original' };
+  const plain = { ...external, Codec: 'srt', DeliveryUrl: external.DeliveryUrl.replace('.ass', '.srt') };
+  for (const [original, codec] of [[external, 'ass'], [plain, 'vtt']]) {
+    const source = { Path: '/anime/Episode.mkv', MediaStreams: [{ ...original }, { ...generated }] };
+    stylePlaybackSubtitles({ MediaSources: [source] }, () => true, '', true);
+    assert.equal(source.MediaStreams[1].Codec, codec);
+    assert.match(source.MediaStreams[1].DeliveryUrl, new RegExp('/0/0/Stream\\.' + codec + '\\?'));
   }
 
   const originalCue = (phrase) => `Dialogue: 1,0:00:01.25,0:00:03.40,Original,,0,0,0,,{\\fnScript\\fs50}${phrase}`;
@@ -77,6 +86,34 @@ test('Cambiar idioma conserva la pista elegida y el mismo estilo ASS de anime', 
   assert.deepEqual(animeSubtitleTrackEvents(originalCue('Hola\\NMundo')), [
     { StartPositionTicks: 12500000, EndPositionTicks: 34000000, Text: 'Hola\\NMundo' },
   ]);
+});
+
+test('El ASS personalizado conserva el karaoke, los carteles y las máscaras sobre el vídeo', () => {
+  const style = 'Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,25,1';
+  const karaoke = String.raw`Dialogue: 1,0:03:06.99,0:03:07.87,Romaji,,0,0,0,fx,{\an5\pos(564,68)\kf50\t(\blur3)}da`;
+  const vector = String.raw`Dialogue: 0,0:07:04.16,0:07:05.63,Signs,,0,0,0,,{\pos(1533,1056)\p1\1a&H0E&}m 0 0 l 0 100 48 100 48 0`;
+  const sign = String.raw`Dialogue: 1,0:07:04.16,0:07:05.63,Signs,,0,0,0,,{\pos(1506,898.5)\fad(151,0)}Fuga de gas`;
+  const simpleKaraoke = String.raw`Dialogue: 0,0:03:06.99,0:03:07.87,Default,,0,0,0,,{\k12}mu{\K30}su`;
+  const topDialogue = String.raw`Dialogue: 5,0:07:14.17,0:07:18.97,Default,NTP,0,0,0,,{\an8}Según informes`;
+  const original = [
+    '[Script Info]', 'PlayResX: 1920', 'PlayResY: 1080', '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: Default,' + style, 'Style: Romaji,' + style, 'Style: Signs,' + style,
+    '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    String.raw`Dialogue: 5,0:07:04.16,0:07:05.66,Default,NTP,5,7,10,,{\fnComic Sans\fs60}En nuestra próxima historia, hoy`,
+    String.raw`Dialogue: 0,0:03:06.65,0:03:09.07,Default,,0,0,0,,{\fad(150,150)}Siempre estuviste ahí`,
+    karaoke, vector, sign, simpleKaraoke, topDialogue, '[Fonts]', 'fontname: original.ttf', '!!',
+  ].join('\n');
+  const styled = styleAnimeAss(original, { ...getPreferences(null).subtitleAppearance, size: 46, color: '#ffdd88' });
+  const lines = styled.split('\n');
+  for (const line of [karaoke, vector, sign, 'PlayResX: 1920', 'PlayResY: 1080', 'fontname: original.ttf']) {
+    assert.ok(lines.includes(line), line);
+  }
+  assert.match(styled, /^Style: SebiTV Dialogue,Liberation Sans,144,&H0088DDFF/m);
+  assert.ok(lines.includes('Dialogue: 5,0:07:04.16,0:07:05.66,SebiTV Dialogue,NTP,0,0,0,,En nuestra próxima historia, hoy'));
+  assert.ok(lines.includes('Dialogue: 0,0:03:06.65,0:03:09.07,SebiTV Dialogue,,0,0,0,,Siempre estuviste ahí'));
+  assert.ok(lines.includes(simpleKaraoke.replace(String.raw`{\k12}`, String.raw`{\an8}{\k12}`)));
+  assert.ok(lines.includes('Dialogue: 5,0:07:14.17,0:07:18.97,SebiTV Dialogue,NTP,0,0,0,,Según informes'));
 });
 
 test('El modo original excluye el ASS generado y conserva la pista y el estilo del vídeo', () => {
