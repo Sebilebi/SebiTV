@@ -109,6 +109,23 @@ export class SebiDatabase {
       CREATE INDEX IF NOT EXISTS idx_event_logs_level ON event_logs(level, id DESC);
       CREATE INDEX IF NOT EXISTS idx_event_logs_source ON event_logs(source, id DESC);
 
+      CREATE TABLE IF NOT EXISTS reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL,
+        user_name TEXT NOT NULL,
+        submission_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolved_by TEXT,
+        reason TEXT NOT NULL,
+        title TEXT NOT NULL,
+        data_json TEXT NOT NULL,
+        screenshot BLOB,
+        UNIQUE (user_id, submission_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_reports_pending ON reports(id DESC) WHERE resolved_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_reports_user_time ON reports(user_id, created_at);
+
       CREATE TABLE IF NOT EXISTS paired_apps (
         id TEXT PRIMARY KEY,
         device_id TEXT NOT NULL,
@@ -256,6 +273,78 @@ export class SebiDatabase {
          WHERE id <= COALESCE((SELECT MAX(id) - ? FROM event_logs), 0)`
       )
       .run(keepMax);
+  }
+
+  queryReportLogs({ itemId, episodeId, tmdbId, jellyfinId, userId, since }) {
+    return this.db.prepare(`
+      SELECT ts, level, source, action, message, context_json
+      FROM event_logs
+      WHERE ts >= ? AND source != 'UI' AND json_valid(context_json)
+        AND (json_extract(context_json, '$.userId') IS NULL OR
+             replace(lower(json_extract(context_json, '$.userId')), '-', '') IN (?, 'default'))
+        AND (
+          (? IS NOT NULL AND ? IN (
+            json_extract(context_json, '$.episodeId'), json_extract(context_json, '$.epId'),
+            json_extract(context_json, '$.watchingEpId'), json_extract(context_json, '$.prefetchEpId')
+          ))
+          OR (? IS NULL AND (json_extract(context_json, '$.itemId') = ?
+            OR (action LIKE 'movie.%' AND json_extract(context_json, '$.tmdbId') = ?)))
+          OR (? IS NOT NULL AND ? IN (
+            json_extract(context_json, '$.jellyfinId'), json_extract(context_json, '$.jellyfinItemId')
+          ))
+        )
+      ORDER BY id DESC LIMIT 50
+    `).all(since, userId, episodeId, episodeId, episodeId, itemId, tmdbId, jellyfinId, jellyfinId);
+  }
+
+  getReportSubmission(userId, submissionId) {
+    return this.db.prepare('SELECT id FROM reports WHERE user_id = ? AND submission_id = ?').get(userId, submissionId);
+  }
+
+  countUserReportsSince(userId, since) {
+    return this.db.prepare('SELECT count(*) AS count FROM reports WHERE user_id = ? AND created_at >= ?')
+      .get(userId, since).count;
+  }
+
+  createReport({ userId, userName, submissionId, createdAt, reason, title, data, screenshot }) {
+    return this.db.prepare(`
+      INSERT INTO reports (user_id, user_name, submission_id, created_at, reason, title, data_json, screenshot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, submission_id) DO NOTHING
+    `).run(userId, userName, submissionId, createdAt, reason, title, JSON.stringify(data), screenshot);
+  }
+
+  countPendingReports() {
+    return this.db.prepare('SELECT count(*) AS count FROM reports WHERE resolved_at IS NULL').get().count;
+  }
+
+  listReports({ before, pending }) {
+    const filter = pending ? 'AND resolved_at IS NULL' : '';
+    return this.db.prepare(`
+      SELECT id, user_name AS userName, created_at AS createdAt, resolved_at AS resolvedAt, reason, title
+      FROM reports WHERE id < ? ${filter} ORDER BY id DESC LIMIT 26
+    `).all(before);
+  }
+
+  getReport(id) {
+    const row = this.db.prepare(`
+      SELECT id, user_id AS userId, user_name AS userName, created_at AS createdAt,
+        resolved_at AS resolvedAt, resolved_by AS resolvedBy, reason, screenshot IS NOT NULL AS hasScreenshot, data_json
+      FROM reports WHERE id = ?
+    `).get(id);
+    if (!row) return null;
+    const { data_json, ...summary } = row;
+    return { ...summary, ...JSON.parse(data_json) };
+  }
+
+  getReportScreenshot(id) {
+    return this.db.prepare('SELECT screenshot FROM reports WHERE id = ?').get(id)?.screenshot;
+  }
+
+  resolveReport(id, userName, now) {
+    this.db.prepare(`
+      UPDATE reports SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL
+    `).run(now, userName, id);
+    return this.db.prepare('SELECT resolved_at AS resolvedAt, resolved_by AS resolvedBy FROM reports WHERE id = ?').get(id);
   }
 
   rememberWebInviteIdentity(subject, username) {

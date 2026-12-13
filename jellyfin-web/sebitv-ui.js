@@ -96,18 +96,28 @@
 
     const open = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...args) {
-      return open.call(this, method, styledPlaybackUrl(method, url), ...args);
+      const itemId = rememberReportPlaybackRequest(method, url);
+      const result = open.call(this, method, styledPlaybackUrl(method, url), ...args);
+      if (itemId) this.addEventListener('loadend', () => {
+        if (this.status >= 400) rememberReportError(`jf:${itemId}`, `Jellyfin PlaybackInfo · HTTP ${this.status}`);
+      }, { once: true });
+      return result;
     };
     const fetch = window.fetch;
     window.fetch = async function (input, options) {
       const url = input instanceof Request ? input.url : input;
-      const target = styledPlaybackUrl(options?.method ?? input?.method, url);
+      const method = options?.method ?? input?.method;
+      const playbackItem = rememberReportPlaybackRequest(method, url);
+      const target = styledPlaybackUrl(method, url);
       const request = target === url ? input : input instanceof Request ? new Request(target, input) : target;
       const pathname = new URL(target, window.location.href).pathname;
       const styled = pathname.startsWith('/api/styled-subtitles/') && pathname.endsWith('/Stream.js');
       const subtitleRequest = styled || /\/Subtitles\/\d+(?:\/\d+)?\/Stream\.js$/i.test(pathname);
       const order = subtitleRequest ? ++trackRequest : trackRequest;
       const response = await fetch.call(this, request, options);
+      if (playbackItem && !response.ok) {
+        rememberReportError(`jf:${playbackItem}`, `Jellyfin PlaybackInfo · HTTP ${response.status}`);
+      }
       if (subtitleRequest) {
         const appearance = styled && response.ok ? (await response.clone().json().catch(() => null))?.SebiTVSubtitleAppearance : null;
         if (order === trackRequest) {
@@ -133,6 +143,7 @@
     currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'pair' | 'storage' | 'logs' | 'settings'
     detailKey: null, // { mediaType, tmdbId, selectedSeason }
     activeDownloadsCount: 0,
+    pendingReports: 0,
     isJellyfinAdmin: false,
     pollTimer: null,
     lastHash: '',
@@ -189,6 +200,219 @@
   function ico(name, extraCls = '') {
     const d = SVG_PATHS[name] || SVG_PATHS.explore;
     return `<svg class="sebitv-ico ${extraCls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
+  }
+
+  const reportReasons = [
+    ['playback', 'No se reproduce o se corta'],
+    ['audio', 'El audio no está en el idioma seleccionado'],
+    ['subtitles', 'Faltan subtítulos o son incorrectos'],
+    ['download', 'La descarga falla o se queda atascada'],
+    ['content', 'Se ha descargado contenido equivocado'],
+    ['other', 'Otros'],
+  ];
+  const reportErrors = new Map();
+  let reportPlaybackId = '';
+  let reportCaptureLoader;
+
+  function rememberReportError(key, message) {
+    reportErrors.delete(key);
+    reportErrors.set(key, { message, time: Date.now() });
+    if (reportErrors.size > 30) reportErrors.delete(reportErrors.keys().next().value);
+  }
+
+  function rememberReportPlaybackRequest(method, input) {
+    if (String(method).toUpperCase() !== 'POST') return '';
+    const url = new URL(input, window.location.href);
+    if (url.origin !== window.location.origin) return '';
+    const match = url.pathname.match(/\/Items\/([a-f0-9-]{32,36})\/PlaybackInfo$/i);
+    if (!match) return '';
+    reportPlaybackId = match[1];
+    return reportPlaybackId;
+  }
+
+  function loadReportCapture() {
+    if (!reportCaptureLoader) {
+      reportCaptureLoader = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = `${API_BASE}/ui/html2canvas-pro.min.js`;
+        script.onload = () => window.html2canvas ? resolve(window.html2canvas) : reject(new Error('Captura no disponible'));
+        script.onerror = reject;
+        document.head.appendChild(script);
+      }).catch(() => {
+        reportCaptureLoader = null;
+        return null;
+      });
+    }
+    return reportCaptureLoader;
+  }
+
+  async function captureReportPage() {
+    const controller = new AbortController();
+    let timer;
+    try {
+      return await Promise.race([
+        (async () => {
+          const render = await loadReportCapture();
+          if (!render || controller.signal.aborted) return null;
+          const width = document.documentElement.clientWidth;
+          const height = document.documentElement.clientHeight;
+          const canvas = await render(document.documentElement, {
+            width, height, x: window.scrollX, y: window.scrollY, logging: false,
+            scale: Math.min(1, 1440 / Math.max(width, height)), useCORS: true, imageTimeout: 2000,
+            ignoreElements: (el) => el.matches('iframe, input[type="password"]'),
+            signal: controller.signal,
+          });
+          for (const quality of [0.82, 0.62, 0.42]) {
+            const image = canvas.toDataURL('image/jpeg', quality);
+            if (image.startsWith('data:image/jpeg;base64,') && image.length <= 1024 * 1024) return image;
+          }
+          return null;
+        })(),
+        new Promise((resolve) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            resolve(null);
+          }, 6000);
+        }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function reportButton(label, attrs = '', compact = false) {
+    return `<button type="button" class="sebitv-pill-btn secondary ${compact ? 'icon-only' : ''}" ${attrs}
+      title="${esc(label)}" aria-label="${esc(label)}">${ico('warning', 'sm')}${compact ? '' : `<span>${esc(label)}</span>`}</button>`;
+  }
+
+  function openReportDialog({ target, title, label, view, errorKeys = [] }) {
+    if (document.getElementById('sebitv-report-dialog')) return;
+    const token = getCurrentJellyfinCredentials().token;
+    if (!token) return;
+    loadReportCapture();
+    // getRandomValues is also available on the Jellyfin LAN origin over HTTP.
+    const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
+    const dialog = document.createElement('dialog');
+    dialog.id = 'sebitv-report-dialog';
+    dialog.className = 'sebitv-report-dialog';
+    dialog.setAttribute('aria-labelledby', 'sebitv-report-heading');
+    dialog.setAttribute('data-html2canvas-ignore', '');
+    dialog.innerHTML = `
+      <form class="sebitv-report-form">
+        <div class="sebitv-report-header">
+          <div><h2 id="sebitv-report-heading">${esc(label)}</h2><p>${esc(title)}</p></div>
+          <button type="button" class="sebitv-close-icon-btn" data-report-close aria-label="Cerrar">${ico('close')}</button>
+        </div>
+        <label>Motivo
+          <select name="reason" required>
+            <option value="">Selecciona un motivo</option>
+            ${reportReasons.map(([key, text]) => `<option value="${key}">${esc(text)}</option>`).join('')}
+          </select>
+        </label>
+        <label data-report-other hidden>Otro motivo (opcional)
+          <input name="otherReason" type="text" maxlength="160" disabled>
+        </label>
+        <label>Detalles (opcional)
+          <textarea name="details" maxlength="1500" rows="3"></textarea>
+        </label>
+        <p>Al enviar se adjuntará una captura de la vista actual de Jellyfin, si está disponible.</p>
+        <p data-report-message role="status" hidden></p>
+        <div class="sebitv-report-actions">
+          <button type="button" class="sebitv-pill-btn secondary" data-report-close>Cancelar</button>
+          <button type="submit" class="sebitv-pill-btn" disabled>Enviar reporte</button>
+        </div>
+      </form>`;
+    const host = document.fullscreenElement || document.body;
+    host.appendChild(dialog);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    const form = dialog.querySelector('form');
+    const reason = form.elements.reason;
+    const other = form.elements.otherReason;
+    const submit = form.querySelector('button[type="submit"]');
+    const message = form.querySelector('[data-report-message]');
+    let sending = false;
+    dialog.addEventListener('cancel', (event) => {
+      if (sending) event.preventDefault();
+    });
+    dialog.querySelectorAll('[data-report-close]').forEach((button) => {
+      button.onclick = () => { if (!sending) dialog.close(); };
+    });
+    reason.onchange = () => {
+      const isOther = reason.value === 'other';
+      other.closest('label').hidden = !isOther;
+      other.disabled = !isOther;
+      submit.disabled = !reason.value || sending;
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (sending || !reason.value) return;
+      sending = true;
+      submit.disabled = true;
+      const fields = Object.fromEntries(new FormData(form));
+      reason.disabled = other.disabled = form.elements.details.disabled = true;
+      message.hidden = false;
+      message.textContent = 'Enviando reporte…';
+      try {
+        const screenshot = await captureReportPage();
+        if (token !== getCurrentJellyfinCredentials().token) {
+          throw new Error('La sesión de Jellyfin ha cambiado. Abre de nuevo el formulario.');
+        }
+        const recentErrors = errorKeys.map((key) => reportErrors.get(key))
+          .filter((entry) => entry && Date.now() - entry.time < 30 * 60 * 1000)
+          .sort((a, b) => b.time - a.time);
+        const { id } = await api('/api/reports', {
+          method: 'POST',
+          body: JSON.stringify({ ...target, ...fields, view, screenshot, submissionId, clientError: recentErrors[0]?.message }),
+        });
+        form.innerHTML = `<h2 id="sebitv-report-heading">Reporte #${Number(id)} enviado</h2>
+          <p>Gracias. Atenderemos tu reporte lo antes posible.${screenshot ? '' : ' La captura no estaba disponible.'}</p>
+          <div class="sebitv-report-actions"><button type="button" class="sebitv-pill-btn">Cerrar</button></div>`;
+        form.querySelector('button').onclick = () => dialog.close();
+        form.querySelector('button').focus();
+        refreshPendingReports(true);
+      } catch (error) {
+        message.textContent = error.message || 'No se ha podido enviar el reporte.';
+        reason.disabled = form.elements.details.disabled = false;
+      } finally {
+        sending = false;
+        if (submit.isConnected) reason.onchange();
+      }
+    };
+    dialog.showModal();
+  }
+
+  function reportBadgeHtml() {
+    const count = state.pendingReports;
+    if (!state.isJellyfinAdmin) return '';
+    return `<span class="sebitv-badge-count sebitv-report-badge" data-report-badge aria-label="Reportes pendientes"
+      ${count ? '' : 'hidden'}>${count > 99 ? '99+' : count}</span>`;
+  }
+
+  function setPendingReports(count) {
+    state.pendingReports = count;
+    document.querySelectorAll('[data-report-badge]').forEach((badge) => {
+      const label = count > 99 ? '99+' : String(count);
+      if (badge.textContent !== label) badge.textContent = label;
+      badge.hidden = !state.isJellyfinAdmin || !count;
+    });
+  }
+
+  let lastReportCountCheck = 0;
+  async function refreshPendingReports(force = false) {
+    const { token } = getCurrentJellyfinCredentials();
+    if (!state.isJellyfinAdmin || !token || (!force && Date.now() - lastReportCountCheck < 20000)) return;
+    lastReportCountCheck = Date.now();
+    try {
+      const { pending } = await api('/api/reports/count', { signal: AbortSignal.timeout(8000) });
+      if (token === getCurrentJellyfinCredentials().token && state.isJellyfinAdmin) setPendingReports(pending);
+    } catch (error) {
+      if (error.status === 403 && token === getCurrentJellyfinCredentials().token) {
+        state.isJellyfinAdmin = false;
+        syncAdminTabsInModal();
+      }
+    }
   }
 
   function setDownloadNotice(text) {
@@ -285,10 +509,17 @@
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const errMsg = data.error || `HTTP ${res.status}`;
-      if (!path.startsWith('/api/logs')) {
+      if (path === '/api/play-target' || path.startsWith('/api/download/')) {
+        const request = JSON.parse(options.body || '{}');
+        const key = request.episodeId ? `episode:${request.episodeId}`
+          : request.itemId ? `item:${request.itemId}`
+          : request.tmdbId ? `tmdb:${request.tmdbId}` : '';
+        if (key) rememberReportError(key, errMsg);
+      }
+      if (!path.startsWith('/api/logs') && !path.startsWith('/api/reports')) {
         uiLog('api.error', `Fallo llamando a ${path}: ${errMsg}`, { path, status: res.status }, 'ERROR');
       }
-      throw new Error(errMsg);
+      throw Object.assign(new Error(errMsg), { status: res.status });
     }
     return data;
   }
@@ -420,6 +651,7 @@
         state.activeDownloadsCount > 0 ? 'inline-flex' : 'none'
       }">${state.activeDownloadsCount}</span>`;
       sebitvItem.appendChild(badgeWrap);
+      if (state.isJellyfinAdmin) badgeWrap.insertAdjacentHTML('beforeend', reportBadgeHtml());
 
       sebitvItem.addEventListener('click', (ev) => {
         ev.preventDefault();
@@ -498,31 +730,52 @@
     }
   }
 
-  function syncDashboardInviteButton() {
+  function syncDashboardAdminButtons() {
     const toolbar = document.querySelector('.dashboard-appBar');
-    const button = document.getElementById('sebitv-dashboard-invitations');
+    let inviteButton = document.getElementById('sebitv-dashboard-invitations');
+    let reportsButton = document.getElementById('sebitv-dashboard-reports');
     if (state.isJellyfinAdmin !== true || !toolbar) {
-      button?.remove();
+      inviteButton?.remove();
+      reportsButton?.remove();
       return;
     }
-    if (button) return;
-    const inviteButton = document.createElement('button');
-    inviteButton.type = 'button';
-    inviteButton.id = 'sebitv-dashboard-invitations';
-    inviteButton.className = 'sebitv-pill-btn secondary';
-    inviteButton.textContent = 'Invitaciones de SebiTV';
-    inviteButton.onclick = () => openOverlay('invitations');
-    toolbar.appendChild(inviteButton);
+    if (!inviteButton) {
+      inviteButton = document.createElement('button');
+      inviteButton.type = 'button';
+      inviteButton.id = 'sebitv-dashboard-invitations';
+      inviteButton.className = 'sebitv-pill-btn secondary';
+      inviteButton.textContent = 'Invitaciones de SebiTV';
+      inviteButton.onclick = () => openOverlay('invitations');
+      toolbar.appendChild(inviteButton);
+    }
+    if (!reportsButton) {
+      reportsButton = document.createElement('button');
+      reportsButton.type = 'button';
+      reportsButton.id = 'sebitv-dashboard-reports';
+      reportsButton.className = 'sebitv-pill-btn secondary';
+      reportsButton.innerHTML = `${ico('warning', 'sm')}<span>Reportes</span>${reportBadgeHtml()}`;
+      reportsButton.onclick = () => openOverlay('reports');
+      toolbar.appendChild(reportsButton);
+    }
   }
 
   function syncAdminTabsInModal() {
-    syncDashboardInviteButton();
+    syncDashboardAdminButtons();
+    if (!state.isJellyfinAdmin) {
+      setPendingReports(0);
+      document.querySelectorAll('#sebitv-profile-menu-item [data-report-badge]').forEach((badge) => badge.remove());
+    } else {
+      document.querySelectorAll('#sebitv-profile-menu-item .sebitv-profile-dl-badge').forEach((wrap) => {
+        if (!wrap.querySelector('[data-report-badge]')) wrap.insertAdjacentHTML('beforeend', reportBadgeHtml());
+      });
+    }
     if (!state.overlayOpen) return;
     const navWrap = document.querySelector('#sebitv-overlay .sebitv-nav-tabs');
     if (!navWrap) return;
     const existingStorage = document.getElementById('sebitv-nav-storage');
     const existingLogs = document.getElementById('sebitv-nav-logs');
     const existingCfg = document.getElementById('sebitv-nav-cfg');
+    const existingReports = document.getElementById('sebitv-nav-reports');
 
     if (state.isJellyfinAdmin === true) {
       if (!existingStorage) {
@@ -555,13 +808,23 @@
         cfgBtn.onclick = () => renderSettingsInModal();
         navWrap.appendChild(cfgBtn);
       }
+      if (!existingReports) {
+        const reports = document.createElement('button');
+        reports.className = 'sebitv-nav-tab';
+        reports.id = 'sebitv-nav-reports';
+        reports.dataset.nav = 'reports';
+        reports.innerHTML = `${ico('warning', 'sm')}<span>Reportes</span>${reportBadgeHtml()}`;
+        reports.onclick = () => renderReportsInModal();
+        navWrap.insertBefore(reports, document.getElementById('sebitv-nav-logs'));
+      }
       updateActiveNavTab(state.currentView === 'invitations' ? 'settings' : state.currentView);
     } else {
       existingStorage?.remove();
       existingLogs?.remove();
       existingCfg?.remove();
+      existingReports?.remove();
       state.storageUi.report = null;
-      if (['storage', 'logs', 'settings', 'invitations'].includes(state.currentView)) {
+      if (['storage', 'logs', 'settings', 'invitations', 'reports'].includes(state.currentView)) {
         renderDiscoverInModal();
       } else {
         syncNavScrollHints();
@@ -572,7 +835,7 @@
   async function openOverlay(view = 'discover', detailParams = null) {
     state.overlayOpen = true;
     await syncBrowserJellyfinToken();
-    if ((view === 'storage' || view === 'logs' || view === 'settings') && state.isJellyfinAdmin !== true) {
+    if (['storage', 'logs', 'settings', 'invitations', 'reports'].includes(view) && !state.isJellyfinAdmin) {
       view = 'discover';
     }
     state.currentView = view;
@@ -653,6 +916,7 @@
     if (navLogs) navLogs.onclick = () => renderLogsInModal();
     const navCfg = document.getElementById('sebitv-nav-cfg');
     if (navCfg) navCfg.onclick = () => renderSettingsInModal();
+    syncAdminTabsInModal();
 
     const searchInput = document.getElementById('sebitv-global-search');
     let debounce = null;
@@ -684,6 +948,7 @@
     else if (view === 'logs') await renderLogsInModal();
     else if (view === 'settings') await renderSettingsInModal();
     else if (view === 'invitations') await renderWebInvitesInModal();
+    else if (view === 'reports') await renderReportsInModal(detailParams?.reportId);
   }
 
   function bindCardClicks(container) {
@@ -880,6 +1145,7 @@
           state.currentUserId = res.userId || userId || '';
           state.isJellyfinAdmin = res.isAdmin === true;
           syncAdminTabsInModal();
+          refreshPendingReports(true);
           if (prevUser && state.currentUserId && prevUser !== state.currentUserId) {
             injectHomeDiscoverRows(true);
           }
@@ -1214,7 +1480,10 @@
                           : ''
                       }
                     </div>
-                    <div class="sebitv-ep-actions">${actionHtml}</div>
+                    <div class="sebitv-ep-actions">
+                      ${actionHtml}
+                      ${ep.id ? reportButton('Reportar capítulo', `data-report-episode="${ep.id}"`, true) : ''}
+                    </div>
                   </div>
                 `;
               })
@@ -1249,13 +1518,31 @@
             <p style="color:var(--sebi-muted);font-size:13px;line-height:1.55;max-width:720px;margin:0;">
               ${esc(item.overview || 'Sin sinopsis en español.')}
             </p>
-            <div class="sebitv-hero-actions">${heroButtonsHtml}</div>
+            <div class="sebitv-hero-actions">
+              ${heroButtonsHtml}
+              ${reportButton(mediaType === 'movie' ? 'Reportar película' : item.is_anime ? 'Reportar anime' : 'Reportar serie', 'data-report-item')}
+            </div>
           </div>
         </div>
         ${relatedMoviesHtml}
         ${seasonsSectionHtml}
       `;
       bindCardClicks(body);
+      const reportItem = body.querySelector('[data-report-item]');
+      reportItem.onclick = () => openReportDialog({
+        target: { itemId: item.id }, title: item.title, label: reportItem.getAttribute('aria-label'),
+        view: 'catalog', errorKeys: [`item:${item.id}`, `tmdb:${tmdbId}`],
+      });
+      body.querySelectorAll('[data-report-episode]').forEach((button) => {
+        const epId = Number(button.dataset.reportEpisode);
+        const ep = item.episodes.find((episode) => episode.id === epId);
+        if (!ep) return;
+        button.onclick = () => openReportDialog({
+          target: { itemId: item.id, episodeId: ep.id },
+          title: `${item.title} · T${ep.season_number} E${ep.episode_number} · ${ep.title}`, label: 'Reportar capítulo',
+          view: 'catalog', errorKeys: [`episode:${ep.id}`],
+        });
+      });
 
       const dlMovBtn = document.getElementById('sebitv-dl-movie');
       if (dlMovBtn) {
@@ -2098,6 +2385,8 @@
                     : ''
               }
               <button class="sebitv-pill-btn icon-only danger" data-dl-row-cancel="1" data-kind="${esc(d.kind)}" data-id="${d.id}" title="Cancelar descarga">${ico('close', 'sm')}</button>
+              ${reportButton(d.kind === 'episode' ? 'Reportar capítulo' : 'Reportar película',
+                `data-report-download="${d.kind}:${d.id}"`, true)}
             </div>
           </div>
         `;
@@ -2106,6 +2395,19 @@
       `;
 
       const pauseAllBtn = document.getElementById('sebitv-dl-pause-all');
+      body.querySelectorAll('[data-report-download]').forEach((button) => {
+        const download = active.find((entry) => `${entry.kind}:${entry.id}` === button.dataset.reportDownload);
+        if (!download) return;
+        const isEpisode = download.kind === 'episode';
+        button.onclick = (event) => {
+          event.stopPropagation();
+          openReportDialog({
+            target: { itemId: download.itemId, episodeId: isEpisode ? download.id : null },
+            title: download.title, label: button.getAttribute('aria-label'), view: 'downloads',
+            errorKeys: isEpisode ? [`episode:${download.id}`] : [`item:${download.id}`, `tmdb:${download.tmdbId}`],
+          });
+        };
+      });
       if (pauseAllBtn) {
         pauseAllBtn.onclick = async () => {
           pauseAllBtn.disabled = true;
@@ -2873,6 +3175,163 @@
       if (ev.key === 'Enter') submitPin();
     });
     setTimeout(() => pinInput.focus(), 100);
+  }
+
+  function reportMediaLabel(report) {
+    const target = report.target;
+    if (target.seasonNumber == null) return target.title;
+    const season = `T${String(target.seasonNumber).padStart(2, '0')}`;
+    const episode = target.episodeNumber == null ? '' : `E${String(target.episodeNumber).padStart(2, '0')}`;
+    return [target.title, season + episode, target.episodeTitle].filter(Boolean).join(' · ');
+  }
+
+  async function renderReportsInModal(id, { onlyPending = false, before = null } = {}) {
+    if (!state.isJellyfinAdmin) return;
+    state.currentView = 'reports';
+    updateActiveNavTab('reports');
+    const body = document.getElementById('sebitv-modal-body');
+    if (!body) return;
+    const version = state.reportRenderVersion = (state.reportRenderVersion || 0) + 1;
+    const { token } = getCurrentJellyfinCredentials();
+    const isCurrent = () => state.overlayOpen && state.currentView === 'reports' && state.isJellyfinAdmin &&
+      version === state.reportRenderVersion && token === getCurrentJellyfinCredentials().token;
+    const listOptions = { onlyPending, before };
+    body.innerHTML = `
+      <div class="sebitv-report-header sebitv-report-toolbar">
+        <h2 class="sebitv-section-title">${ico('warning')}<span>Reportes</span></h2>
+        <form data-report-lookup class="sebitv-report-actions">
+          <input name="number" aria-label="Número de reporte" placeholder="N.º de reporte" inputmode="numeric"
+            pattern="#?[0-9]+" maxlength="16" required value="${id ? Number(id) : ''}">
+          <button type="submit" class="sebitv-pill-btn secondary">Abrir</button>
+        </form>
+      </div>
+      <div data-report-panel><p>Cargando reportes…</p></div>`;
+    body.querySelector('[data-report-lookup]').onsubmit = (event) => {
+      event.preventDefault();
+      const number = Number(event.currentTarget.elements.number.value.replace(/^#/, ''));
+      if (Number.isSafeInteger(number) && number > 0) renderReportsInModal(number, listOptions);
+    };
+    const panel = body.querySelector('[data-report-panel]');
+    try {
+      if (!id) {
+        const query = new URLSearchParams();
+        if (onlyPending) query.set('pending', '1');
+        if (before) query.set('before', before);
+        const { reports, reasons, pending, nextBefore } = await api(`/api/reports?${query}`);
+        if (!isCurrent()) return;
+        setPendingReports(pending);
+        panel.innerHTML = `
+          <div class="sebitv-report-header sebitv-report-filters">
+            <p>${pending} ${pending === 1 ? 'pendiente' : 'pendientes'}</p>
+            <label><input type="checkbox" data-report-filter ${onlyPending ? 'checked' : ''}> Solo pendientes</label>
+          </div>
+          <div class="sebitv-report-list">
+            ${reports.length ? reports.map((report) => `
+              <button type="button" class="sebitv-report-row" data-report-id="${report.id}">
+                <span><strong>#${report.id} · ${esc(report.title)}</strong><small>${esc(reasons[report.reason] || report.reason)}</small></span>
+                <span><small>${esc(report.userName)} · ${esc(formatExactDateTime(report.createdAt))}</small>
+                  <small class="${report.resolvedAt ? '' : 'sebitv-report-pending'}">${report.resolvedAt ? 'Resuelto' : 'Pendiente'}</small></span>
+              </button>`).join('') : '<p>No hay reportes en esta vista.</p>'}
+          </div>
+          <div class="sebitv-report-actions">
+            ${before ? '<button type="button" class="sebitv-pill-btn secondary" data-report-latest>Más recientes</button>' : ''}
+            ${nextBefore ? '<button type="button" class="sebitv-pill-btn secondary" data-report-more>Más antiguos</button>' : ''}
+          </div>`;
+        panel.querySelector('[data-report-filter]').onchange = (event) => renderReportsInModal(null, { onlyPending: event.target.checked });
+        panel.querySelectorAll('[data-report-id]').forEach((row) => {
+          row.onclick = () => renderReportsInModal(Number(row.dataset.reportId), listOptions);
+        });
+        panel.querySelector('[data-report-latest]')?.addEventListener('click', () => renderReportsInModal(null, { onlyPending }));
+        panel.querySelector('[data-report-more]')?.addEventListener('click', () => renderReportsInModal(null, { onlyPending, before: nextBefore }));
+        return;
+      }
+
+      const report = await api(`/api/reports/${id}`);
+      if (!isCurrent()) return;
+      const viewLabels = { catalog: 'Catálogo', downloads: 'Descargas', details: 'Ficha de Jellyfin', player: 'Reproductor de Jellyfin' };
+      panel.innerHTML = `
+        <div class="sebitv-report-header">
+          <h3>#${id} · ${esc(reportMediaLabel(report))}</h3>
+          <div class="sebitv-report-actions">
+            <button type="button" class="sebitv-pill-btn secondary" data-report-back>Volver a reportes</button>
+            ${report.resolvedAt ? '' : '<button type="button" class="sebitv-pill-btn" data-report-resolve>Marcar como resuelto</button>'}
+          </div>
+        </div>
+        <dl class="sebitv-report-meta">
+          <div><dt>Motivo</dt><dd>${esc(report.reasonLabel)}</dd></div>
+          <div><dt>Enviado por</dt><dd>${esc(report.userName)} · ${esc(formatExactDateTime(report.createdAt))}</dd></div>
+          <div><dt>Estado</dt><dd>${report.resolvedAt ? `Resuelto por ${esc(report.resolvedBy)} · ${esc(formatExactDateTime(report.resolvedAt))}` : 'Pendiente'}</dd></div>
+          ${report.view ? `<div><dt>Vista</dt><dd>${esc(viewLabels[report.view] || report.view)}</dd></div>` : ''}
+          ${report.otherReason ? `<div><dt>Otro motivo</dt><dd>${esc(report.otherReason)}</dd></div>` : ''}
+          ${report.details ? `<div><dt>Detalles</dt><dd>${esc(report.details)}</dd></div>` : ''}
+          ${report.target.statusMessage ? `<div><dt>Estado del contenido al enviar</dt><dd>${esc(report.target.statusMessage)}</dd></div>` : ''}
+          ${report.preferences ? `<div><dt>Preferencias al enviar</dt><dd>Audio ${esc(report.preferences.audioPrimary)} ·
+            Subtítulos ${report.preferences.subPrimary === 'off' ? 'desactivados' : esc(report.preferences.subPrimary)} ·
+            ${esc(report.preferences.videoQuality)}</dd></div>` : ''}
+          ${report.clientError ? `<div><dt>Error del cliente</dt><dd>${esc(report.clientError)}</dd></div>` : ''}
+        </dl>
+        <p data-report-action-message role="status" hidden></p>
+        <h3>Captura de Jellyfin</h3>
+        <div data-report-image><p>${report.hasScreenshot ? 'Cargando captura…' : 'No se adjuntó una captura.'}</p></div>
+        <div class="sebitv-report-header">
+          <h3>Eventos del contenido al enviar</h3>
+          <div class="sebitv-report-actions">
+            <button type="button" class="sebitv-pill-btn secondary" data-report-logs>Logs de SebiTV</button>
+            <a class="sebitv-pill-btn secondary" href="./index.html#/dashboard/logs" target="_blank" rel="noopener">Logs de Jellyfin</a>
+          </div>
+        </div>
+        ${report.logs.length ? `<pre class="sebitv-report-events">${esc(report.logs.map((log) =>
+          `${log.ts} [${log.level}] [${log.source}:${log.action}] ${log.message}${log.context ? `\n  ${log.context}` : ''}`
+        ).join('\n\n'))}</pre>` : '<p>No hay eventos recientes asociados a este contenido.</p>'}`;
+      panel.querySelector('[data-report-back]').onclick = () => renderReportsInModal(null, listOptions);
+      panel.querySelector('[data-report-logs]').onclick = () => renderLogsInModal();
+      panel.querySelector('[data-report-resolve]')?.addEventListener('click', async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          const result = await api(`/api/reports/${id}/resolve`, { method: 'POST' });
+          if (!isCurrent()) return;
+          setPendingReports(result.pending);
+          await renderReportsInModal(id, listOptions);
+        } catch (error) {
+          if (!isCurrent()) return;
+          const message = panel.querySelector('[data-report-action-message]');
+          message.hidden = false;
+          message.textContent = error.message;
+          button.disabled = false;
+        }
+      });
+      if (!report.hasScreenshot) return;
+      const imagePanel = panel.querySelector('[data-report-image]');
+      try {
+        const response = await fetch(`${API_BASE}/api/reports/${id}/screenshot`, { headers: { 'X-Jellyfin-Token': token } });
+        if (!response.ok) throw new Error();
+        const blob = await response.blob();
+        if (!isCurrent()) return;
+        const src = URL.createObjectURL(blob);
+        const image = new Image();
+        image.className = 'sebitv-report-image';
+        image.alt = `Captura del reporte #${id}`;
+        image.onload = () => URL.revokeObjectURL(src);
+        image.onerror = () => {
+          URL.revokeObjectURL(src);
+          imagePanel.textContent = 'No se pudo mostrar la captura.';
+        };
+        image.src = src;
+        imagePanel.replaceChildren(image);
+      } catch {
+        if (isCurrent()) imagePanel.textContent = 'No se pudo cargar la captura.';
+      }
+    } catch (error) {
+      if (!isCurrent()) return;
+      const message = document.createElement('p');
+      message.textContent = error.message;
+      const back = document.createElement('button');
+      back.className = 'sebitv-pill-btn secondary';
+      back.textContent = 'Volver a reportes';
+      back.onclick = () => renderReportsInModal();
+      panel.replaceChildren(message, back);
+    }
   }
 
   async function renderLogsInModal(filterLevel = '') {
@@ -4176,7 +4635,8 @@
 
   async function injectNativeDetailPageControls() {
     const hash = window.location.hash || '';
-    const idMatch = hash.match(/[?&]id=([a-zA-Z0-9]+)/);
+    if (!/^#!?\/details\b/.test(hash)) return;
+    const idMatch = hash.match(/[?&]id=([a-f0-9-]{32,36})(?:&|$)/i);
     if (!idMatch) return;
     const jellyfinId = idMatch[1];
 
@@ -4195,7 +4655,16 @@
 
     try {
       const bridge = await api(`/api/jellyfin-bridge?jellyfinId=${encodeURIComponent(jellyfinId)}`);
-      if (!bridge.matched || !bridge.item) return;
+      if (!detailContainer.isConnected || window.location.hash !== hash) return;
+      const reportLabels = { Episode: 'Reportar capítulo', Series: 'Reportar serie', Season: 'Reportar temporada', Movie: 'Reportar película' };
+      const reportLabel = reportLabels[bridge.jellyfinType];
+      if (!reportLabel) return;
+      const bindNativeReport = (banner, title, errorKeys = []) => {
+        banner.insertAdjacentHTML('beforeend', reportButton(reportLabel, 'data-report-native'));
+        banner.querySelector('[data-report-native]').onclick = () => openReportDialog({
+          target: { jellyfinId }, title, label: reportLabel, view: 'details', errorKeys: [`jf:${jellyfinId}`, ...errorKeys],
+        });
+      };
 
       detailContainer.querySelectorAll('.sebitv-native-banner').forEach((b) => b.remove());
       const banner = document.createElement('div');
@@ -4203,13 +4672,22 @@
       banner.dataset.jfid = jellyfinId;
 
       const item = bridge.item;
+      if (!item) {
+        bindNativeReport(banner, document.querySelector('.itemDetailPage:not(.hide) .itemName')?.textContent?.trim() || '');
+        detailContainer.prepend(banner);
+        return;
+      }
       const cleanRule = cleanEmojiText(item.languageRule || '');
 
       if (bridge.jellyfinType === 'Episode') {
         const ep = (item.episodes || []).find(
           (e) => e.season_number === bridge.seasonNumber && e.episode_number === bridge.episodeNumber
         );
-        if (!ep) return;
+        if (!ep) {
+          bindNativeReport(banner, item.title);
+          detailContainer.prepend(banner);
+          return;
+        }
 
         if (ep.status === 'available' && !bridge.isVirtualInJellyfin) {
           banner.innerHTML = `
@@ -4263,6 +4741,7 @@
           `;
         }
 
+        bindNativeReport(banner, `${item.title} · T${ep.season_number} E${ep.episode_number} · ${ep.title}`, [`episode:${ep.id}`]);
         detailContainer.prepend(banner);
 
         const playNatBtn = banner.querySelector('#sebitv-nat-play-ep');
@@ -4333,6 +4812,7 @@
             <button class="sebitv-pill-btn" id="sebitv-nat-open-episodes">${ico('download', 'sm')}<span>Gestionar y Descargar Capítulos</span></button>
           </div>
         `;
+        bindNativeReport(banner, item.title);
         detailContainer.prepend(banner);
         banner.querySelector('#sebitv-nat-open-episodes').onclick = () =>
           openOverlay('detail', {
@@ -4354,6 +4834,7 @@
             }</span></button>
           </div>
         `;
+        bindNativeReport(banner, item.title, [`item:${item.id}`, `tmdb:${item.tmdb_id}`]);
         detailContainer.prepend(banner);
         banner.querySelector('#sebitv-nat-pin-mov').onclick = async () => {
           await api('/api/pin', {
@@ -4379,6 +4860,54 @@
     }
   }
 
+  function syncPlayerReport() {
+    const alert = [...document.querySelectorAll('dialog[open].formDialog')].find((dialog) =>
+      /^(error de reproducci[oó]n|playback error)$/i.test(dialog.querySelector('.formDialogHeaderTitle')?.textContent?.trim() || ''));
+    const detailsId = /^#!?\/details\b/.test(window.location.hash)
+      ? new URLSearchParams(window.location.hash.split('?')[1]).get('id') : null;
+    const alertId = reportPlaybackId || detailsId;
+    const actions = alert?.querySelector('.formDialogFooter');
+    if (actions && alertId && getCurrentJellyfinCredentials().token && !actions.querySelector('[data-report-playback-error]')) {
+      actions.insertAdjacentHTML('beforeend', reportButton('Reportar reproducción', 'data-report-playback-error'));
+      actions.querySelector('[data-report-playback-error]').onclick = () => {
+        const errorText = alert.querySelector('.dialogContentInner')?.textContent?.trim();
+        if (errorText) rememberReportError(`jf:${alertId}`, errorText.slice(0, 400));
+        openReportDialog({
+          target: { jellyfinId: alertId }, title: '', label: 'Reportar reproducción', view: 'player', errorKeys: [`jf:${alertId}`],
+        });
+      };
+    }
+
+    const existing = document.getElementById('sebitv-report-player');
+    if (!/^#!?\/video\b/.test(window.location.hash) || !getCurrentJellyfinCredentials().token) {
+      existing?.remove();
+      return;
+    }
+    const controls = document.querySelector('#videoOsdPage .osdControls .buttons') || document.querySelector('.osdControls');
+    if (!controls || controls.querySelector('#sebitv-report-player')) return;
+    const video = document.querySelector('video.htmlvideoplayer');
+    const id = video?.currentSrc?.match(/\/Videos\/([a-f0-9-]{32,36})\//i)?.[1] || reportPlaybackId;
+    if (!id) return;
+    existing?.remove();
+    controls.insertAdjacentHTML('beforeend', reportButton('Reportar reproducción', 'id="sebitv-report-player"', true));
+    controls.querySelector('#sebitv-report-player').onclick = () => {
+      const playerVideo = document.querySelector('video.htmlvideoplayer');
+      const jellyfinId = playerVideo?.currentSrc?.match(/\/Videos\/([a-f0-9-]{32,36})\//i)?.[1] || reportPlaybackId;
+      if (!jellyfinId) return;
+      if (playerVideo?.error) rememberReportError(`jf:${jellyfinId}`, `Error del reproductor HTML · código ${playerVideo.error.code}`);
+      openReportDialog({
+        target: { jellyfinId }, title: document.querySelector('#videoOsdPage .osdTitle')?.textContent?.trim() || '',
+        label: 'Reportar reproducción', view: 'player', errorKeys: [`jf:${jellyfinId}`],
+      });
+    };
+  }
+
+  document.addEventListener('error', (event) => {
+    if (!(event.target instanceof HTMLVideoElement) || !event.target.error) return;
+    const jellyfinId = event.target.currentSrc?.match(/\/Videos\/([a-f0-9-]{32,36})\//i)?.[1] || reportPlaybackId;
+    if (jellyfinId) rememberReportError(`jf:${jellyfinId}`, `Error del reproductor HTML · código ${event.target.error.code}`);
+  }, true);
+
   /* =========================================================================
      6. Bucle de refresco en vivo y eventos de ciclo de vida del reproductor
      ========================================================================= */
@@ -4389,6 +4918,7 @@
       await syncBrowserJellyfinToken();
       const creds = getCurrentJellyfinCredentials();
       if (!creds.token) return;
+      refreshPendingReports();
       const { active } = await api('/api/downloads/active');
       const count = active?.length || 0;
       const prevCount = state.activeDownloadsCount;
@@ -4401,6 +4931,7 @@
         if (badge.textContent !== nextText) badge.textContent = nextText;
       });
 
+      if (document.getElementById('sebitv-report-dialog')) return;
       if (state.overlayOpen) {
         if (state.currentView === 'downloads') {
           await renderDownloadsInModal();
@@ -4434,7 +4965,8 @@
 
   function onRouteOrDomChange() {
     injectProfileMenuOption();
-    syncDashboardInviteButton();
+    syncDashboardAdminButtons();
+    syncPlayerReport();
     syncHudVisibility();
     injectHomeDiscoverRows(false);
     hookNativeJellyfinSearch();
@@ -4461,7 +4993,8 @@
     domSyncRaf = window.requestAnimationFrame(() => {
       domSyncRaf = 0;
       injectProfileMenuOption();
-      syncDashboardInviteButton();
+      syncDashboardAdminButtons();
+      syncPlayerReport();
       syncHudVisibility();
       if (window.location.hash !== state.lastHash) {
         state.lastHash = window.location.hash;

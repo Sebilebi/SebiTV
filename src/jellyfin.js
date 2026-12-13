@@ -514,6 +514,20 @@ export class JellyfinClient {
     }
   }
 
+  async getUserItemDetails(itemId, token, userId) {
+    const query = new URLSearchParams({ userId });
+    try {
+      const response = await fetch(`${this.getConfig().jellyfinUrl}/Items/${encodeURIComponent(itemId)}?${query}`, {
+        headers: { Authorization: `MediaBrowser Token="${String(token).replace(/["\r\n]/g, '').trim()}"` },
+        signal: AbortSignal.timeout(6000),
+        redirect: 'error',
+      });
+      return response.ok ? await response.json() : null;
+    } catch {
+      return null;
+    }
+  }
+
   async getSeriesEpisodesInJellyfin(seriesJellyfinId) {
     if (!seriesJellyfinId) return [];
     try {

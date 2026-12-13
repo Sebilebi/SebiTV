@@ -21,7 +21,8 @@ RUN mkdir -p /opt/tracearr-sse \
 
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
 COPY src ./src
 COPY jellyfin-web ./jellyfin-web
 COPY docker ./docker

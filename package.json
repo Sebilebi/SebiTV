@@ -10,5 +10,8 @@
     "start": "node src/server.js",
     "init-stack": "node src/init-stack.js",
     "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "html2canvas-pro": "2.6.6"
   }
 }

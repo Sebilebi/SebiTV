@@ -8,6 +8,7 @@ import { IndexerHub } from './indexers.js';
 import { QbitClient } from './qbit.js';
 import { JellyfinClient } from './jellyfin.js';
 import { INVITE_API, INVITE_PATH, handleWebInviteAdmin, handleWebInviteGuest, prepareWebInviteNavigation } from './web-invites.js';
+import { REPORTS_API, handleReports } from './reports.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
@@ -246,6 +247,10 @@ export function createSebiApp() {
     }
 
     try {
+      if (pathname === REPORTS_API || pathname.startsWith(`${REPORTS_API}/`)) {
+        await handleReports(req, res, url, { db, jellyfin, sendJson });
+        return;
+      }
       if (pathname === INVITE_API || pathname.startsWith(`${INVITE_API}/`)) {
         await handleWebInviteAdmin(req, res, url, { cfg: getConfig(), db, jellyfin, sendJson });
         return;
@@ -305,6 +310,12 @@ export function createSebiApp() {
       }
 
       // 0. Servir activos del plugin web en vivo sin caché para que nunca queden desactualizados en Jellyfin
+      if (req.method === 'GET' && pathname === '/ui/html2canvas-pro.min.js') {
+        const content = fs.readFileSync(new URL('../node_modules/html2canvas-pro/dist/html2canvas-pro.min.js', import.meta.url));
+        res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=86400' });
+        res.end(content);
+        return;
+      }
       if (req.method === 'GET' && (pathname === '/ui/sebitv-ui.js' || pathname === '/ui/sebitv-ui.css')) {
         const fileName = pathname.endsWith('.css') ? 'sebitv-ui.css' : 'sebitv-ui.js';
         const contentType = pathname.endsWith('.css')

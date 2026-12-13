@@ -2463,7 +2463,8 @@
   overflow-wrap: anywhere;
 }
 
-#sebitv-dashboard-invitations {
+#sebitv-dashboard-invitations,
+#sebitv-dashboard-reports {
   height: auto;
   min-height: 34px;
   margin-left: 8px;
@@ -2471,12 +2472,205 @@
 }
 
 @media (max-width: 600px) {
-  #sebitv-dashboard-invitations {
+  #sebitv-dashboard-invitations,
+  #sebitv-dashboard-reports {
     min-height: 30px;
     margin-left: 4px;
     padding: 4px 8px;
     font-size: 11.5px;
     flex-shrink: 1;
+  }
+}
+
+.sebitv-report-badge {
+  background: var(--sebi-amber);
+  color: #141414;
+}
+
+.sebitv-report-badge[hidden],
+.sebitv-report-form [hidden] {
+  display: none;
+}
+
+.sebitv-report-dialog {
+  forced-color-adjust: auto;
+  box-sizing: border-box;
+  width: min(460px, calc(100vw - 28px));
+  max-height: calc(100dvh - 28px);
+  padding: clamp(16px, 4vw, 24px);
+  border: 1px solid var(--sebi-border-strong);
+  border-radius: var(--sebi-radius-lg);
+  background: var(--sebi-surface);
+  color: var(--sebi-text);
+  font: 14px/1.45 var(--sebi-font);
+}
+
+.sebitv-report-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+}
+
+.sebitv-report-form {
+  display: grid;
+  gap: 14px;
+}
+
+.sebitv-report-header,
+.sebitv-report-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.sebitv-report-header {
+  justify-content: space-between;
+}
+
+.sebitv-report-form .sebitv-report-header {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.sebitv-report-form h2,
+.sebitv-report-form p,
+.sebitv-report-header h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sebitv-report-form h2 {
+  font-size: 19px;
+}
+
+.sebitv-report-form p {
+  color: var(--sebi-muted);
+}
+
+.sebitv-report-form label {
+  display: grid;
+  gap: 5px;
+  font-weight: 600;
+}
+
+.sebitv-report-form :is(input, select, textarea),
+[data-report-lookup] input {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--sebi-border-strong);
+  border-radius: var(--sebi-radius);
+  color: var(--sebi-text);
+  background: var(--sebi-bg);
+  color-scheme: dark;
+  font: 400 16px/1.3 var(--sebi-font);
+}
+
+.sebitv-report-form textarea {
+  resize: vertical;
+  min-height: 72px;
+}
+
+.sebitv-report-form .sebitv-pill-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+
+.sebitv-report-form .sebitv-report-actions,
+.sebitv-report-list + .sebitv-report-actions {
+  justify-content: flex-end;
+}
+
+.sebitv-report-toolbar {
+  margin-bottom: 14px;
+}
+
+.sebitv-report-toolbar h2 {
+  margin: 0;
+}
+
+[data-report-lookup] input {
+  width: 140px;
+}
+
+.sebitv-report-list {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.sebitv-report-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--sebi-border);
+  border-radius: var(--sebi-radius);
+  padding: 10px 12px;
+  color: var(--sebi-text);
+  background: var(--sebi-surface);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.sebitv-report-row:hover,
+.sebitv-report-row:focus-visible {
+  background: var(--sebi-surface-hover);
+}
+
+.sebitv-report-row small {
+  display: block;
+  color: var(--sebi-muted);
+}
+
+.sebitv-report-row small.sebitv-report-pending {
+  color: var(--sebi-amber);
+}
+
+.sebitv-report-meta {
+  display: grid;
+  gap: 8px 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  border: 1px solid var(--sebi-border);
+  border-radius: var(--sebi-radius);
+  padding: 12px;
+  background: var(--sebi-surface);
+}
+
+.sebitv-report-meta dt {
+  color: var(--sebi-muted);
+}
+
+.sebitv-report-meta dd {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sebitv-report-image {
+  display: block;
+  max-width: 100%;
+  max-height: 76dvh;
+  margin-bottom: 16px;
+  border-radius: var(--sebi-radius);
+}
+
+.sebitv-report-events {
+  max-height: 52dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  border-radius: var(--sebi-radius);
+  background: var(--sebi-bg);
+}
+
+@media (max-width: 540px) {
+  .sebitv-report-row {
+    display: grid;
+    gap: 5px;
   }
 }
 
