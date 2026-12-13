@@ -1735,32 +1735,33 @@ export class SebiEngine {
       return this.db.getEpisodeById(ep.id);
     }
 
-    const activeRejectedSet = manualCandidate
-      ? new Set()
-      : new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+    const activeRejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+    const attempts = candidates.slice(0, 8);
 
     let lastErr = null;
-    for (const cand of candidates.slice(0, 8)) {
+    for (const cand of attempts) {
+      const isManual = cand === manualCandidate;
       const beforeTryEp = this.db.getEpisodeById(ep.id);
       if (!beforeTryEp || beforeTryEp.status === 'missing' || beforeTryEp.status === 'paused') {
         return beforeTryEp;
       }
       try {
-        logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
-          episodeId: ep.id,
-          source: cand.source,
-          infoHash: cand.infoHash || null,
-          title: cand.title,
-          seeders: cand.seeders,
-          isPack: cand.isPack,
-        });
         const resolved = await this.indexers.resolvePlayablePayload(cand);
         if (!resolved.infoHash && !resolved.magnet && !resolved.torrentUrl) {
           continue;
         }
-        if (resolved.infoHash && activeRejectedSet.has(resolved.infoHash.toLowerCase())) {
+        if (!isManual && resolved.infoHash && activeRejectedSet.has(resolved.infoHash.toLowerCase())) {
           continue;
         }
+
+        logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
+          episodeId: ep.id,
+          source: cand.source,
+          infoHash: resolved.infoHash || null,
+          title: cand.title,
+          seeders: cand.seeders,
+          isPack: cand.isPack,
+        });
 
         await this.qbit.addTorrent({
           magnet: resolved.magnet,
@@ -1781,8 +1782,33 @@ export class SebiEngine {
           return afterMetaEp;
         }
         if (files.length === 0) {
-          await this.qbit.deleteTorrent(hash, true);
-          throw new Error('Tiempo agotado descargando metadatos del magnet (sin semillas activas).');
+          if (this.db.countOtherActiveDownloadsUsingHash(hash, ep.id) === 0 &&
+              this.db.countOtherActiveMovieDownloadsUsingHash(hash, -1) === 0) {
+            await this.qbit.deleteTorrent(hash, true);
+          }
+          lastErr = new Error('No se recibieron a tiempo los metadatos de la fuente.');
+          logger.warn('QBIT', 'torrent.metadata_timeout', lastErr.message, {
+            itemId: item.id, episodeId: ep.id, userId: uid, hash, source: cand.source,
+          });
+          if (isManual && !isUnreleasedFutureEpisode(ep)) {
+            activeRejectedSet.add(hash.toLowerCase());
+            this.db.updateEpisodeState(ep.id, { statusMessage: 'La fuente seleccionada no responde. Buscando otra compatible…' });
+            const alternatives = await this.searchEpisodeCandidates(item, ep, {
+              userId: uid,
+              extraRejectedHashes: [hash.toLowerCase()],
+            });
+            const current = this.db.getEpisodeById(ep.id);
+            if (current?.status !== 'searching') return current;
+            if (alternatives.length > 0) {
+              attempts.push(...alternatives.slice(0, 8));
+              logger.info('ENGINE', 'episode.manual_source_fallback', 'Buscando otra fuente con el perfil del usuario.', {
+                itemId: item.id, episodeId: ep.id, userId: uid, hash, alternatives: alternatives.length,
+              });
+            } else {
+              lastErr = new Error('La fuente seleccionada no responde y no hay otra compatible con tu perfil.');
+            }
+          }
+          continue;
         }
 
         const targetFile = selectEpisodeFileFromTorrent(files, {
@@ -1805,7 +1831,7 @@ export class SebiEngine {
         }
 
         // Segunda barrera tras recibir metadatos magnet: si el título en Torrentio venía truncado ("AMZN WEB…") y el archivo real revela grupo inglés/latino puro
-        if (!manualCandidate && !item.is_anime) {
+        if (!isManual && !item.is_anime) {
           const regPref = getPreferences(this.db, uid).regular;
           if (regPref.audioPrimary === 'es-ES' && regPref.audioSecondary === 'none') {
             const realFileInfo = inspectReleaseLanguages(targetFile.name);
@@ -1823,7 +1849,7 @@ export class SebiEngine {
         try {
           this.#assertSafeFileSizeAndDisk(targetFile.size, {
             isEpisode: true,
-            manual: Boolean(manualCandidate),
+            manual: isManual,
           });
         } catch (sizeErr) {
           await this.qbit.deleteTorrent(hash, true);
@@ -1838,7 +1864,7 @@ export class SebiEngine {
           torrentHash: hash,
           torrentFileIndex: targetFile.index,
           torrentIsPack: isPack,
-          manualOverride: Boolean(manualCandidate),
+          manualOverride: isManual,
           progress: Math.round((targetFile.progress || 0) * 100),
         });
         if ((targetFile.progress || 0) < 0.005) {
@@ -1868,6 +1894,7 @@ export class SebiEngine {
       } catch (err) {
         lastErr = err;
         logger.warn('QBIT', 'torrent.candidate_failed', `Candidato descartado "${cand.title}": ${err.message}`, {
+          itemId: item.id,
           episodeId: ep.id,
           infoHash: cand.infoHash || null,
           candidateTitle: cand.title,
@@ -1876,6 +1903,8 @@ export class SebiEngine {
       }
     }
 
+    const current = this.db.getEpisodeById(ep.id);
+    if (current?.status !== 'searching') return current;
     const finalMsg = lastErr?.message || 'Error iniciando descarga en qBittorrent.';
     logger.error('ENGINE', 'episode.download.failed', `Fallo definitivo al iniciar descarga de "${item.title}" S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: ${finalMsg}`, {
       itemId: item.id,

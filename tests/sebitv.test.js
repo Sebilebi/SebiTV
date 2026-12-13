@@ -33,6 +33,69 @@ import { SebiDatabase } from '../src/db.js';
 import { createSebiApp, originalPlaybackSubtitles, stylePlaybackSubtitles } from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
 
+test('una fuente manual sin metadatos prueba otra del perfil sin repetir el magnet fallido', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-episode-fallback-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  try {
+    const show = db.upsertCatalogItem({ tmdbId: 84958, mediaType: 'tv', title: 'Loki', folderPath: tmpDir });
+    const addEpisode = (episodeNumber) => {
+      db.upsertEpisode({ itemId: show.id, seasonNumber: 2, episodeNumber, title: `Capítulo ${episodeNumber}` });
+      return db.getEpisodeByCoords(show.id, 2, episodeNumber).id;
+    };
+    const exact = addEpisode(1);
+    const cancelled = addEpisode(2);
+    const noAlternative = addEpisode(3);
+    const userId = 'usericasen';
+    const makeCandidate = (hash, quality) => ({
+      source: 'test',
+      title: `Loki S02E01 ${quality} Castellano`,
+      infoHash: hash.repeat(40),
+      magnet: `magnet:?xt=urn:btih:${hash.repeat(40)}`,
+    });
+    const manual = makeCandidate('a', '1080p');
+    const fallback = makeCandidate('b', '720p');
+    const attempts = [];
+    const deleted = [];
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: tmpDir, downloadsRoot: tmpDir }),
+      db, catalog: {}, jellyfin: {},
+      indexers: { resolvePlayablePayload: async (candidate) => candidate },
+      qbit: {
+        addTorrent: async ({ magnet }) => attempts.push(magnet),
+        deleteTorrent: async (hash) => deleted.push(hash),
+        waitForFilesMetadata: async (hash) => hash === manual.infoHash ? [] : [
+          { index: 0, name: 'Loki S02E01 Castellano.mkv', size: 900_000_000, progress: 0 },
+        ],
+        selectOnlyNeededFiles: async () => {},
+      },
+    });
+    engine.searchEpisodeCandidates = async (_item, ep, options) => {
+      assert.deepEqual(options, { userId, extraRejectedHashes: [manual.infoHash] });
+      assert.match(db.getEpisodeById(ep.id).status_message, /Buscando otra compatible/);
+      if (ep.id === cancelled) db.updateEpisodeState(ep.id, { status: 'missing', statusMessage: null });
+      return ep.id === noAlternative ? [] : [{ ...manual }, fallback];
+    };
+
+    const download = (id) => engine.requestEpisodeDownload(id, { userId, manualCandidate: manual });
+    const result = await download(exact);
+    assert.equal(result.status, 'downloading');
+    assert.equal(result.torrent_hash, fallback.infoHash);
+    assert.equal(result.manual_override, 0);
+    assert.equal(db.getUserEpisode(userId, exact).wanted, 1);
+    assert.deepEqual(attempts, [manual.magnet, fallback.magnet]);
+
+    assert.equal((await download(cancelled)).status, 'missing');
+    const failed = await download(noAlternative);
+    assert.equal(failed.status, 'error');
+    assert.match(failed.status_message, /no hay otra compatible con tu perfil/);
+    assert.deepEqual(attempts, [manual.magnet, fallback.magnet, manual.magnet, manual.magnet]);
+    assert.deepEqual(deleted, [manual.infoHash, manual.infoHash, manual.infoHash]);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Play abre la ficha con el servidor de Jellyfin y se cancela al salir de ella', () => {
   const itemId = '1'.repeat(32);
   const serverId = '2'.repeat(32);
