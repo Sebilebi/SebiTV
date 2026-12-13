@@ -641,7 +641,7 @@ export class JellyfinClient {
         ok: true,
         userId: userObj.Id,
         userName: userObj.Name || 'Usuario',
-        isAdmin: Boolean(userObj?.Policy?.IsAdministrator),
+        isAdmin: userObj.Policy?.IsAdministrator === true,
         serverId: pubInfo?.Id || '',
         serverName: pubInfo?.ServerName || 'SebiTV',
       };

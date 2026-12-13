@@ -113,8 +113,11 @@ export function prepareWebInviteNavigation(req, res, url, cfg) {
 }
 
 export async function handleWebInviteAdmin(req, res, url, { cfg, db, jellyfin, sendJson }) {
+  // Consultar /Users/Me en cada petición, sin usar el ID enviado por el cliente ni la clave del motor.
   const auth = await jellyfin.verifyUserToken(req.headers['x-jellyfin-token']);
-  if (auth.isAdmin !== true) return sendJson(res, 403, { error: 'Esta función es exclusiva de administradores de Jellyfin.' });
+  if (!auth.ok || auth.isAdmin !== true) {
+    return sendJson(res, 403, { error: 'Esta función es exclusiva de administradores de Jellyfin.' });
+  }
 
   const origin = publicOrigin(cfg);
   const now = Date.now();

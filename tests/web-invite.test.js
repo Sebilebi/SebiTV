@@ -48,6 +48,7 @@ test('las invitaciones web ligan Quick Connect a una identidad aprobada y solo s
   const dir = mkdtempSync(path.join(tmpdir(), 'sebitv-web-invite-'));
   const authorized = [];
   const revokedSubjects = new Set();
+  let adminRole = true;
   let quickConnectAvailable = true;
   let sessionToken = false;
   const jellyfin = createServer((req, res) => {
@@ -55,10 +56,11 @@ test('las invitaciones web ligan Quick Connect a una identidad aprobada y solo s
     const token = req.headers['x-emby-token'];
     if (url.pathname === '/System/Info/Public') return respond(res, 200, { Id: serverId, ServerName: 'Prueba' });
     if (url.pathname === '/Users/Me') {
-      if (token === 'admin') return respond(res, 200, admin);
+      if (token === 'admin') return respond(res, 200, { ...admin, Policy: { IsAdministrator: adminRole } });
       if (token === 'regular' || (token === 'invited' && sessionToken)) return respond(res, 200, guest);
     }
     if (url.pathname === '/Users' && token === 'engine') return respond(res, 200, [guest, admin]);
+    if (url.pathname === `/Users/${admin.Id}` && token === 'engine') return respond(res, 200, admin);
     if (url.pathname === `/Users/${guest.Id}` && token === 'engine') return respond(res, 200, guest);
     if (url.pathname === '/QuickConnect/Enabled') return respond(res, 200, quickConnectAvailable);
     if (url.pathname === '/QuickConnect/Initiate') return respond(res, 200, { Code: '123456', Secret: 'upstream-secret' });
@@ -114,8 +116,13 @@ test('las invitaciones web ligan Quick Connect a una identidad aprobada y solo s
   const adminHeader = { 'X-Jellyfin-Token': 'admin' };
   const issue = (subject = 'invitada', userId = guest.Id, headers = adminHeader) =>
     call(port, inviteApi, { method: 'POST', headers, body: { subject, userId } });
+  assert.equal((await issue('invitada', guest.Id, {})).status, 403);
   assert.equal((await issue('invitada', guest.Id, { 'X-Jellyfin-Token': 'regular' })).status, 403);
-  assert.equal((await issue('invitada', guest.Id, { 'X-Jellyfin-Token': 'engine' })).status, 403);
+  assert.equal((await call(port, `${inviteApi}?userId=${admin.Id}&token=admin`, {
+    method: 'POST',
+    headers: { 'X-Jellyfin-Token': 'engine', 'X-Jellyfin-User': admin.Id },
+    body: { userId: guest.Id, subject: 'invitada', accessToken: 'admin', isAdmin: true },
+  })).status, 403);
   assert.equal((await issue('invitada', admin.Id)).status, 400);
 
   async function signIn(subject, from = '/') {
@@ -131,9 +138,18 @@ test('las invitaciones web ligan Quick Connect a una identidad aprobada y solo s
 
   const right = await signIn('invitada');
   const wrong = await signIn('otra-persona');
+  assert.equal((await issue('invitada', guest.Id, {
+    ...outside, Cookie: right, 'X-Jellyfin-Token': 'regular', 'X-Jellyfin-User': admin.Id,
+  })).status, 403);
   const dashboard = (await call(port, inviteApi, { headers: adminHeader })).json();
   assert.deepEqual(dashboard.users, [{ id: guest.Id, name: guest.Name }]);
   assert.ok(dashboard.identities.some(({ subject }) => subject === 'invitada'));
+  for (const role of [false, 'false']) {
+    adminRole = role;
+    assert.equal((await issue()).status, 403);
+    assert.equal((await call(port, inviteApi, { headers: adminHeader })).status, 403);
+  }
+  adminRole = true;
 
   async function openInvitation(created) {
     const link = new URL(created.url);
@@ -187,6 +203,9 @@ test('las invitaciones web ligan Quick Connect a una identidad aprobada y solo s
 
   const revocable = (await issue()).json();
   const revocableCookie = await openInvitation(revocable);
+  assert.equal((await call(port, `${inviteApi}/${revocable.id}`, {
+    method: 'DELETE', headers: { 'X-Jellyfin-Token': 'regular' },
+  })).status, 403);
   assert.equal((await call(port, `${inviteApi}/${revocable.id}`, { method: 'DELETE', headers: adminHeader })).status, 200);
   assert.equal((await accept(right, revocableCookie)).status, 404);
   const expiring = (await issue()).json();
