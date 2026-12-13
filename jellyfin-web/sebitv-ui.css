@@ -2088,3 +2088,33 @@
   color: var(--sebi-muted);
   font-size: 12.5px;
 }
+.sebitv-invite-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sebitv-invite-actions input {
+  flex: 1;
+  min-width: 180px;
+}
+
+.sebitv-invite-row {
+  border-bottom: 1px solid var(--sebi-border);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+
+#sebitv-dashboard-invitations {
+  height: auto;
+  min-height: 34px;
+  margin-left: 8px;
+  white-space: normal;
+}
+
+#sebitv-invite-manual[hidden],
+#sebitv-invite-result[hidden] {
+  display: none;
+}

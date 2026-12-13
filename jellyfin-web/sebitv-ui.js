@@ -475,7 +475,25 @@
     }
   }
 
+  function syncDashboardInviteButton() {
+    const toolbar = document.querySelector('.dashboard-appBar .MuiToolbar-root');
+    const button = document.getElementById('sebitv-dashboard-invitations');
+    if (state.isJellyfinAdmin !== true || !toolbar) {
+      button?.remove();
+      return;
+    }
+    if (button) return;
+    const inviteButton = document.createElement('button');
+    inviteButton.type = 'button';
+    inviteButton.id = 'sebitv-dashboard-invitations';
+    inviteButton.className = 'sebitv-pill-btn secondary';
+    inviteButton.textContent = 'Invitaciones de SebiTV';
+    inviteButton.onclick = () => openOverlay('invitations');
+    toolbar.appendChild(inviteButton);
+  }
+
   function syncAdminTabsInModal() {
+    syncDashboardInviteButton();
     if (!state.overlayOpen) return;
     const navWrap = document.querySelector('#sebitv-overlay .sebitv-nav-tabs');
     if (!navWrap) return;
@@ -514,13 +532,13 @@
         cfgBtn.onclick = () => renderSettingsInModal();
         navWrap.appendChild(cfgBtn);
       }
-      updateActiveNavTab(state.currentView);
+      updateActiveNavTab(state.currentView === 'invitations' ? 'settings' : state.currentView);
     } else {
       existingStorage?.remove();
       existingLogs?.remove();
       existingCfg?.remove();
       state.storageUi.report = null;
-      if (state.currentView === 'storage' || state.currentView === 'logs' || state.currentView === 'settings') {
+      if (['storage', 'logs', 'settings', 'invitations'].includes(state.currentView)) {
         renderDiscoverInModal();
       }
     }
@@ -628,6 +646,7 @@
     else if (view === 'storage') await renderStorageInModal();
     else if (view === 'logs') await renderLogsInModal();
     else if (view === 'settings') await renderSettingsInModal();
+    else if (view === 'invitations') await renderWebInvitesInModal();
   }
 
   function bindCardClicks(container) {
@@ -2899,6 +2918,143 @@
     }
   }
 
+  async function renderWebInvitesInModal() {
+    if (state.isJellyfinAdmin !== true) return renderDiscoverInModal();
+    state.currentView = 'invitations';
+    updateActiveNavTab('settings');
+    const body = document.getElementById('sebitv-modal-body');
+    if (!body) return;
+    body.innerHTML = `
+      <button type="button" class="sebitv-pill-btn secondary" id="sebitv-invite-back">Volver a Ajustes</button>
+      <div class="sebitv-section-title">Invitaciones de SebiTV</div>
+      <div id="sebitv-invite-content"><p>Cargando…</p></div>`;
+    body.querySelector('#sebitv-invite-back').onclick = renderSettingsInModal;
+    const content = body.querySelector('#sebitv-invite-content');
+    try {
+      const { enabled, users, identities, pending } = await api('/api/web-invites');
+      if (!content.isConnected || state.currentView !== 'invitations') return;
+      content.innerHTML = `
+        ${enabled && users.length ? `
+          <p>La persona debe tener acceso a SebiTV en authentik y un navegador aprobado. El enlace caduca en 15 minutos.</p>
+          <form id="sebitv-invite-form">
+            <div class="sebitv-form-group">
+              <label for="sebitv-invite-user">Cuenta de Jellyfin</label>
+              <select id="sebitv-invite-user" required>
+                <option value="">Selecciona la cuenta</option>
+                ${users.map((user) => `<option value="${esc(user.id)}">${esc(user.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="sebitv-form-group">
+              <label for="sebitv-invite-identity">Identidad de authentik</label>
+              <select id="sebitv-invite-identity" required>
+                <option value="">Selecciona la identidad</option>
+                ${identities.map(({ subject, username }) => `<option value="${esc(subject)}">${esc(username)}</option>`).join('')}
+                <option value="__manual__">Introducir identificador OIDC</option>
+              </select>
+            </div>
+            <div class="sebitv-form-group" id="sebitv-invite-manual" hidden>
+              <label for="sebitv-invite-subject">Identificador OIDC (sub)</label>
+              <input id="sebitv-invite-subject" type="text" maxlength="255" autocomplete="off" spellcheck="false">
+              <small>Si la persona aún no ha abierto SebiTV, copia el campo sub en la vista previa del proveedor de SebiTV en authentik para esa cuenta.</small>
+            </div>
+            <button type="submit" class="sebitv-pill-btn">Crear enlace de invitación</button>
+          </form>` : `<p>${enabled ? 'No hay cuentas de Jellyfin aptas para invitar.' : 'Configura authentik y la URL pública HTTPS de SebiTV para crear invitaciones.'}</p>`}
+        <p id="sebitv-invite-status" role="status" aria-live="polite"></p>
+        <div class="sebitv-form-group" id="sebitv-invite-result" hidden>
+          <label for="sebitv-invite-link">Enlace de invitación</label>
+          <div class="sebitv-invite-actions">
+            <input id="sebitv-invite-link" type="text" readonly>
+            <button type="button" class="sebitv-pill-btn secondary" id="sebitv-invite-copy">Copiar enlace</button>
+          </div>
+        </div>
+        <div class="sebitv-section-title">Enlaces pendientes</div>
+        <div id="sebitv-invite-pending"></div>`;
+      const status = content.querySelector('#sebitv-invite-status');
+      const list = content.querySelector('#sebitv-invite-pending');
+      const result = content.querySelector('#sebitv-invite-result');
+      const link = content.querySelector('#sebitv-invite-link');
+      let generatedId = '';
+      const rows = new Map(pending.map((row) => [row.id, row]));
+      const renderPending = () => {
+        list.innerHTML = rows.size ? [...rows.values()].map((row) => `
+          <div class="sebitv-invite-actions sebitv-invite-row">
+            <span><strong>${esc(row.jellyfin_username)}</strong> · ${esc(row.authentik_username)}<br>
+              <small>Caduca a las ${esc(new Date(row.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</small></span>
+            <button type="button" class="sebitv-pill-btn secondary" data-revoke="${esc(row.id)}">Revocar</button>
+          </div>`).join('') : '<p>No hay enlaces pendientes.</p>';
+      };
+      renderPending();
+      list.onclick = async (event) => {
+        const button = event.target.closest('button[data-revoke]');
+        if (!button) return;
+        const id = button.dataset.revoke;
+        button.disabled = true;
+        try {
+          await api(`/api/web-invites/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          rows.delete(id);
+          if (generatedId === id) {
+            result.hidden = true;
+            link.value = '';
+          }
+          status.textContent = 'Invitación revocada.';
+          renderPending();
+        } catch (error) {
+          status.textContent = error.message;
+          button.disabled = false;
+        }
+      };
+      content.querySelector('#sebitv-invite-copy').onclick = async () => {
+        link.select();
+        try {
+          if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(link.value);
+          else if (!document.execCommand('copy')) throw new Error();
+          status.textContent = 'Enlace copiado.';
+        } catch {
+          status.textContent = 'Enlace seleccionado. Usa Ctrl+C para copiarlo.';
+        }
+      };
+      const form = content.querySelector('#sebitv-invite-form');
+      if (!form) return;
+      const user = form.querySelector('#sebitv-invite-user');
+      const identity = form.querySelector('#sebitv-invite-identity');
+      const manualGroup = form.querySelector('#sebitv-invite-manual');
+      const manual = form.querySelector('#sebitv-invite-subject');
+      identity.onchange = () => {
+        manualGroup.hidden = identity.value !== '__manual__';
+        manual.required = !manualGroup.hidden;
+        if (manual.required) manual.focus();
+      };
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const button = form.querySelector('button[type="submit"]');
+        button.disabled = true;
+        status.textContent = 'Creando enlace…';
+        try {
+          const subject = manual.required ? manual.value.trim() : identity.value;
+          const created = await api('/api/web-invites', { method: 'POST', body: JSON.stringify({ userId: user.value, subject }) });
+          generatedId = created.id;
+          rows.set(created.id, {
+            id: created.id,
+            jellyfin_username: user.selectedOptions[0].textContent,
+            authentik_username: manual.required ? subject : identity.selectedOptions[0].textContent,
+            expires_at: created.expiresAt,
+          });
+          renderPending();
+          link.value = created.url;
+          result.hidden = false;
+          status.textContent = 'Invitación creada.';
+          link.focus();
+        } catch (error) {
+          status.textContent = error.message;
+        } finally {
+          button.disabled = false;
+        }
+      };
+    } catch (error) {
+      content.textContent = error.message;
+    }
+  }
+
   async function renderSettingsInModal() {
     if (state.isJellyfinAdmin !== true) {
       return renderDiscoverInModal();
@@ -2911,6 +3067,7 @@
       const [health, settings] = await Promise.all([api('/api/health'), api('/api/settings')]);
       const dot = (kind) => `<span class="sebitv-dot ${kind}"></span>`;
       body.innerHTML = `
+        <button type="button" class="sebitv-pill-btn secondary" id="sebitv-goto-invitations">Invitaciones de SebiTV</button>
         <div class="sebitv-section-title" style="margin-top:4px;">${ico('settings')}<span>Estado de Servicios</span></div>
         <div style="margin-bottom:20px;">
           <span class="sebitv-status-chip">${dot(health.tmdbConfigured ? 'ok' : 'err')}<span>Catálogo TMDB</span></span>
@@ -3019,6 +3176,7 @@
         </div>
       `;
 
+      body.querySelector('#sebitv-goto-invitations').onclick = renderWebInvitesInModal;
       document.getElementById('sebitv-cfg-save').onclick = async () => {
         const payload = {
           windowBehind: Number(document.getElementById('sebitv-cfg-behind').value),
@@ -4239,6 +4397,7 @@
 
   function onRouteOrDomChange() {
     injectProfileMenuOption();
+    syncDashboardInviteButton();
     syncHudVisibility();
     injectHomeDiscoverRows(false);
     hookNativeJellyfinSearch();
@@ -4264,6 +4423,7 @@
     domSyncRaf = window.requestAnimationFrame(() => {
       domSyncRaf = 0;
       injectProfileMenuOption();
+      syncDashboardInviteButton();
       syncHudVisibility();
       if (window.location.hash !== state.lastHash) {
         state.lastHash = window.location.hash;

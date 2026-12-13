@@ -7,6 +7,7 @@ import { CatalogService } from './catalog.js';
 import { IndexerHub } from './indexers.js';
 import { QbitClient } from './qbit.js';
 import { JellyfinClient } from './jellyfin.js';
+import { INVITE_API, INVITE_PATH, handleWebInviteAdmin, handleWebInviteGuest, prepareWebInviteNavigation } from './web-invites.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
 import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
@@ -214,6 +215,7 @@ export function createSebiApp() {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
     const isExternal = isExternalDomainRequest(req);
+    if (prepareWebInviteNavigation(req, res, url, getConfig())) return;
 
     // Barrera Zero-Trust para peticiones externas (Cloudflare Tunnel / dominio público):
     // Por defecto devuelve 404 vacío (0 bytes, como página inexistente) salvo sesión aprobada en Authentik.
@@ -244,6 +246,15 @@ export function createSebiApp() {
     }
 
     try {
+      if (pathname === INVITE_API || pathname.startsWith(`${INVITE_API}/`)) {
+        await handleWebInviteAdmin(req, res, url, { cfg: getConfig(), db, jellyfin, sendJson });
+        return;
+      }
+      if (pathname === INVITE_PATH || pathname.startsWith(`${INVITE_PATH}/`)) {
+        await handleWebInviteGuest(req, res, url, { cfg: getConfig(), db, jellyfin, remoteGate });
+        return;
+      }
+
       const webPlayback = req.method === 'POST' && /^\/api\/web-playback\/([a-f0-9-]{32,36})$/i.exec(pathname);
       if (webPlayback) {
         const transform = await webSubtitleTransform(req, url, isExternal ? '' : `http://${req.headers.host}`, url.searchParams.has('sebitvCaptions'));

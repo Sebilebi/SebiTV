@@ -202,6 +202,22 @@ export class RemoteAuthGate {
     return verifySignedPayload(cookies.__sebitv_sess, this.#getSecret());
   }
 
+  async verifyBrowserAuthentikIdentity(req) {
+    const session = this.getBrowserAuthentikSession(req);
+    const cfg = this.getConfig();
+    const endpoints = this.#resolveAuthentikEndpoints(cfg);
+    if (!session?.sub || !session.accessToken || !endpoints) return null;
+    try {
+      const user = await this.#fetchUserinfo(endpoints, session.accessToken);
+      if (user?.sub === session.sub && this.#matchesRequiredGroup(user.groups, cfg.authentikRequiredGroup)) {
+        return user;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   startAppPairing(req, { jfUserId, jfUserName, jfServerId, jfSeedToken }) {
     this.#pruneExpiredPairings();
     for (const [k, p] of this.activePairings.entries()) {
@@ -749,6 +765,9 @@ export class RemoteAuthGate {
         },
         secret
       );
+      if (userinfo.preferred_username) {
+        this.db.rememberWebInviteIdentity(userinfo.sub, userinfo.preferred_username);
+      }
       this.reverifyCache.set(jti, now);
       logger.success('AUTH', 'remote.allow', `Acceso remoto autorizado vía Authentik: ${userinfo.preferred_username || userinfo.sub}`);
 

@@ -674,7 +674,20 @@ export class JellyfinClient {
     }
   }
 
-  async authorizeQuickConnectForDevice({ seedToken, appName, deviceName, deviceId, appVersion }) {
+  async getWebInviteUser(userId) {
+    return this.#request(`/Users/${encodeURIComponent(userId)}`, { retry: false });
+  }
+
+  async logoutWebInviteSession(token) {
+    if (!token) return;
+    await fetch(`${this.getConfig().jellyfinUrl}/Sessions/Logout`, {
+      method: 'POST',
+      headers: { Authorization: `MediaBrowser Token="${token}"`, 'X-Emby-Token': token },
+      signal: AbortSignal.timeout(6000),
+    });
+  }
+
+  async authorizeQuickConnectForDevice({ seedToken, appName, deviceName, deviceId, appVersion, targetUserId }) {
     const cfg = this.getConfig();
     const clientHdr = this.#clientAuthHeader({ appName, deviceName, deviceId, appVersion });
 
@@ -682,7 +695,10 @@ export class JellyfinClient {
     const enabledRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Enabled`, {
       signal: AbortSignal.timeout(5000),
     }).catch(() => null);
-    if (enabledRes?.ok) {
+    if (targetUserId && (!enabledRes?.ok || (await enabledRes.text()).trim() !== 'true')) {
+      throw new Error('Quick Connect no está disponible en Jellyfin.');
+    }
+    if (!targetUserId && enabledRes?.ok) {
       const isEnabled = (await enabledRes.text().catch(() => '')).trim().toLowerCase() === 'true';
       if (!isEnabled) {
         try {
@@ -719,7 +735,9 @@ export class JellyfinClient {
     }
 
     const userHdr = this.#authHeader(seedToken);
-    const authRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Authorize?code=${encodeURIComponent(code)}`, {
+    const params = new URLSearchParams({ code });
+    if (targetUserId) params.set('userId', targetUserId);
+    const authRes = await fetch(`${cfg.jellyfinUrl}/QuickConnect/Authorize?${params}`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -729,7 +747,7 @@ export class JellyfinClient {
       },
       signal: AbortSignal.timeout(8000),
     });
-    if (!authRes.ok) {
+    if (!authRes.ok || (targetUserId && (await authRes.json().catch(() => false)) !== true)) {
       throw new Error(`No se pudo autorizar QuickConnect para la cuenta activa (HTTP ${authRes.status}).`);
     }
 

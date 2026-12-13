@@ -128,6 +128,25 @@ export class SebiDatabase {
       CREATE INDEX IF NOT EXISTS idx_paired_apps_user ON paired_apps(jf_user_id);
       CREATE INDEX IF NOT EXISTS idx_paired_apps_ak ON paired_apps(authentik_sub);
 
+      CREATE TABLE IF NOT EXISTS web_invite_identities (
+        subject TEXT PRIMARY KEY,
+        username TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS web_invites (
+        id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        jellyfin_user_id TEXT NOT NULL,
+        jellyfin_username TEXT NOT NULL,
+        authentik_subject TEXT NOT NULL,
+        authentik_username TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        claim_id TEXT,
+        claim_until INTEGER,
+        redeemed_at INTEGER,
+        revoked_at INTEGER
+      );
+
       CREATE TABLE IF NOT EXISTS user_items (
         user_id TEXT NOT NULL,
         item_id INTEGER NOT NULL REFERENCES catalog_items(id) ON DELETE CASCADE,
@@ -237,6 +256,79 @@ export class SebiDatabase {
          WHERE id <= COALESCE((SELECT MAX(id) - ? FROM event_logs), 0)`
       )
       .run(keepMax);
+  }
+
+  rememberWebInviteIdentity(subject, username) {
+    this.db.prepare(`
+      INSERT INTO web_invite_identities (subject, username) VALUES (?, ?)
+      ON CONFLICT(subject) DO UPDATE SET username = excluded.username
+      WHERE username <> excluded.username
+    `).run(subject, username);
+  }
+
+  listWebInviteIdentities() {
+    return this.db.prepare(`
+      SELECT subject, username FROM web_invite_identities
+      UNION ALL
+      SELECT authentik_sub, MAX(authentik_username) FROM paired_apps
+      WHERE authentik_sub IS NOT NULL AND authentik_username IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM web_invite_identities WHERE subject = authentik_sub)
+      GROUP BY authentik_sub
+      ORDER BY username COLLATE NOCASE
+    `).all();
+  }
+
+  listPendingWebInvites(now) {
+    return this.db.prepare(`
+      SELECT id, jellyfin_username, authentik_username, expires_at FROM web_invites
+      WHERE expires_at > ? AND redeemed_at IS NULL AND revoked_at IS NULL
+      ORDER BY expires_at DESC
+    `).all(now);
+  }
+
+  createWebInvite({ id, tokenHash, user, subject, username, expiresAt }, now) {
+    this.db.prepare('DELETE FROM web_invites WHERE expires_at <= ?').run(now);
+    this.db.prepare(`
+      INSERT INTO web_invites
+        (id, token_hash, jellyfin_user_id, jellyfin_username, authentik_subject, authentik_username, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, tokenHash, user.Id, user.Name, subject, username, expiresAt);
+  }
+
+  findWebInvite(tokenHash, subject, now) {
+    return this.db.prepare(`
+      SELECT id, jellyfin_username FROM web_invites
+      WHERE token_hash = ? AND authentik_subject = ? AND expires_at > ?
+        AND redeemed_at IS NULL AND revoked_at IS NULL
+    `).get(tokenHash, subject, now);
+  }
+
+  reserveWebInvite(tokenHash, subject, now, claimId, claimUntil) {
+    return this.db.prepare(`
+      UPDATE web_invites SET claim_id = ?, claim_until = ?
+      WHERE token_hash = ? AND authentik_subject = ? AND expires_at > ?
+        AND redeemed_at IS NULL AND revoked_at IS NULL AND (claim_until IS NULL OR claim_until <= ?)
+      RETURNING id, jellyfin_user_id
+    `).get(claimId, claimUntil, tokenHash, subject, now, now);
+  }
+
+  finishWebInvite(id, claimId, now) {
+    return this.db.prepare(`
+      UPDATE web_invites SET redeemed_at = ?, claim_id = NULL, claim_until = NULL
+      WHERE id = ? AND claim_id = ? AND expires_at > ? AND claim_until > ? AND revoked_at IS NULL
+    `).run(now, id, claimId, now, now).changes === 1;
+  }
+
+  releaseWebInvite(id, claimId) {
+    this.db.prepare('UPDATE web_invites SET claim_id = NULL, claim_until = NULL WHERE id = ? AND claim_id = ?')
+      .run(id, claimId);
+  }
+
+  revokeWebInvite(id, now) {
+    return this.db.prepare(`
+      UPDATE web_invites SET revoked_at = ?
+      WHERE id = ? AND expires_at > ? AND redeemed_at IS NULL AND revoked_at IS NULL
+    `).run(now, id, now).changes === 1;
   }
 
   getSetting(key) {
