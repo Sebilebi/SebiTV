@@ -457,12 +457,35 @@
     return el;
   }
 
+  function syncNavScrollHints() {
+    const shell = document.getElementById('sebitv-nav-shell');
+    const nav = document.getElementById('sebitv-nav-tabs');
+    if (!shell || !nav) return;
+    const maxScroll = Math.max(0, (nav.scrollWidth || 0) - (nav.clientWidth || 0));
+    shell.classList.toggle('can-scroll-left', (nav.scrollLeft || 0) > 4);
+    shell.classList.toggle('can-scroll-right', maxScroll - (nav.scrollLeft || 0) > 4);
+  }
+
   function updateActiveNavTab(viewName) {
+    let activeBtn = null;
     document.querySelectorAll('.sebitv-nav-tab[data-nav]').forEach((btn) => {
       const target = btn.getAttribute('data-nav');
       const isAct = target === viewName || (viewName === 'detail' && target === 'discover') || (viewName === 'search' && target === 'discover');
       btn.classList.toggle('active', isAct);
+      if (isAct) activeBtn = btn;
     });
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      try {
+        activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+      } catch {
+        activeBtn.scrollIntoView(false);
+      }
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(syncNavScrollHints);
+    } else {
+      syncNavScrollHints();
+    }
   }
 
   function closeOverlay() {
@@ -540,6 +563,8 @@
       state.storageUi.report = null;
       if (['storage', 'logs', 'settings', 'invitations'].includes(state.currentView)) {
         renderDiscoverInModal();
+      } else {
+        syncNavScrollHints();
       }
     }
   }
@@ -558,45 +583,47 @@
     overlay.innerHTML = `
       <div class="sebitv-modal">
         <div class="sebitv-modal-header">
-          <div class="sebitv-nav-tabs">
-            <span class="sebitv-brand-pill">${ico('sebitv')}<span>SebiTV</span></span>
-            <button class="sebitv-nav-tab" id="sebitv-nav-home" data-nav="discover">
-              ${ico('explore', 'sm')}<span>Catálogo</span>
-            </button>
-            <button class="sebitv-nav-tab" id="sebitv-nav-dl" data-nav="downloads">
-              ${ico('download', 'sm')}<span>Descargas</span>
-              <span id="sebitv-modal-dl-count" data-sebi-dl-badge="1" class="sebitv-badge-count" style="display:${
-                state.activeDownloadsCount > 0 ? 'inline-flex' : 'none'
-              }">${state.activeDownloadsCount}</span>
-            </button>
-            <button class="sebitv-nav-tab" id="sebitv-nav-prefs" data-nav="preferences">
-              ${ico('tune', 'sm')}<span>Preferencias</span>
-            </button>
-            <button class="sebitv-nav-tab" id="sebitv-nav-pair" data-nav="pair">
-              ${ico('devices', 'sm')}<span>Vincular App</span>
-            </button>
-            ${
-              state.isJellyfinAdmin === true
-                ? `
-            <button class="sebitv-nav-tab" id="sebitv-nav-storage" data-nav="storage" title="Almacenamiento por usuario">
-              ${ico('storage', 'sm')}<span>Almacenamiento</span>
-            </button>
-            <button class="sebitv-nav-tab" id="sebitv-nav-logs" data-nav="logs">
-              ${ico('logs', 'sm')}<span>Logs</span>
-            </button>
-            <button class="sebitv-nav-tab" id="sebitv-nav-cfg" data-nav="settings" title="Ajustes">
-              ${ico('settings', 'sm')}<span>Ajustes</span>
-            </button>
-            `
-                : ''
-            }
+          <span class="sebitv-brand-pill">${ico('sebitv')}<span>SebiTV</span></span>
+          <div class="sebitv-nav-shell" id="sebitv-nav-shell">
+            <div class="sebitv-nav-tabs" id="sebitv-nav-tabs">
+              <button class="sebitv-nav-tab" id="sebitv-nav-home" data-nav="discover">
+                ${ico('explore', 'sm')}<span>Catálogo</span>
+              </button>
+              <button class="sebitv-nav-tab" id="sebitv-nav-dl" data-nav="downloads">
+                ${ico('download', 'sm')}<span>Descargas</span>
+                <span id="sebitv-modal-dl-count" data-sebi-dl-badge="1" class="sebitv-badge-count" style="display:${
+                  state.activeDownloadsCount > 0 ? 'inline-flex' : 'none'
+                }">${state.activeDownloadsCount}</span>
+              </button>
+              <button class="sebitv-nav-tab" id="sebitv-nav-prefs" data-nav="preferences">
+                ${ico('tune', 'sm')}<span>Preferencias</span>
+              </button>
+              <button class="sebitv-nav-tab" id="sebitv-nav-pair" data-nav="pair">
+                ${ico('devices', 'sm')}<span>Vincular App</span>
+              </button>
+              ${
+                state.isJellyfinAdmin === true
+                  ? `
+              <button class="sebitv-nav-tab" id="sebitv-nav-storage" data-nav="storage" title="Almacenamiento por usuario">
+                ${ico('storage', 'sm')}<span>Almacenamiento</span>
+              </button>
+              <button class="sebitv-nav-tab" id="sebitv-nav-logs" data-nav="logs">
+                ${ico('logs', 'sm')}<span>Logs</span>
+              </button>
+              <button class="sebitv-nav-tab" id="sebitv-nav-cfg" data-nav="settings" title="Ajustes">
+                ${ico('settings', 'sm')}<span>Ajustes</span>
+              </button>
+              `
+                  : ''
+              }
+            </div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;flex:1;justify-content:flex-end;min-width:220px;">
+          <div class="sebitv-header-tools">
             <div class="sebitv-search-wrap">
               <span class="sebitv-search-ico">${ico('search', 'sm')}</span>
               <input type="search" class="sebitv-search-input" id="sebitv-global-search" placeholder="Buscar película, serie o anime...">
             </div>
-            <button class="sebitv-close-icon-btn" id="sebitv-close-modal" title="Cerrar">${ico('close', 'lg')}</button>
+            <button class="sebitv-close-icon-btn" id="sebitv-close-modal" title="Cerrar" aria-label="Cerrar">${ico('close', 'lg')}</button>
           </div>
         </div>
         <div class="sebitv-modal-content" id="sebitv-modal-body">
@@ -604,6 +631,16 @@
         </div>
       </div>
     `;
+
+    const navTabsEl = document.getElementById('sebitv-nav-tabs');
+    if (navTabsEl) {
+      navTabsEl.addEventListener('scroll', syncNavScrollHints, { passive: true });
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(syncNavScrollHints);
+      } else {
+        syncNavScrollHints();
+      }
+    }
 
     document.getElementById('sebitv-close-modal').onclick = closeOverlay;
     document.getElementById('sebitv-nav-home').onclick = () => renderDiscoverInModal();
@@ -1208,7 +1245,7 @@
             <div class="sebitv-rule-pills">
               ${renderRulePillsHtml(item.languageRule || '')}
             </div>
-            <h2 style="margin:0 0 6px;font-size:1.65rem;font-weight:600;">${esc(item.title)} ${item.year ? `<span style="font-weight:400;color:var(--sebi-muted);">(${item.year})</span>` : ''}</h2>
+            <h2 class="sebitv-hero-title">${esc(item.title)} ${item.year ? `<span style="font-weight:400;color:var(--sebi-muted);">(${item.year})</span>` : ''}</h2>
             <p style="color:var(--sebi-muted);font-size:13px;line-height:1.55;max-width:720px;margin:0;">
               ${esc(item.overview || 'Sin sinopsis en español.')}
             </p>
@@ -2939,14 +2976,14 @@
           <form id="sebitv-invite-form">
             <div class="sebitv-form-group">
               <label for="sebitv-invite-user">Cuenta de Jellyfin</label>
-              <select id="sebitv-invite-user" required>
+              <select class="sebitv-select" id="sebitv-invite-user" required>
                 <option value="">Selecciona la cuenta</option>
                 ${users.map((user) => `<option value="${esc(user.id)}">${esc(user.name)}</option>`).join('')}
               </select>
             </div>
             <div class="sebitv-form-group">
               <label for="sebitv-invite-identity">Identidad de authentik</label>
-              <select id="sebitv-invite-identity" required>
+              <select class="sebitv-select" id="sebitv-invite-identity" required>
                 <option value="">Selecciona la identidad</option>
                 ${identities.map(({ subject, username }) => `<option value="${esc(subject)}">${esc(username)}</option>`).join('')}
                 <option value="__manual__">Introducir identificador OIDC</option>
@@ -3105,11 +3142,11 @@
           }">
         </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;">
-          <div class="sebitv-form-group" style="flex:1;min-width:160px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 160px);">
             <label>Capítulos a conservar hacia atrás (N - X)</label>
             <input type="number" min="0" max="10" id="sebitv-cfg-behind" value="${settings.windowBehind}">
           </div>
-          <div class="sebitv-form-group" style="flex:1;min-width:160px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 160px);">
             <label>Capítulos a pre-descargar por delante (N + X)</label>
             <input type="number" min="0" max="10" id="sebitv-cfg-ahead" value="${settings.windowAhead}">
           </div>
@@ -3121,11 +3158,11 @@
           Por defecto cualquier dominio externo recibe <code>HTTP 404</code> vacío. Al rellenar tu proveedor OIDC de Authentik, solo los navegadores invitados con permiso entrarán al servidor.
         </p>
         <div style="display:flex;gap:12px;flex-wrap:wrap;">
-          <div class="sebitv-form-group" style="flex:1;min-width:220px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 220px);">
             <label>Authentik Client ID</label>
             <input type="text" id="sebitv-cfg-ak-id" value="${esc(settings.authentikClientId || '')}" placeholder="Client ID del proveedor OIDC en Authentik">
           </div>
-          <div class="sebitv-form-group" style="flex:1;min-width:220px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 220px);">
             <label>Authentik Client Secret (Opcional en proveedor Público)</label>
             <input type="password" id="sebitv-cfg-ak-secret" placeholder="${
               settings.authentikSecretConfigured ? 'Guardado — escribe para reemplazar' : 'Client Secret (si el proveedor es Confidential)'
@@ -3133,21 +3170,21 @@
           </div>
         </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;">
-          <div class="sebitv-form-group" style="flex:1;min-width:240px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 240px);">
             <label>URL Pública Authorize (Navegador)</label>
             <input type="text" id="sebitv-cfg-ak-auth" value="${esc(settings.authentikAuthorizeUrl || '')}" placeholder="https://auth.tudominio.com/application/o/authorize/">
           </div>
-          <div class="sebitv-form-group" style="flex:1;min-width:200px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 200px);">
             <label>URL Interna Authentik (LAN)</label>
             <input type="text" id="sebitv-cfg-ak-int" value="${esc(settings.authentikInternalUrl || '')}" placeholder="http://192.168.1.218:9000">
           </div>
-          <div class="sebitv-form-group" style="flex:1;min-width:160px;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 160px);">
             <label>Grupo/Rol Requerido (Opcional)</label>
             <input type="text" id="sebitv-cfg-ak-grp" value="${esc(settings.authentikRequiredGroup || '')}" placeholder="Ej: sebitv">
           </div>
         </div>
 
-        <div style="display:flex;align-items:center;gap:12px;">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
           <button class="sebitv-pill-btn" id="sebitv-cfg-save">${ico('check', 'sm')}<span>Guardar Ajustes</span></button>
           <span id="sebitv-cfg-msg" style="font-size:13px;color:var(--sebi-green);"></span>
         </div>
@@ -3160,11 +3197,11 @@
           )}</code> y conecta Jellyfin usando estos datos:
         </p>
         <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
-          <div class="sebitv-form-group" style="flex:1;min-width:200px;margin-bottom:0;">
+          <div class="sebitv-form-group" style="flex:1;min-width:min(100%, 200px);margin-bottom:0;">
             <label>Server URL (Red interna Docker)</label>
             <input type="text" readonly value="${esc(settings.tracearrJellyfinUrl || 'http://jellyfin:8096')}" onclick="this.select()">
           </div>
-          <div class="sebitv-form-group" style="flex:1.4;min-width:240px;margin-bottom:0;">
+          <div class="sebitv-form-group" style="flex:1.4;min-width:min(100%, 240px);margin-bottom:0;">
             <label>API Key de Jellyfin para Tracearr (Autogenerada)</label>
             <input type="text" readonly value="${esc(settings.tracearrApiKey || 'Inicia sesión como Admin para generarla')}" onclick="this.select()">
           </div>
@@ -4410,6 +4447,7 @@
   });
 
   window.addEventListener('popstate', syncHudVisibility);
+  window.addEventListener('resize', syncNavScrollHints);
   document.addEventListener('fullscreenchange', syncHudVisibility);
   document.addEventListener('webkitfullscreenchange', syncHudVisibility);
   document.addEventListener('play', syncHudVisibility, true);

@@ -5578,3 +5578,93 @@ test('v1.8.16: cualquier película, serie o capítulo ya descargado por otro usu
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.8.35: barra de navegación móvil con scroll horizontal, indicadores de desbordamiento y foco en pestaña activa', () => {
+  const uiJs = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.js', import.meta.url), 'utf8');
+  const uiCss = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.css', import.meta.url), 'utf8');
+
+  assert.match(uiCss, /\.sebitv-modal\s*\{[^}]*overflow:\s*clip;/s);
+  assert.match(uiCss, /\.sebitv-nav-tabs\s*\{[^}]*overflow-x:\s*auto;/s);
+  assert.match(uiCss, /\.sebitv-nav-tab\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
+  assert.match(uiCss, /grid-template-areas:\s*'brand tools'\s*'nav nav';/s);
+  assert.match(uiCss, /\.sebitv-pref-grid\s*\{[^}]*minmax\(min\(100%,\s*310px\),\s*1fr\)/s);
+
+  const shellClasses = new Set();
+  const shell = {
+    classList: {
+      toggle(cls, force) {
+        if (force) shellClasses.add(cls);
+        else shellClasses.delete(cls);
+      },
+    },
+  };
+  const nav = { scrollWidth: 740, clientWidth: 370, scrollLeft: 0 };
+  const scrolled = [];
+  const makeTab = (navName) => {
+    const classes = new Set();
+    return {
+      getAttribute: (attr) => (attr === 'data-nav' ? navName : null),
+      classList: {
+        toggle: (cls, force) => (force ? classes.add(cls) : classes.delete(cls)),
+        contains: (cls) => classes.has(cls),
+      },
+      scrollIntoView: (opts) => scrolled.push({ navName, opts }),
+    };
+  };
+  const tabs = ['discover', 'downloads', 'preferences', 'pair', 'storage', 'logs', 'settings'].map(makeTab);
+  const window = { location: { hash: '#/home' }, addEventListener() {} };
+
+  runInNewContext(
+    uiJs.replace(/\}\)\(\);\s*$/, 'window.__test = { syncNavScrollHints, updateActiveNavTab }; })();'),
+    {
+      window,
+      document: {
+        readyState: 'loading',
+        addEventListener() {},
+        getElementById: (id) => (id === 'sebitv-nav-shell' ? shell : id === 'sebitv-nav-tabs' ? nav : null),
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel === '.sebitv-nav-tab[data-nav]' ? tabs : []),
+      },
+      CSS: { supports: () => false },
+      ResizeObserver: class {},
+      MutationObserver: class {},
+      XMLHttpRequest: class {},
+      localStorage: { getItem: () => null },
+      setInterval() {},
+      clearInterval() {},
+      setTimeout() {},
+    }
+  );
+
+  // Al inicio (izquierda): solo indica desplazamiento a la derecha
+  window.__test.syncNavScrollHints();
+  assert.equal(shellClasses.has('can-scroll-left'), false);
+  assert.equal(shellClasses.has('can-scroll-right'), true);
+
+  // En mitad de la barra: indica ambos lados
+  nav.scrollLeft = 180;
+  window.__test.syncNavScrollHints();
+  assert.equal(shellClasses.has('can-scroll-left'), true);
+  assert.equal(shellClasses.has('can-scroll-right'), true);
+
+  // Al final derecho: solo indica desplazamiento a la izquierda
+  nav.scrollLeft = 370;
+  window.__test.syncNavScrollHints();
+  assert.equal(shellClasses.has('can-scroll-left'), true);
+  assert.equal(shellClasses.has('can-scroll-right'), false);
+
+  // En escritorio ancho (cabe todo): sin indicadores
+  nav.clientWidth = 800;
+  nav.scrollLeft = 0;
+  window.__test.syncNavScrollHints();
+  assert.equal(shellClasses.has('can-scroll-left'), false);
+  assert.equal(shellClasses.has('can-scroll-right'), false);
+
+  // Seleccionar pestaña lejana la marca activa y la centra/desplaza a vista
+  window.__test.updateActiveNavTab('settings');
+  assert.equal(tabs[6].classList.contains('active'), true);
+  assert.equal(tabs[0].classList.contains('active'), false);
+  assert.equal(scrolled.length, 1);
+  assert.equal(scrolled[0].navName, 'settings');
+  assert.equal(scrolled[0].opts.inline, 'nearest');
+});
