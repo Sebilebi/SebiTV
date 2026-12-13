@@ -476,7 +476,7 @@
   }
 
   function syncDashboardInviteButton() {
-    const toolbar = document.querySelector('.dashboard-appBar .MuiToolbar-root');
+    const toolbar = document.querySelector('.dashboard-appBar');
     const button = document.getElementById('sebitv-dashboard-invitations');
     if (state.isJellyfinAdmin !== true || !toolbar) {
       button?.remove();
