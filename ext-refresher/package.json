@@ -1,0 +1,13 @@
+{
+  "name": "sebitv-ext-cookie-refresher",
+  "version": "1.0.0",
+  "description": "Renueva la cookie cf_clearance de ext.to (Cloudflare Turnstile) y la empuja a SebiTV",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node refresher.mjs"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}

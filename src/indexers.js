@@ -228,8 +228,12 @@ export function parseExtSearchHtml(html = '', baseUrl = 'https://ext.to') {
   while ((rowMatch = rowRegex.exec(tbodyMatch[1])) !== null) {
     const rowHtml = rowMatch[1];
 
+    // ext.to rediseÃ±Ã³ su HTML (dic 2026): ahora el <a> lleva href ANTES de class.
+    // Se aceptan ambas variantes para no romper si vuelve atrÃ¡s.
     const titleMatch = rowHtml.match(
       /<a[^>]*class="[^"]*torrent-title-link[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i
+    ) || rowHtml.match(
+      /<a[^>]*href="([^"]+)"[^>]*class="[^"]*torrent-title-link[^"]*"[^>]*>([\s\S]*?)<\/a>/i
     );
     if (!titleMatch) continue;
 
@@ -247,7 +251,9 @@ export function parseExtSearchHtml(html = '', baseUrl = 'https://ext.to') {
     const tdRegex = /<td[^>]*hide-on-mob[^>]*>([\s\S]*?)<\/td>/gi;
     let tdMatch;
     while ((tdMatch = tdRegex.exec(rowHtml)) !== null) {
-      cells.push(decodeHtmlEntities(tdMatch[1].replace(/<[^>]+>/g, '').trim()));
+      // El HTML nuevo (dic 2026) incluye etiquetas visibles ("Size", "Files"...) dentro de la celda
+      const raw = decodeHtmlEntities(tdMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      cells.push(raw.replace(/^(Size|Files|Age|Seeds?|Leechs?)\s*/i, '').trim());
     }
 
     const sizeStr = cells[0] || '';
@@ -412,10 +418,13 @@ export class IndexerHub {
       });
 
       const body = await res.text();
+      // Ojo: la pÃ¡gina REAL de resultados tambiÃ©n contiene referencias a challenge-platform
+      // (widgets Turnstile embebidos), por eso se exige que NO haya torrent-title-link.
+      const hasRealResults = /torrent-title-link/.test(body);
       if (
         res.status === 403 ||
         res.headers.get('cf-mitigated') === 'challenge' ||
-        /Just a moment\.\.\.|challenge-platform|cf-turnstile/i.test(body)
+        (!hasRealResults && /Just a moment\.\.\.|Un momento|challenge-platform|cf-turnstile/i.test(body))
       ) {
         const wasAlreadyCoolingDown =
           this.extChallengeUntil > Date.now() && curCookie === this.extChallengeCookieSnap;
@@ -461,14 +470,49 @@ export class IndexerHub {
     if (!candidate.extId) throw new Error('El candidato de ext.to no tiene data-id para resolver magnet.');
 
     const cfg = this.getConfig();
-    const res = await fetch(`${cfg.extBaseUrl}/ajax/getTorrentMagnet.php`, {
+    const referer = candidate.detailUrl || `${cfg.extBaseUrl}/browse/`;
+
+    // RediseÃ±o ext.to (dic 2026): el magnet se resuelve con HMAC-SHA256(id|timestamp|token) + csrf-token.
+    // - PÃ¡gina de DETALLE: window.pageToken -> POST /ajax/getTorrentMagnet.php
+    // - PÃ¡gina de BÃšSQUEDA: searchPageToken -> POST /ajax/getSearchMagnet.php
+    const pageRes = await fetch(referer, { headers: this.#extHeaders(), signal: AbortSignal.timeout(15000) });
+    if (!pageRes.ok) throw new Error(`No se pudo cargar la pÃ¡gina de ext.to para resolver magnet (HTTP ${pageRes.status})`);
+    const pageHtml = await pageRes.text();
+
+    if (/Just a moment|Un momento/.test(pageHtml)) {
+      throw new Error('ext.to volviÃ³ a pedir verificaciÃ³n Cloudflare al resolver el magnet (cookie expirada).');
+    }
+
+    const detailToken = pageHtml.match(/window\.pageToken\s*=\s*'([^']+)'/)?.[1] || '';
+    const searchToken = pageHtml.match(/searchPageToken\s*=\s*['"]([^'"]+)['"]/)?.[1] || '';
+    const csrfToken = pageHtml.match(/name="csrf-token"\s+content="([^"]+)"/)?.[1] || '';
+
+    let endpoint;
+    let token;
+    if (detailToken) {
+      endpoint = `${cfg.extBaseUrl}/ajax/getTorrentMagnet.php`;
+      token = detailToken;
+    } else if (searchToken) {
+      endpoint = `${cfg.extBaseUrl}/ajax/getSearchMagnet.php`;
+      token = searchToken;
+    } else {
+      throw new Error('ext.to no expuso ningÃºn pageToken (estructura HTML cambiada de nuevo).');
+    }
+
+    const timestamp = Math.floor(Date.now() / 1000);
+    const hmac = crypto.createHash('sha256').update(`${candidate.extId}|${timestamp}|${token}`).digest('hex');
+
+    const form = { torrent_id: String(candidate.extId), timestamp: String(timestamp), hmac, sessid: csrfToken };
+    if (endpoint.endsWith('getTorrentMagnet.php')) form.download_type = 'magnet';
+    else Object.assign(form, { hash: '', name: '' });
+
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: this.#extHeaders({
         'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'X-Requested-With': 'XMLHttpRequest',
-        Referer: candidate.detailUrl || `${cfg.extBaseUrl}/browse/`,
+        Referer: referer,
       }),
-      body: new URLSearchParams({ id: String(candidate.extId) }).toString(),
+      body: new URLSearchParams(form).toString(),
       signal: AbortSignal.timeout(12000),
     });
 
@@ -476,11 +520,12 @@ export class IndexerHub {
       throw new Error(`No se pudo obtener magnet de ext.to (HTTP ${res.status})`);
     }
     const data = await res.json();
-    if (!data?.magnet) {
-      throw new Error('ext.to no devolvió un enlace magnet válido (posible sesión expirada).');
+    const magnet = data?.url || data?.magnet || (data?.hash ? `magnet:?xt=urn:btih:${data.hash}` : null);
+    if (!magnet) {
+      throw new Error(`ext.to no devolviÃ³ un enlace magnet vÃ¡lido (${data?.error || 'respuesta inesperada'}).`);
     }
-    candidate.magnet = data.magnet;
-    candidate.infoHash = extractInfoHashFromMagnet(data.magnet);
+    candidate.magnet = magnet;
+    candidate.infoHash = extractInfoHashFromMagnet(magnet);
     return candidate.magnet;
   }
 

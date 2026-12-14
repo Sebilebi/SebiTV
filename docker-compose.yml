@@ -159,6 +159,24 @@ services:
       start_period: 60s
       retries: 3
 
+  # Refresco automÃ¡tico de cookies Cloudflare (cf_clearance + PHPSESSID) para ext.to.
+  # Chromium headless resuelve el Turnstile interactivo y empuja la cookie a SebiTV
+  # vÃ­a POST /api/settings cada REFRESH_MINUTES minutos. Misma red Docker = sin puertos expuestos.
+  ext-cookie-refresher:
+    build:
+      context: .
+      dockerfile: ext-refresher/Dockerfile
+    image: sebitv-ext-refresher:1.0.0
+    container_name: ext-cookie-refresher
+    restart: unless-stopped
+    depends_on:
+      sebitv-init:
+        condition: service_completed_successfully
+    environment:
+      - TZ=${TZ:-Europe/Madrid}
+      - SEBITV_URL=http://sebitv:8099/api/settings
+      - EXT_BASE_URL=${EXT_BASE_URL:-https://ext.to}
+      - REFRESH_MINUTES=${REFRESH_MINUTES:-12}
 volumes:
   tracearr_postgres:
   tracearr_redis:
