@@ -1319,7 +1319,7 @@ test('v1.5.0: Anime multitemporada (S01 vs Final Season/Vigilantes/4th Season), 
   });
   assert.equal(duneLupaAll.length, 2);
 
-  // 13. v1.6.2: The Last of Us S01E05 bloquea releases ingleses "🇬🇧 / 🇪🇸" de 2 banderas sin Dual/Multi/Spa (Kitsune "with ASL" y MIRCrew "Ita Eng Spa ... SubS") y elige MejorTorrent Castellano
+  // 13. v1.6.2 + v1.8.39: The Last of Us S01E05 bloquea releases ingleses "🇬🇧 / 🇪🇸" de 2 banderas sin Dual/Multi/Spa (Kitsune "with ASL"), elige MejorTorrent Castellano (26 seeds) #1 y conserva MIRCrew "Ita Eng Spa ... SubS" (2 seeds) como respaldo europeo Multi-Audio válido
   const tlouPool = [
     {
       source: 'imdb:TorrentGalaxy',
@@ -1353,8 +1353,9 @@ test('v1.5.0: Anime multitemporada (S01 vs Final Season/Vigilantes/4th Season), 
     seasonNumber: 1,
     episodeNumber: 5,
   });
-  assert.equal(tlouRanked.length, 1);
+  assert.equal(tlouRanked.length, 2);
   assert.match(tlouRanked[0].source, /MejorTorrent/);
+  assert.equal(tlouRanked.some((c) => /with ASL/i.test(c.title)), false);
 
   // 14. v1.6.4 (Hallazgos Haikyuu!! / Mob Psycho):
   //     a) Descarta grupos franceses .MULTi. (KAF / Tsundere-Raws / AMB3R) y evita confundir "To the Top 2nd Season" (S4P2) con S2;
@@ -5730,4 +5731,133 @@ test('v1.8.35: barra de navegación móvil con scroll horizontal, indicadores de
   assert.equal(scrolled.length, 1);
   assert.equal(scrolled[0].navName, 'settings');
   assert.equal(scrolled[0].opts.inline, 'nearest');
+});
+
+test('v1.8.39 (Reporte #2 Loki T2): Multi-Audio europeo MIRCrew/SGF en 1080p/4K reconocido como Castellano sin falsos positivos', () => {
+  // 1. Pack 1080p MIRCrew (Ita Eng Spa h265 10bit SubS) servido por Peerflix con 3 banderas (🇪🇸 🇬🇧 🇮🇹) debe etiquetarse como Castellano + Multi-Audio
+  const mircrew1080 = inspectReleaseLanguages(
+    'Peerflix 1080p — Loki S02e01-06 (1080p Ita Eng Spa h265 10bit SubS) byMe7alh | Loki.S02e02.Ita.Eng.Spa.1080p.h265.10bit.SubS-Me7alh.mkv | 🇪🇸 🇬🇧 🇮🇹 |   👤 14 💾 1.01 GB 🌐 Peerflix'
+  );
+  assert.equal(mircrew1080.hasEuropeanMultiAudio, true);
+  assert.equal(mircrew1080.hasExplicitCastellano, true);
+  assert.equal(mircrew1080.hasExplicitLatino, false);
+  assert.equal(mircrew1080.resolution, '1080p');
+  assert.ok(mircrew1080.badges.includes('🇪🇸 Castellano'));
+  assert.ok(mircrew1080.badges.includes('🌐 Multi-Audio'));
+
+  // 2. Pack 4K DV | HDR europeo SGF con "Multi Subs" en Torrentio (el "|" de "DV | HDR" no debe truncar filenamePart)
+  const sgfDvHdr = inspectReleaseLanguages(
+    'Torrentio 4k DV | HDR — Fallout.S01.Eng.Fre.Ger.Ita.Por.Spa.2160p.WEBMux.DV.HDR.HEVC.Atmos-SGF | Fallout.S01E02.Eng.Fre.Ger.Ita.Por.Spa.2160p.WEBMux.DV.HDR.HEVC.Atmos-SGF.mkv | 👤 12 💾 5.8 GB ⚙️ TorrentGalaxy | Multi Subs / 🇬🇧 / 🇫🇷 / 🇩🇪 / 🇮🇹 / 🇵🇹 / 🇪🇸'
+  );
+  assert.equal(sgfDvHdr.hasEuropeanMultiAudio, true);
+  assert.equal(sgfDvHdr.hasExplicitCastellano, true);
+  assert.equal(sgfDvHdr.resolution, '4K');
+
+  const sgfPeerflixBoth = inspectReleaseLanguages(
+    'Peerflix 1080p — Star.Wars.Andor.S01.Eng.Fre.Ger.Ita.Por.Spa.1080p.WEBMux.AVC.Atmos-SGF | Star.Wars.Andor.S01E03.Eng.Fre.Ger.Ita.Por.Spa.1080p.WEBMux.AVC.Atmos-SGF.mkv | 🇪🇸 🇲🇽 🇬🇧 🇫🇷 🇩🇪 🇮🇹 🇵🇹 |   👤 6 💾 2.8 GB 🌐 Peerflix'
+  );
+  assert.equal(sgfPeerflixBoth.hasEuropeanMultiAudio, true);
+  assert.equal(sgfPeerflixBoth.hasExplicitCastellano, true);
+  assert.equal(sgfPeerflixBoth.hasExplicitLatino, true);
+
+  // 3. Guardas anti falsos positivos: títulos españoles con "Por", subtítulos explícitos "Sub Ita Eng Spa", "SpaSub", Región A "Eng.Fre.Spa" y anime Erai-raws
+  const porTitleSubs = inspectReleaseLanguages(
+    'Torrentio 1080p — Por.trece.razones.S01E01.1080p.WEB-DL.Spa.Subs | 👤 20 💾 1.4 GB ⚙️ 1337x | 🇬🇧 / 🇪🇸'
+  );
+  assert.equal(porTitleSubs.hasEuropeanMultiAudio, false);
+  assert.equal(porTitleSubs.hasExplicitCastellano, false);
+
+  const subPrefixLangs = inspectReleaseLanguages(
+    'Torrentio 1080p — Movie.2024.1080p.WEB-DL.Sub.Ita.Eng.Spa.mkv | 👤 20 💾 1.4 GB ⚙️ 1337x | 🇬🇧 / 🇮🇹 / 🇪🇸'
+  );
+  assert.equal(subPrefixLangs.hasEuropeanMultiAudio, false);
+  assert.equal(subPrefixLangs.hasExplicitCastellano, false);
+
+  const regionAFreSpa = inspectReleaseLanguages(
+    'Torrentio 1080p — Movie.2024.1080p.BluRay.Eng.Fre.Spa.x265-QxR | 👤 25 💾 2.1 GB ⚙️ 1337x | 🇬🇧 / 🇫🇷 / 🇪🇸'
+  );
+  assert.equal(regionAFreSpa.hasEuropeanMultiAudio, false);
+  assert.equal(regionAFreSpa.hasExplicitCastellano, false);
+  assert.equal(regionAFreSpa.hasExplicitLatino, true);
+
+  const eraiMultiSub = inspectReleaseLanguages(
+    '[Erai-raws] Show - 05 [1080p][Multiple Subtitle] [ENG][ITA][POR-BR][SPA-LA][SPA].mkv'
+  );
+  assert.equal(eraiMultiSub.hasEuropeanMultiAudio, false);
+  assert.equal(eraiMultiSub.hasExplicitCastellano, false);
+
+  // 4. Ranking real de Loki S02E02 con perfil "es-ES · best":
+  //    MIRCrew 1080p (16 semillas vivas) gana a Wolfmax4k 720p (19 semillas) y al Wolfmax4k 1080p muerto (1 semilla sin UDP)
+  const lokiS02E02Pool = [
+    {
+      source: 'peerflix:Peerflix',
+      matchedExactImdbEpisode: true,
+      hintFileIndex: 1,
+      infoHash: '80a0e7e0fe6f9ee2f17600e5305944ad08f68972',
+      title:
+        'Peerflix 1080p — Loki S02e01-06 (1080p Ita Eng Spa h265 10bit SubS) byMe7alh | Loki.S02e02.Ita.Eng.Spa.1080p.h265.10bit.SubS-Me7alh.mkv | 🇪🇸 🇬🇧 🇮🇹 |   👤 14 💾 1.01 GB 🌐 Peerflix',
+      seeders: 16,
+      liveVerifiedSeeds: 16,
+      sizeBytes: 1.01e9,
+    },
+    {
+      source: 'peerflix:Peerflix',
+      matchedExactImdbEpisode: true,
+      hintFileIndex: 0,
+      infoHash: 'b921f1581041fecba2181ca7441cbb1ab5dd9d1c',
+      title:
+        'Peerflix 720p — Loki [HDTV 720p][Cap.202](wolfmax4k.com) | Loki [HDTV 720p][Cap.202](wolfmax4k.com).mkv | 🇪🇸 |   👤 19 💾 1.12 GB 🌐 Peerflix',
+      seeders: 19,
+      liveVerifiedSeeds: 15,
+      sizeBytes: 1.12e9,
+    },
+    {
+      source: 'peerflix:Peerflix',
+      matchedExactImdbEpisode: true,
+      hintFileIndex: 0,
+      infoHash: '79c99a27987b94d3467bc8413945027961c7b529',
+      title:
+        'Peerflix 1080p — Loki [HDTV 1080p][Cap.202](wolfmax4k.com) | Loki [HDTV 1080p][Cap.202](wolfmax4k.com).mkv | 🇪🇸 |   👤 1 💾 2.82 GB 🌐 Peerflix',
+      seeders: 1,
+      liveVerifiedSeeds: 0,
+      sizeBytes: 2.82e9,
+    },
+  ];
+  const lokiAuto = scoreAndFilterCandidates(lokiS02E02Pool, {
+    isAnime: false,
+    mediaType: 'tv',
+    acceptedTitles: ['Loki', "Marvel Studios' Loki"],
+    seasonNumber: 2,
+    episodeNumber: 2,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', subPrimary: 'off', videoQuality: 'best' } },
+  });
+  assert.equal(lokiAuto.length, 3);
+  assert.equal(lokiAuto[0].infoHash, '80a0e7e0fe6f9ee2f17600e5305944ad08f68972');
+  assert.equal(lokiAuto[0].resolution, '1080p');
+  assert.equal(lokiAuto[1].infoHash, 'b921f1581041fecba2181ca7441cbb1ab5dd9d1c');
+
+  // 5. Cuando existe una copia nativa española 1080p viva (ej. Loki S02E05 Wolfmax4k 1080p con 23 semillas), sigue ganando a MIRCrew 1080p
+  const lokiS02E05Pool = [
+    lokiS02E02Pool[0],
+    {
+      source: 'peerflix:Peerflix',
+      matchedExactImdbEpisode: true,
+      hintFileIndex: 0,
+      infoHash: '9120c01f41836ac71f15e70872d5c9855c4cc14f',
+      title:
+        'Peerflix 1080p — Loki [HDTV 1080p][Cap.205] | Loki [HDTV 1080p][Cap.205](wolfmax4k.com).mkv | 🇪🇸 |   👤 23 💾 2.26 GB 🌐 Peerflix',
+      seeders: 23,
+      liveVerifiedSeeds: 16,
+      sizeBytes: 2.26e9,
+    },
+  ];
+  const lokiE05Auto = scoreAndFilterCandidates(lokiS02E05Pool, {
+    isAnime: false,
+    mediaType: 'tv',
+    acceptedTitles: ['Loki', "Marvel Studios' Loki"],
+    seasonNumber: 2,
+    episodeNumber: 5,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', subPrimary: 'off', videoQuality: 'best' } },
+  });
+  assert.equal(lokiE05Auto[0].infoHash, '9120c01f41836ac71f15e70872d5c9855c4cc14f');
 });

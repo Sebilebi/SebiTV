@@ -181,14 +181,46 @@ export function inspectReleaseLanguages(rawTitle = '') {
   const hasPtFlag = t.includes('🇵🇹') || t.includes('🇧🇷');
   const hasRuFlag = t.includes('🇷🇺');
 
-  const filenamePart = t.split('|')[0] || t;
+  const strippedTitle = t.replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '');
+  const filenamePart = strippedTitle.split('|')[0] || strippedTitle;
+  const hasBracketedSubLangList =
+    /\[(?:eng|ita|fre|fra|ger|deu|por|spa|spa-la)\]\s*\[(?:eng|ita|fre|fra|ger|deu|por|spa|spa-la)\]/i.test(
+      filenamePart
+    );
+  const hasSubsBeforeLangs =
+    /\b(?:subs?|subtitles?)[\s._:-]+(?:(?:eng|ita|fre|fra|ger|deu|por|spa|esp|lat)[\s._/-]+){1,4}(?:spa|esp)\b/i.test(
+      filenamePart
+    );
+  const euroLangToken =
+    '(?:ita|fre|fra|ger|deu|por|cze|pol|dut|nld|rus|hun|tur|rum|ron|dan|swe|nor|fin|gre|ell|eng|jpn|hin|kor|chi|zho|spa|esp)';
+  const langChainMatches =
+    filenamePart.match(new RegExp(`\\b${euroLangToken}(?:[\\s._/+-]+${euroLangToken}){1,12}\\b`, 'gi')) || [];
+  // En releases europeos Región B (ej. MIRCrew "Ita Eng Spa h265 10bit SubS" o SGF "Eng.Fre.Ger.Ita.Por.Spa"),
+  // la cadena contigua de códigos ISO con un idioma europeo Región B + Spa/Esp identifica pistas de audio reales (Castellano).
+  const hasEuropeanMultiAudio =
+    !hasBracketedSubLangList &&
+    !hasSubsBeforeLangs &&
+    !/\b(erai-raws|subsplease|toonshub|multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|vostfr)\b/i.test(
+      filenamePart
+    ) &&
+    langChainMatches.some(
+      (chain) =>
+        /\b(?:ita|ger|deu|por|cze|pol|dut|nld)\b/i.test(chain) && /\b(?:spa|esp)\b/i.test(chain)
+    ) &&
+    !/\b(?:spa|esp)(?:subs?|[\s._-]*subtitles?)\b/i.test(filenamePart);
+
   const isMultiSubWithoutMultiAudio =
+    !hasEuropeanMultiAudio &&
     /\b(multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|erai-raws|subsplease|toonshub)\b/i.test(t) &&
     !/\b(multi[\s._-]*audio|dual[\s._-]*audio|castellano)\b/i.test(t);
   const isSpaSubTagInFilename =
-    isMultiSubWithoutMultiAudio || /\b(?:spa|esp|spanish)[\s._-]*(?:[a-z0-9]+\s+){0,3}subs?\b/i.test(filenamePart);
+    !hasEuropeanMultiAudio &&
+    (hasSubsBeforeLangs ||
+      isMultiSubWithoutMultiAudio ||
+      /\b(?:spa|esp|spanish)[\s._-]*(?:[a-z0-9]+\s+){0,3}subs?\b/i.test(filenamePart));
   const hasFilenameSpaAudio =
-    !isSpaSubTagInFilename && /\b(multi|dual|\bspa\b|\besp\b|spanish|castellano)\b/i.test(filenamePart);
+    hasEuropeanMultiAudio ||
+    (!isSpaSubTagInFilename && /\b(multi|dual|\bspa\b|\besp\b|spanish|castellano)\b/i.test(filenamePart));
   const isEnglishSceneWebDl =
     /\bwith\s+asl\b|-(?:kitsune|flux|ntb|ethel|successfulcrab|tepes|peculate|edith|fenix|rawr|cakes|ggwp|playweb)\b/i.test(
       t
@@ -251,7 +283,10 @@ export function inspectReleaseLanguages(rawTitle = '') {
       /\.yg(?:\b|⭐|\s|$)/i.test(t));
 
   const hasBothSpaVariants =
-    hasExplicitLatino && (hasExplicitCastellanoKeyword || (/\bspa-la\b/i.test(t) && /\[spa\]/i.test(t)));
+    hasExplicitLatino &&
+    (hasExplicitCastellanoKeyword ||
+      (hasEuropeanMultiAudio && hasEsFlag) ||
+      (/\bspa-la\b/i.test(t) && /\[spa\]/i.test(t)));
 
   const hasExplicitCastellano =
     hasBothSpaVariants ||
@@ -309,8 +344,9 @@ export function inspectReleaseLanguages(rawTitle = '') {
 
   const hasMultiAudio =
     !isFrenchOnlyMulti &&
-    ((/\b(multi[\s._-]*audio|dual[\s._-]*audio|\bdual\b|\bmulti\b)\b/i.test(t) &&
-      !/\b(multisub|multi-subs|multi[\s._-]*sub)\b/i.test(t)) ||
+    (hasEuropeanMultiAudio ||
+      (/\b(multi[\s._-]*audio|dual[\s._-]*audio|\bdual\b|\bmulti\b)\b/i.test(t) &&
+        !/\b(multisub|multi-subs|multi[\s._-]*sub)\b/i.test(t)) ||
       (hasFilenameSpaAudio && flagCount >= 3 && !flagsAreSubtitlesOnly));
 
   const hasDualOrMultiAudioTag = /\b(dual[\s._-]*audio|multi[\s._-]*audio)\b/i.test(t);
@@ -399,6 +435,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
   return {
     hasExplicitCastellano,
     hasVerifiedCastellano,
+    hasEuropeanMultiAudio,
     hasExplicitLatino,
     hasJapaneseAudio,
     hasEnglishAudio,

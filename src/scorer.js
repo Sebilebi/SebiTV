@@ -615,8 +615,8 @@ function qualityPreferenceScore(resolution = 'SD', seeders = 1, prefQuality = '1
 
   const q = String(prefQuality || '1080p').toLowerCase();
   if (q === 'best') {
-    if (resolution === '4K') return seeders <= 1 ? 185 : 310;
-    if (resolution === '1080p') return 175;
+    if (resolution === '4K') return seeders <= 1 ? 185 : 330;
+    if (resolution === '1080p') return seeders <= 1 ? 145 : 225;
     if (resolution === '720p') return 85;
     return 25;
   }
@@ -967,8 +967,9 @@ export function scoreAndFilterCandidates(candidates, context) {
       let matchedAudioCode = null;
       if (matchAudioPreferenceTier(langInfo, profile.audioPrimary, audioMatchCtx)) {
         audioTierScore = 650;
-        if (profile.audioPrimary === 'es-ES' && langInfo.hasVerifiedCastellano) {
-          audioTierScore += 180;
+        if (profile.audioPrimary === 'es-ES') {
+          if (langInfo.hasVerifiedCastellano) audioTierScore += 180;
+          else if (langInfo.hasEuropeanMultiAudio) audioTierScore += 90;
         }
         matchedAudioCode = profile.audioPrimary;
       } else if (matchAudioPreferenceTier(langInfo, profile.audioSecondary, audioMatchCtx)) {

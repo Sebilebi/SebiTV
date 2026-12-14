@@ -38,6 +38,9 @@ function mergeCandidateDuplicate(kept, dup) {
   if (!kept.torrentUrl && dup.torrentUrl) {
     kept.torrentUrl = dup.torrentUrl;
   }
+  if (!Number.isInteger(kept.hintFileIndex) && Number.isInteger(dup.hintFileIndex)) {
+    kept.hintFileIndex = dup.hintFileIndex;
+  }
   if ((dup.seeders || 0) > (kept.seeders || 0)) {
     kept.seeders = dup.seeders;
   }
