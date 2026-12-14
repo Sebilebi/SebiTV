@@ -44,6 +44,7 @@ export function getBaseConfig() {
     authentikInternalUrl: (process.env.AUTHENTIK_INTERNAL_URL || '').trim(),
     authentikRequiredGroup: (process.env.AUTHENTIK_REQUIRED_GROUP || '').trim(),
     authentikReverifySeconds: Math.max(0, Number.parseInt(process.env.AUTHENTIK_REVERIFY_SECONDS || '15', 10)),
+    sebitvInternalToken: process.env.SEBITV_INTERNAL_TOKEN || '',
   };
 }
 
@@ -73,5 +74,6 @@ export function resolveRuntimeConfig(db) {
       overrides.authentikInternalUrl !== undefined ? overrides.authentikInternalUrl : base.authentikInternalUrl,
     authentikRequiredGroup:
       overrides.authentikRequiredGroup !== undefined ? overrides.authentikRequiredGroup : base.authentikRequiredGroup,
+    sebitvInternalToken: overrides.sebitvInternalToken || base.sebitvInternalToken,
   };
 }

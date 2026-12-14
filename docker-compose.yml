@@ -115,6 +115,7 @@ services:
       - PROWLARR_URL=${PROWLARR_URL:-}
       - PROWLARR_API_KEY=${PROWLARR_API_KEY:-}
       - SUBDL_API_KEY=${SUBDL_API_KEY:-}
+      - SEBITV_INTERNAL_TOKEN=${SEBITV_INTERNAL_TOKEN:-}
       - WINDOW_BEHIND=${WINDOW_BEHIND:-1}
       - WINDOW_AHEAD=${WINDOW_AHEAD:-1}
       - MOVIE_RETENTION_HOURS=${MOVIE_RETENTION_HOURS:-48}
@@ -177,6 +178,7 @@ services:
       - SEBITV_URL=http://sebitv:8099/api/settings
       - EXT_BASE_URL=${EXT_BASE_URL:-https://ext.to}
       - REFRESH_MINUTES=${REFRESH_MINUTES:-12}
+      - SEBITV_INTERNAL_TOKEN=${SEBITV_INTERNAL_TOKEN:-}
 volumes:
   tracearr_postgres:
   tracearr_redis:

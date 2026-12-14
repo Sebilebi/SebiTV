@@ -75,7 +75,11 @@ export async function refreshOnce() {
     // Empujar a SebiTV (misma red Docker: http://sebitv:8099)
     const res = await fetch(SEBITV_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        // Token compartido con SebiTV (SEBITV_INTERNAL_TOKEN) para saltarse el gate de admin de Jellyfin
+        ...(process.env.SEBITV_INTERNAL_TOKEN ? { 'X-Sebitv-Internal-Token': process.env.SEBITV_INTERNAL_TOKEN } : {}),
+      },
       body: JSON.stringify({ extCookie: cookieHeader, ...(ua ? { extUserAgent: ua } : {}) }),
     });
     console.log(`Cookies enviadas (${cookies.map((c) => c.name).join(', ')}) -> SebiTV HTTP ${res.status} ${res.ok ? '(cookie instalada OK)' : '(ERROR)'}`);

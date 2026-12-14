@@ -179,6 +179,13 @@ export function createSebiApp() {
   };
 
   const ensureAdminRequest = async (req, res, url, body = null) => {
+    // Bypass interno: contenedores de la propia red Docker (ej. ext-cookie-refresher)
+    // que renuevan cookies en caliente presentando el token compartido SEBITV_INTERNAL_TOKEN.
+    const internalToken = String(req.headers['x-sebitv-internal-token'] || '').trim();
+    const intCfg = getConfig();
+    if (internalToken && intCfg.sebitvInternalToken && internalToken === intCfg.sebitvInternalToken) {
+      return true;
+    }
     const auth = await resolveCallerAuth(req, url, body);
     if (auth.authenticated && auth.isAdmin === true) return true;
     if (!auth.hasToken && !isExternalDomainRequest(req)) {

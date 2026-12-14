@@ -1,8 +1,8 @@
 # Imagen del refresher de cookies Cloudflare para SebiTV.
-# mcr.microsoft.com/playwright:v1.49.0-noble trae Ubuntu 24.04 + Chromium ya instalados,
+# mcr.microsoft.com/playwright:v1.66.0-noble trae Ubuntu 24.04 + Chromium ya instalados,
 # asÃ­ el arranque es instantÃ¡neo (sin "npx playwright install" en cada deploy).
 # xvfb-run da un display virtual para que Turnstile vea un entorno de escritorio real.
-FROM mcr.microsoft.com/playwright:v1.49.0-noble
+FROM mcr.microsoft.com/playwright:v1.66.0-noble
 
 WORKDIR /app
 
