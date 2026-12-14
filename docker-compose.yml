@@ -170,6 +170,12 @@ services:
     image: sebitv-ext-refresher:1.0.0
     container_name: ext-cookie-refresher
     restart: unless-stopped
+    shm_size: 1gb
+    # El entrypoint bash envolvente es OBLIGATORIO: con xvfb-run como PID 1 directo,
+    # node morÃ­a sin dejar rastro (gestiÃ³n de seÃ±ales del init). Con bash -c + wait,
+    # node-MainThread sobrevive y el setInterval renueva la cookie cada REFRESH_MINUTES.
+    entrypoint: ["/bin/bash", "-c"]
+    command: ["xvfb-run -a node refresher.mjs & wait"]
     depends_on:
       sebitv-init:
         condition: service_completed_successfully
