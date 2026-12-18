@@ -2694,3 +2694,357 @@
     padding: 16px;
   }
 }
+
+/* ==========================================================================
+   SebiMejora — Preferencias (Solo PC) + Canvas WebGPU + Panel en Reproductor
+   ========================================================================== */
+.sebitv-sm-card {
+  margin-bottom: 18px;
+}
+
+.sebitv-sm-card.is-unsupported .sebitv-sm-cat-box {
+  opacity: 0.62;
+}
+
+.sebitv-sm-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.sebitv-sm-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: var(--sebi-accent-soft);
+  color: #67d6ff;
+  border: 1px solid rgba(0, 164, 220, 0.35);
+}
+
+.sebitv-sm-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sebi-muted);
+}
+
+.sebitv-sm-status.ok {
+  color: var(--sebi-green);
+}
+
+.sebitv-sm-desc {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--sebi-muted);
+}
+
+.sebitv-sm-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--sebi-radius);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  color: #fcd34d;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.sebitv-sm-notice .sebitv-ico {
+  margin-top: 1px;
+  color: var(--sebi-amber);
+}
+
+.sebitv-sm-cat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+
+.sebitv-sm-cat-box {
+  background: var(--sebi-surface-2);
+  border: 1px solid var(--sebi-border);
+  border-radius: var(--sebi-radius);
+  padding: 12px;
+}
+
+.sebitv-sm-cat-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--sebi-text);
+  margin-bottom: 10px;
+}
+
+.sebitv-sm-cat-title .sebitv-ico {
+  color: var(--sebi-accent);
+}
+
+.sebitv-sm-card select:disabled,
+.sebitv-sm-popover select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Capa WebGPU sobre <video> pero siempre por debajo de subtítulos ASS/libass y controles OSD */
+.sebitv-sebimejora-canvas {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  display: none;
+}
+
+.videoPlayerContainer .libassjs-canvas,
+.videoPlayerContainer .libassjs-canvas-parent,
+.videoPlayerContainer .videoSubtitles {
+  z-index: 3 !important;
+}
+
+.sebitv-sebimejora-cues {
+  position: absolute;
+  pointer-events: none;
+  z-index: 2;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 5% 2%;
+  box-sizing: border-box;
+  text-align: center;
+  gap: 2px;
+}
+
+.sebitv-sebimejora-cues[data-position="top"] {
+  justify-content: flex-start;
+}
+
+.sebitv-sebimejora-cues[data-position="middle"] {
+  justify-content: center;
+}
+
+.sebitv-sebimejora-cue-line {
+  display: inline-block;
+  max-width: 96%;
+  padding: 2px 8px;
+  color: #fff;
+  font-family: "Trebuchet MS", "Liberation Sans", sans-serif;
+  font-size: clamp(16px, 2.8vw, 34px);
+  font-weight: 600;
+  line-height: 1.25;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.92), 0 0 3px rgba(0, 0, 0, 0.98);
+  white-space: pre-wrap;
+}
+
+.sebitv-sebimejora-cues[data-uniform="1"] .sebitv-sebimejora-cue-line {
+  font-family: var(--sebitv-caption-font, "Trebuchet MS", "Liberation Sans", sans-serif);
+  font-size: var(--sebitv-caption-size, clamp(16px, 2.8vw, 34px));
+  color: var(--sebitv-caption-color, #ffffff);
+  font-weight: var(--sebitv-caption-weight, 400);
+  text-shadow: var(--sebitv-caption-shadow, 0 2px 6px rgba(0, 0, 0, 0.95));
+}
+
+/* Botón en la barra OSD del reproductor */
+.sebitv-sm-osd-btn {
+  position: relative;
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+}
+
+.sebitv-sm-osd-btn .sebitv-sm-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: transparent;
+  pointer-events: none;
+}
+
+.sebitv-sm-osd-btn.is-active {
+  color: #67d6ff !important;
+}
+
+.sebitv-sm-osd-btn.is-active .sebitv-sm-dot {
+  background: var(--sebi-accent);
+  box-shadow: 0 0 8px rgba(0, 164, 220, 0.9);
+}
+
+.sebitv-sm-osd-btn.is-warning .sebitv-sm-dot {
+  background: var(--sebi-amber);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.9);
+}
+
+.sebitv-sm-osd-btn.is-unsupported {
+  opacity: 0.48;
+}
+
+/* Panel flotante de SebiMejora dentro del reproductor */
+.sebitv-sm-popover {
+  position: fixed;
+  right: 22px;
+  bottom: 84px;
+  z-index: 100020;
+  width: min(350px, calc(100vw - 24px));
+  background: rgba(20, 20, 24, 0.96);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--sebi-border-strong);
+  border-radius: var(--sebi-radius-lg);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65);
+  padding: 14px;
+  font-family: var(--sebi-font);
+  color: var(--sebi-text);
+  box-sizing: border-box;
+}
+
+.sebitv-sm-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.sebitv-sm-pop-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 14px;
+}
+
+.sebitv-sm-pop-title .sebitv-ico {
+  color: var(--sebi-accent);
+}
+
+.sebitv-sm-cat-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--sebi-text);
+}
+
+.sebitv-sm-pop-close {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--sebi-muted);
+  cursor: pointer;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--sebi-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sebitv-sm-pop-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.sebitv-sm-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+  border-radius: var(--sebi-radius);
+  background: var(--sebi-surface-2);
+  border: 1px solid var(--sebi-border);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sebitv-sm-toggle-row.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sebitv-sm-toggle-row input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--sebi-accent);
+  cursor: inherit;
+}
+
+.sebitv-sm-pop-fields {
+  margin-bottom: 12px;
+}
+
+.sebitv-sm-telemetry {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: var(--sebi-radius);
+  background: rgba(0, 164, 220, 0.08);
+  border: 1px solid rgba(0, 164, 220, 0.22);
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.sebitv-sm-tel-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sebitv-sm-tel-row span {
+  color: var(--sebi-muted);
+}
+
+.sebitv-sm-tel-row strong {
+  color: var(--sebi-text);
+  font-weight: 600;
+  text-align: right;
+}
+
+.sebitv-sm-gpu-warn {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--sebi-radius);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.sebitv-sm-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--sebi-border);
+}
+
+.sebitv-sm-pop-hint {
+  font-size: 11.5px;
+  color: var(--sebi-muted);
+}
+
+.sebitv-sm-pop-foot .sebitv-pill-btn {
+  height: 31px;
+  font-size: 12px;
+  padding: 0 11px;
+}
+

@@ -14,7 +14,7 @@ import {
   parseTorrentioStreams,
 } from '../src/indexers.js';
 import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
-import { getPreferences, inspectReleaseLanguages, savePreferences } from '../src/preferences.js';
+import { getPreferences, inspectReleaseLanguages, normalizeSebiMejora, savePreferences, SEBIMEJORA_OPTIONS } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
   ensureUniformAnimeSubtitles,
@@ -30,7 +30,13 @@ import {
 } from '../src/media.js';
 import { computeSlidingWindowActions, isUnreleasedFutureEpisode, SebiEngine } from '../src/engine.js';
 import { SebiDatabase } from '../src/db.js';
-import { createSebiApp, originalPlaybackSubtitles, stylePlaybackSubtitles } from '../src/server.js';
+import {
+  classifyPlaybackCategory,
+  createSebiApp,
+  originalPlaybackSubtitles,
+  SEBIMEJORA_MODEL_META,
+  stylePlaybackSubtitles,
+} from '../src/server.js';
 import { sanitizeAndroidPlaybackInfoPayload, proxyPlaybackInfoToJellyfin } from '../src/remote-gate.js';
 
 test('una fuente manual sin metadatos prueba otra del perfil sin repetir el magnet fallido', async () => {
@@ -5860,4 +5866,369 @@ test('v1.8.39 (Reporte #2 Loki T2): Multi-Audio europeo MIRCrew/SGF en 1080p/4K 
     preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', subPrimary: 'off', videoQuality: 'best' } },
   });
   assert.equal(lokiE05Auto[0].infoHash, '9120c01f41836ac71f15e70872d5c9855c4cc14f');
+});
+
+test('SebiMejora: preferencias por categoría desactivadas por defecto, aislamiento por usuario y saneamiento', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-sm-prefs-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  try {
+    const u1 = '11111111222233334444555555555555';
+    const u2 = '99999999888877776666555555555555';
+
+    // Por defecto desactivada para todos los usuarios
+    const def1 = getPreferences(db, u1);
+    assert.deepEqual(def1.sebiMejora, {
+      movies: { fps: 'original', quality: 'original' },
+      series: { fps: 'original', quality: 'original' },
+      anime: { fps: 'original', quality: 'original' },
+    });
+
+    // Guardar perfiles separados por Películas, Series y Anime en u1 + sanitizar valores inválidos
+    const saved = savePreferences(
+      db,
+      {
+        sebiMejora: {
+          movies: { fps: '120', quality: '2160p' },
+          series: { fps: 'display', quality: 'screen' },
+          anime: { fps: '60', quality: '1080p' },
+        },
+      },
+      u1
+    );
+    assert.deepEqual(saved.sebiMejora, {
+      movies: { fps: '120', quality: '2160p' },
+      series: { fps: 'display', quality: 'screen' },
+      anime: { fps: '60', quality: '1080p' },
+    });
+
+    // Aislamiento estricto: u2 sigue con SebiMejora desactivada por defecto
+    const def2 = getPreferences(db, u2);
+    assert.deepEqual(def2.sebiMejora, SEBIMEJORA_OPTIONS.defaults);
+
+    // Saneamiento frente a entradas no válidas
+    assert.deepEqual(
+      normalizeSebiMejora({
+        movies: { fps: '999', quality: '8k' },
+        series: { fps: '60', quality: '1440p' },
+        anime: null,
+      }),
+      {
+        movies: { fps: 'original', quality: 'original' },
+        series: { fps: '60', quality: '1440p' },
+        anime: { fps: 'original', quality: 'original' },
+      }
+    );
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('SebiMejora: detección estricta de navegador PC, cálculo de resoluciones y empaquetado safetensors RIFE', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'jellyfin-web', 'sebimejora.js'), 'utf8');
+  const sandbox = { module: { exports: {} }, exports: {}, TextDecoder, DataView, Uint8Array, Uint16Array, Uint32Array, Float32Array };
+  runInNewContext(src, sandbox);
+  const sm = sandbox.module.exports;
+
+  // 1. Detección de navegador PC (Fase 1 oculta en móvil, tablet, TV y apps nativas)
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36',
+      platform: 'Win32',
+      maxTouchPoints: 10, // Portátil Windows con pantalla táctil sigue siendo PC
+      hasNativeShell: false,
+      hasJmpInfo: false,
+      matchPointerFine: true,
+    }),
+    true
+  );
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+      hasNativeShell: false,
+      matchPointerFine: true,
+    }),
+    true
+  );
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5, // iPadOS en modo escritorio
+      hasNativeShell: false,
+      matchPointerFine: false,
+    }),
+    false
+  );
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36',
+      platform: 'Linux armv81',
+      maxTouchPoints: 5,
+      hasNativeShell: false,
+      matchPointerFine: false,
+    }),
+    false
+  );
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36',
+      platform: 'Linux',
+      maxTouchPoints: 0,
+      hasNativeShell: false,
+      matchPointerFine: false,
+    }),
+    false
+  );
+  assert.equal(
+    sm.detectPcBrowser({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/136.0.0.0',
+      platform: 'Win32',
+      maxTouchPoints: 0,
+      hasNativeShell: true, // App nativa / Jellyfin Desktop (libmpv)
+      matchPointerFine: true,
+    }),
+    false
+  );
+
+  // 2. Resoluciones objetivo (conserva relación de aspecto, nunca degrada por debajo de la fuente)
+  const cinema4k = sm.computeTargetResolution({ videoWidth: 1920, videoHeight: 804, quality: '2160p' });
+  assert.equal(cinema4k.width, 3840);
+  assert.equal(cinema4k.height, 1608);
+  assert.equal(cinema4k.upscaling, true);
+
+  const hdTo2k = sm.computeTargetResolution({ videoWidth: 1280, videoHeight: 720, quality: '1440p' });
+  assert.equal(hdTo2k.width, 2560);
+  assert.equal(hdTo2k.height, 1440);
+
+  const screenFit = sm.computeTargetResolution({
+    videoWidth: 1280,
+    videoHeight: 720,
+    quality: 'screen',
+    screenWidth: 1920,
+    screenHeight: 1080,
+    devicePixelRatio: 1.5,
+  });
+  assert.equal(screenFit.width, 2880);
+  assert.equal(screenFit.height, 1620);
+
+  const neverDownscale = sm.computeTargetResolution({ videoWidth: 3840, videoHeight: 2160, quality: '1080p' });
+  assert.equal(neverDownscale.width, 3840);
+  assert.equal(neverDownscale.height, 2160);
+  assert.equal(neverDownscale.upscaling, false);
+  assert.equal(neverDownscale.enhanceOnly, true);
+
+  // 3. Dimensiones de flujo RIFE siempre múltiplos de 64
+  const flow169 = sm.computeFlowDimensions(1920, 1080, 384);
+  assert.equal(flow169.width % 64, 0);
+  assert.equal(flow169.height % 64, 0);
+  assert.equal(flow169.width, 384);
+  assert.equal(flow169.height, 192);
+
+  // 4. Parser safetensors + empaquetado Conv2d / ConvTranspose2d con plegado de beta
+  const wConv = new Uint16Array(4 * 3 * 3 * 3);
+  wConv[0] = sm.f32ToF16(0.5); // oc=0, ic=0, ky=0, kx=0
+  const bConv = new Float32Array([1.0, 2.0, 3.0, 4.0]);
+  const betaConv = new Uint16Array([sm.f32ToF16(2.0), sm.f32ToF16(0.5), sm.f32ToF16(1.0), sm.f32ToF16(1.0)]);
+
+  const wDeconv = new Uint16Array(4 * 4 * 4 * 4);
+  // ConvTranspose2d shape [inC=4, outC=4, 4, 4]: ic=2, oc=1, ky=1, kx=3
+  wDeconv[(((2 * 4 + 1) * 4 + 1) * 4 + 3)] = sm.f32ToF16(-0.75);
+  const bDeconv = new Float32Array([0.25, -0.5, 0.75, 1.25]);
+
+  const chunks = [
+    Buffer.from(wConv.buffer),
+    Buffer.from(bConv.buffer),
+    Buffer.from(betaConv.buffer),
+    Buffer.from(wDeconv.buffer),
+    Buffer.from(bDeconv.buffer),
+  ];
+  let off = 0;
+  const nextRange = (buf) => {
+    const s = off;
+    off += buf.length;
+    return [s, off];
+  };
+  const headerJson = Buffer.from(
+    JSON.stringify({
+      'block0.conv.weight': { dtype: 'F16', shape: [4, 3, 3, 3], data_offsets: nextRange(chunks[0]) },
+      'block0.conv.bias': { dtype: 'F32', shape: [4], data_offsets: nextRange(chunks[1]) },
+      'block0.beta': { dtype: 'F16', shape: [1, 4, 1, 1], data_offsets: nextRange(chunks[2]) },
+      'encode.cnn3.weight': { dtype: 'F16', shape: [4, 4, 4, 4], data_offsets: nextRange(chunks[3]) },
+      'encode.cnn3.bias': { dtype: 'F32', shape: [4], data_offsets: nextRange(chunks[4]) },
+    }),
+    'utf8'
+  );
+  const headerLenBuf = Buffer.alloc(8);
+  headerLenBuf.writeBigUInt64LE(BigInt(headerJson.length), 0);
+  const fullBuf = Buffer.concat([headerLenBuf, headerJson, ...chunks]);
+  const ab = fullBuf.buffer.slice(fullBuf.byteOffset, fullBuf.byteOffset + fullBuf.byteLength);
+
+  const parsed = sm.parseSafetensors(ab);
+  assert.equal(parsed.tensors.size, 5);
+
+  const packedConv = sm.packConvLayerWeights(parsed, 'block0.conv.weight', 'block0.conv.bias', { betaName: 'block0.beta' });
+  assert.equal(packedConv.ic4, 1);
+  assert.equal(packedConv.oc4, 1);
+  // beta[0]=2.0 * w[0]=0.5 => 1.0 en packedWeights[0] low16; bias[0]=1.0*2.0=2.0, bias[1]=2.0*0.5=1.0
+  assert.ok(Math.abs(sm.f16ToF32(packedConv.packedWeights[0] & 0xffff) - 1.0) < 1e-3);
+  assert.ok(Math.abs(packedConv.packedBias[0] - 2.0) < 1e-5);
+  assert.ok(Math.abs(packedConv.packedBias[1] - 1.0) < 1e-5);
+
+  const packedDeconv = sm.packConvLayerWeights(parsed, 'encode.cnn3.weight', 'encode.cnn3.bias', { isTranspose: true });
+  // ob=0, kIdx=1*4+3=7, ib=0, oj=1 (oc=1), lane 2 (ic=2) -> u32 offset = (7*1 + 0)*8 + 1*2 + 1 = 59 (low16)
+  const deconvWord = packedDeconv.packedWeights[7 * 8 + 1 * 2 + 1];
+  assert.ok(Math.abs(sm.f16ToF32(deconvWord & 0xffff) - -0.75) < 1e-3);
+});
+
+test('SebiMejora: clasificación de categoría en PlaybackInfo y rutas HTTP de script, modelo y preferencias', async () => {
+  assert.equal(
+    classifyPlaybackCategory(
+      { MediaSources: [{ Path: '/data/media/users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/anime/Frieren/ep01.mkv' }] },
+      (p) => (p.includes('/anime/') ? 'anime' : p.includes('/series/') ? 'series' : p.includes('/movies/') ? 'movies' : null)
+    ),
+    'anime'
+  );
+  assert.equal(
+    classifyPlaybackCategory(
+      { MediaSources: [{ Path: '/data/media/users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/movies/Dune/Dune.mkv' }] },
+      (p) => (p.includes('/anime/') ? 'anime' : p.includes('/series/') ? 'series' : p.includes('/movies/') ? 'movies' : null)
+    ),
+    'movies'
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-sm-http-'));
+  const fakeModel = path.join(tmpDir, SEBIMEJORA_MODEL_META.fileName);
+  fs.writeFileSync(fakeModel, Buffer.alloc(2048, 0x42));
+
+  const prevDataDir = process.env.DATA_DIR;
+  const prevModelPath = process.env.SEBIMEJORA_MODEL_PATH;
+  const prevLazy = process.env.SEBIMEJORA_ALLOW_LAZY_FETCH;
+  const prevJfUrl = process.env.JELLYFIN_URL;
+
+  const uidA = 'aaaa1111bbbb2222cccc3333dddd4444';
+  const uidB = 'ffff1111eeee2222dddd3333cccc4444';
+  const httpMod = await import('node:http');
+  const fakeJf = httpMod.createServer((req, res) => {
+    const tok = req.headers['x-emby-token'] || '';
+    if (req.url === '/Users/Me') {
+      if (tok === 'tok-user-a') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: uidA, Name: 'UserA', Policy: { IsAdministrator: false } }));
+        return;
+      }
+      if (tok === 'tok-user-b') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ Id: uidB, Name: 'UserB', Policy: { IsAdministrator: false } }));
+        return;
+      }
+      res.writeHead(401);
+      res.end();
+      return;
+    }
+    if (req.method === 'POST' && /^\/Items\/[a-f0-9-]+\/PlaybackInfo/i.test(req.url || '')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          MediaSources: [
+            {
+              Id: 'src1',
+              Path: `/data/media/users/${uidA}/series/Loki/Season 02/Loki S02E01.mkv`,
+              MediaStreams: [],
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise((resolve) => fakeJf.listen(0, '127.0.0.1', resolve));
+  const jfPort = fakeJf.address().port;
+
+  process.env.DATA_DIR = tmpDir;
+  process.env.SEBIMEJORA_MODEL_PATH = fakeModel;
+  process.env.SEBIMEJORA_ALLOW_LAZY_FETCH = 'false';
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+
+  const app = createSebiApp();
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const port = app.server.address().port;
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. /ui/sebimejora.js servido en vivo sin caché
+    const jsRes = await fetch(`${base}/ui/sebimejora.js`);
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get('content-type') || '', /javascript/i);
+    assert.match(jsRes.headers.get('cache-control') || '', /no-store/i);
+    assert.match(await jsRes.text(), /SebiMejoraPlayerEngine/);
+
+    // 2. /ui/models/rife-4.25-fp16.safetensors con caché inmutable
+    const modelRes = await fetch(`${base}/ui/models/${SEBIMEJORA_MODEL_META.fileName}`);
+    assert.equal(modelRes.status, 200);
+    assert.match(modelRes.headers.get('cache-control') || '', /immutable/i);
+    assert.equal((await modelRes.arrayBuffer()).byteLength, 2048);
+
+    // 3. GET /api/preferences devuelve sebiMejoraOptions y estado inicial apagado
+    const prefGet = await (await fetch(`${base}/api/preferences`, { headers: { 'X-Jellyfin-Token': 'tok-user-a' } })).json();
+    assert.equal(prefGet.ok, true);
+    assert.equal(prefGet.sebiMejoraOptions.categories.length, 3);
+    assert.deepEqual(prefGet.preferences.sebiMejora, SEBIMEJORA_OPTIONS.defaults);
+
+    // 4. POST /api/preferences sin sesión rechaza cambios personales de SebiMejora con 401
+    const unauth = await fetch(`${base}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sebiMejora: { movies: { fps: '120', quality: '2160p' } } }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 5. POST /api/preferences autenticado guarda por usuario sin afectar a otro usuario
+    const saveRes = await fetch(`${base}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-user-a' },
+      body: JSON.stringify({
+        sebiMejora: {
+          movies: { fps: '120', quality: '2160p' },
+          series: { fps: '60', quality: '1440p' },
+          anime: { fps: 'display', quality: 'screen' },
+        },
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const savedJson = await saveRes.json();
+    assert.equal(savedJson.preferences.sebiMejora.movies.fps, '120');
+    assert.equal(savedJson.preferences.sebiMejora.anime.quality, 'screen');
+
+    const userBPrefs = await (await fetch(`${base}/api/preferences`, { headers: { 'X-Jellyfin-Token': 'tok-user-b' } })).json();
+    assert.deepEqual(userBPrefs.preferences.sebiMejora, SEBIMEJORA_OPTIONS.defaults);
+
+    // 6. POST /api/web-playback/:id inyecta SebiTVMediaCategory='series'
+    const pbRes = await fetch(`${base}/api/web-playback/11112222333344445555666677778888`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Emby-Token': 'tok-user-a' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(pbRes.status, 200);
+    const pbJson = await pbRes.json();
+    assert.equal(pbJson.SebiTVMediaCategory, 'series');
+  } finally {
+    await new Promise((resolve) => app.server.close(resolve));
+    app.db.close();
+    await new Promise((resolve) => fakeJf.close(resolve));
+    if (prevDataDir === undefined) delete process.env.DATA_DIR;
+    else process.env.DATA_DIR = prevDataDir;
+    if (prevModelPath === undefined) delete process.env.SEBIMEJORA_MODEL_PATH;
+    else process.env.SEBIMEJORA_MODEL_PATH = prevModelPath;
+    if (prevLazy === undefined) delete process.env.SEBIMEJORA_ALLOW_LAZY_FETCH;
+    else process.env.SEBIMEJORA_ALLOW_LAZY_FETCH = prevLazy;
+    if (prevJfUrl === undefined) delete process.env.JELLYFIN_URL;
+    else process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

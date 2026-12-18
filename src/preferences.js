@@ -7,6 +7,52 @@
 const VALID_VIDEO_QUALITIES = new Set(['best', '4k', '1080p', '720p', 'sd']);
 const DEFAULT_SUBTITLE_SIZE = 23;
 
+export const SEBIMEJORA_OPTIONS = {
+  categories: [
+    { key: 'movies', label: 'Películas' },
+    { key: 'series', label: 'Series' },
+    { key: 'anime', label: 'Anime' },
+  ],
+  fps: [
+    { v: 'original', l: 'Original (Apagado)' },
+    { v: '60', l: 'Fluido (60 FPS)' },
+    { v: '120', l: 'Muy fluido (120 FPS)' },
+    { v: 'display', l: 'Hz de pantalla' },
+  ],
+  quality: [
+    { v: 'original', l: 'Original' },
+    { v: '1080p', l: '1080p (Full HD)' },
+    { v: '1440p', l: '2K (1440p)' },
+    { v: '2160p', l: '4K (2160p)' },
+    { v: 'screen', l: 'Resolución de tu pantalla' },
+  ],
+  defaults: {
+    movies: { fps: 'original', quality: 'original' },
+    series: { fps: 'original', quality: 'original' },
+    anime: { fps: 'original', quality: 'original' },
+  },
+};
+
+const VALID_SEBIMEJORA_FPS = new Set(SEBIMEJORA_OPTIONS.fps.map((o) => o.v));
+const VALID_SEBIMEJORA_QUALITY = new Set(SEBIMEJORA_OPTIONS.quality.map((o) => o.v));
+
+function normalizeSebiMejoraCategory(raw, fallback = { fps: 'original', quality: 'original' }) {
+  const fps = String(raw?.fps ?? fallback?.fps ?? 'original').trim().toLowerCase();
+  const quality = String(raw?.quality ?? fallback?.quality ?? 'original').trim().toLowerCase();
+  return {
+    fps: VALID_SEBIMEJORA_FPS.has(fps) ? fps : 'original',
+    quality: VALID_SEBIMEJORA_QUALITY.has(quality) ? quality : 'original',
+  };
+}
+
+export function normalizeSebiMejora(raw, defaults = SEBIMEJORA_OPTIONS.defaults) {
+  return {
+    movies: normalizeSebiMejoraCategory(raw?.movies, defaults.movies),
+    series: normalizeSebiMejoraCategory(raw?.series, defaults.series),
+    anime: normalizeSebiMejoraCategory(raw?.anime, defaults.anime),
+  };
+}
+
 export const SUBTITLE_APPEARANCE_OPTIONS = {
   defaults: { font: 'Arial', size: DEFAULT_SUBTITLE_SIZE, color: '#ffffff', outlineColor: '#000000', outlineWidth: 2, position: 'bottom', bold: false },
   fonts: [
@@ -37,6 +83,7 @@ function normalizeSubtitleAppearance(raw, defaults = SUBTITLE_APPEARANCE_OPTIONS
 export const DEFAULT_PREFERENCES = {
   subtitleMode: 'custom',
   subtitleAppearance: SUBTITLE_APPEARANCE_OPTIONS.defaults,
+  sebiMejora: SEBIMEJORA_OPTIONS.defaults,
   anime: {
     audioPrimary: 'ja', // 'ja' | 'es-ES' | 'es-419' | 'en' | 'any'
     audioSecondary: 'es-ES', // 'ja' | 'es-ES' | 'es-419' | 'en' | 'any' | 'none'
@@ -90,6 +137,7 @@ export function getPreferences(db, userId = null) {
       regular: normalizeProfile(DEFAULT_PREFERENCES.regular, parsed.regular),
       subtitleMode: personal && parsed.subtitleMode === 'original' ? 'original' : DEFAULT_PREFERENCES.subtitleMode,
       subtitleAppearance: normalizeSubtitleAppearance(personal ? parsed.subtitleAppearance : null),
+      sebiMejora: normalizeSebiMejora(personal ? parsed.sebiMejora : null),
     };
   } catch {
     return structuredClone(DEFAULT_PREFERENCES);
@@ -104,6 +152,7 @@ export function savePreferences(db, incoming = {}, userId = null) {
     regular: normalizeProfile(current.regular, incoming.regular),
     subtitleMode: ['custom', 'original'].includes(incoming.subtitleMode) ? incoming.subtitleMode : current.subtitleMode,
     subtitleAppearance: normalizeSubtitleAppearance(incoming.subtitleAppearance, current.subtitleAppearance),
+    sebiMejora: incoming.sebiMejora ? normalizeSebiMejora(incoming.sebiMejora, current.sebiMejora) : current.sebiMejora,
   };
   if (uid) {
     db.setSetting(`languagePreferences:${uid}`, JSON.stringify(next));

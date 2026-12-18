@@ -1,4 +1,5 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimeConfig } from './config.js';
@@ -11,7 +12,7 @@ import { INVITE_API, INVITE_PATH, handleWebInviteAdmin, handleWebInviteGuest, pr
 import { REPORTS_API, handleReports } from './reports.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
-import { getPreferences, savePreferences, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
+import { getPreferences, savePreferences, SEBIMEJORA_OPTIONS, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
 import { animeSubtitleTrackEvents, isUniformSubtitle, styleAnimeAss } from './media.js';
 import {
   RemoteAuthGate,
@@ -21,10 +22,25 @@ import {
   attachJellyfinWebSocketProxy,
 } from './remote-gate.js';
 
+export const SEBIMEJORA_MODEL_META = {
+  fileName: 'rife-4.25-fp16.safetensors',
+  url: 'https://huggingface.co/fastforks/rife-4-25-fp16/resolve/main/rife-4.25-fp16.safetensors',
+  sha256: 'ddd3b21e0bb3ee985d7bb70a43c34e615cabf7d62111e84eabc60ace4761ce2a',
+  defaultPath: '/opt/sebimejora/rife-4.25-fp16.safetensors',
+};
+
 const PLAYBACK_INFO = /^\/(?:users\/[a-f0-9-]+\/)?items\/[a-f0-9-]+\/playbackinfo$/i;
 const STYLE_SUBTITLE = /^\/api\/styled-subtitles\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(ass|js)$/i;
 const JELLYFIN_TEXT_SUBTITLE = /^\/Videos\/([a-f0-9-]{32,36})\/([a-f0-9-]{32,36})\/Subtitles\/(\d{1,4})(?:\/(\d{1,18}))?\/Stream\.(?:ass|ssa|srt|vtt|js)$/i;
 const ASS_CODECS = new Set(['ass', 'ssa']);
+
+export function classifyPlaybackCategory(payload, classifyPath) {
+  for (const source of payload?.MediaSources || []) {
+    const cat = classifyPath(source?.Path);
+    if (cat) return cat;
+  }
+  return null;
+}
 
 function isGeneratedAnimeTrack(source, stream) {
   return stream.Type === 'Subtitle' && stream.IsExternal && (stream.Path
@@ -135,6 +151,23 @@ export function createSebiApp() {
     );
   };
 
+  const classifyManagedMediaCategory = (filePath) => {
+    if (typeof filePath !== 'string' || !filePath) return null;
+    if (isManagedAnimePath(filePath)) return 'anime';
+    const norm = filePath.replace(/\\/g, '/');
+    const root = getConfig().jellyfinMediaRoot.replace(/\/+$/, '');
+    if (norm.startsWith(`${root}/users/`)) {
+      const [, library] = norm.slice(`${root}/users/`.length).split('/');
+      if (library === 'anime') return 'anime';
+      if (library === 'movies') return 'movies';
+      if (library === 'series') return 'series';
+    }
+    if (/\/anime\//i.test(norm)) return 'anime';
+    if (/\/movies\//i.test(norm)) return 'movies';
+    if (/\/series\//i.test(norm)) return 'series';
+    return null;
+  };
+
   const resolveCallerAuth = async (req, url, body = null, playbackToken = '') => {
     const rawTok = String(
       playbackToken || req.headers['x-jellyfin-token'] || url.searchParams.get('token') || body?.accessToken || ''
@@ -167,10 +200,18 @@ export function createSebiApp() {
   const webSubtitleTransform = async (req, url, base = '', browserCaptions = false) => {
     const { token } = RemoteAuthGate.extractJellyfinAuth(req, url);
     const auth = token ? await resolveCallerAuth(req, url, null, token) : null;
-    if (auth?.authenticated && getPreferences(db, auth.userId).subtitleMode === 'original') {
-      return (payload) => originalPlaybackSubtitles(payload, isManagedAnimePath);
-    }
-    return (payload) => stylePlaybackSubtitles(payload, isManagedAnimePath, base, browserCaptions);
+    const originalMode = auth?.authenticated && getPreferences(db, auth.userId).subtitleMode === 'original';
+    return (payload) => {
+      const subResult = originalMode
+        ? originalPlaybackSubtitles(payload, isManagedAnimePath)
+        : stylePlaybackSubtitles(payload, isManagedAnimePath, base, browserCaptions);
+      const category = classifyPlaybackCategory(payload, classifyManagedMediaCategory);
+      if (category && payload && typeof payload === 'object') {
+        payload.SebiTVMediaCategory = category;
+        return payload;
+      }
+      return subResult;
+    };
   };
 
   const resolveCallerUserId = async (req, url, body = null) => {
@@ -323,8 +364,58 @@ export function createSebiApp() {
         res.end(content);
         return;
       }
-      if (req.method === 'GET' && (pathname === '/ui/sebitv-ui.js' || pathname === '/ui/sebitv-ui.css')) {
-        const fileName = pathname.endsWith('.css') ? 'sebitv-ui.css' : 'sebitv-ui.js';
+      if (req.method === 'GET' && pathname === `/ui/models/${SEBIMEJORA_MODEL_META.fileName}`) {
+        const cfg = getConfig();
+        const candidates = [
+          process.env.SEBIMEJORA_MODEL_PATH || '',
+          SEBIMEJORA_MODEL_META.defaultPath,
+          path.join(cfg.dataDir, 'models', SEBIMEJORA_MODEL_META.fileName),
+        ].filter(Boolean);
+        let modelPath = candidates.find((p) => {
+          try {
+            return fs.statSync(p).isFile() && fs.statSync(p).size > 1024;
+          } catch {
+            return false;
+          }
+        });
+        if (!modelPath && process.env.SEBIMEJORA_ALLOW_LAZY_FETCH !== 'false') {
+          try {
+            const cachePath = path.join(cfg.dataDir, 'models', SEBIMEJORA_MODEL_META.fileName);
+            fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+            const r = await fetch(SEBIMEJORA_MODEL_META.url, { signal: AbortSignal.timeout(45_000) });
+            if (r.ok) {
+              const buf = Buffer.from(await r.arrayBuffer());
+              const hash = crypto.createHash('sha256').update(buf).digest('hex');
+              if (hash === SEBIMEJORA_MODEL_META.sha256) {
+                const tmp = `${cachePath}.tmp.${Date.now()}`;
+                fs.writeFileSync(tmp, buf);
+                fs.renameSync(tmp, cachePath);
+                modelPath = cachePath;
+              }
+            }
+          } catch {
+            // Fallback graceful 404; client falls back cleanly to built-in WebGPU optical flow.
+          }
+        }
+        if (!modelPath) {
+          sendJson(res, 404, { error: 'Modelo SebiMejora RIFE no disponible en el servidor.' });
+          return;
+        }
+        const stat = fs.statSync(modelPath);
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(stat.size),
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        });
+        fs.createReadStream(modelPath).pipe(res);
+        return;
+      }
+      if (
+        req.method === 'GET' &&
+        (pathname === '/ui/sebitv-ui.js' || pathname === '/ui/sebitv-ui.css' || pathname === '/ui/sebimejora.js')
+      ) {
+        const fileName = pathname.slice('/ui/'.length);
         const contentType = pathname.endsWith('.css')
           ? 'text/css; charset=utf-8'
           : 'application/javascript; charset=utf-8';
@@ -605,10 +696,15 @@ export function createSebiApp() {
         return;
       }
 
-      // 2b. Perfiles de Preferencias de Idioma y Subtítulos por Usuario (Anime vs Series/Películas)
+      // 2b. Perfiles de Preferencias de Idioma, Subtítulos y SebiMejora por Usuario
       if (req.method === 'GET' && pathname === '/api/preferences') {
         const callerUid = await resolveCallerUserId(req, url);
-        sendJson(res, 200, { ok: true, preferences: getPreferences(db, callerUid), subtitleAppearanceOptions: SUBTITLE_APPEARANCE_OPTIONS });
+        sendJson(res, 200, {
+          ok: true,
+          preferences: getPreferences(db, callerUid),
+          subtitleAppearanceOptions: SUBTITLE_APPEARANCE_OPTIONS,
+          sebiMejoraOptions: SEBIMEJORA_OPTIONS,
+        });
         return;
       }
 
@@ -616,8 +712,9 @@ export function createSebiApp() {
         const body = await readJsonBody(req);
         const { authenticated, userId: callerUid } = await resolveCallerAuth(req, url, body);
         const savingAppearance = Object.hasOwn(body, 'subtitleAppearance');
-        if ((savingAppearance || Object.hasOwn(body, 'subtitleMode')) && !authenticated) {
-          sendJson(res, 401, { error: 'Inicia sesión en Jellyfin para personalizar tus subtítulos.' });
+        const savingPersonal = savingAppearance || Object.hasOwn(body, 'subtitleMode') || Object.hasOwn(body, 'sebiMejora');
+        if (savingPersonal && !authenticated) {
+          sendJson(res, 401, { error: 'Inicia sesión en Jellyfin para guardar tus preferencias personales.' });
           return;
         }
         const updated = savePreferences(db, body, callerUid);

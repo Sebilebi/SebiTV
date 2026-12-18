@@ -19,6 +19,12 @@ RUN mkdir -p /opt/tracearr-sse \
  && unzip -q /tmp/tracearr-sse.zip -d /opt/tracearr-sse \
  && rm -f /tmp/tracearr-sse.zip
 
+# Practical-RIFE 4.25 FP16 (MIT License) para interpolación neuronal WebGPU en cliente PC (SebiMejora)
+ARG RIFE_MODEL_URL=https://huggingface.co/fastforks/rife-4-25-fp16/resolve/main/rife-4.25-fp16.safetensors
+ARG RIFE_MODEL_SHA256=ddd3b21e0bb3ee985d7bb70a43c34e615cabf7d62111e84eabc60ace4761ce2a
+RUN mkdir -p /opt/sebimejora \
+ && node --input-type=commonjs -e "const fs=require('node:fs'),crypto=require('node:crypto');(async()=>{const r=await fetch('${RIFE_MODEL_URL}');if(!r.ok)throw new Error('HTTP '+r.status);const b=Buffer.from(await r.arrayBuffer());const h=crypto.createHash('sha256').update(b).digest('hex');if(h!=='${RIFE_MODEL_SHA256}')throw new Error('SHA256 mismatch '+h);fs.writeFileSync('/opt/sebimejora/rife-4.25-fp16.safetensors',b);})().catch(e=>{console.error(e);process.exit(1);})"
+
 WORKDIR /app
 
 COPY package.json package-lock.json ./

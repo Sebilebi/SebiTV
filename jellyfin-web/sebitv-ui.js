@@ -99,7 +99,20 @@
       const itemId = rememberReportPlaybackRequest(method, url);
       const result = open.call(this, method, styledPlaybackUrl(method, url), ...args);
       if (itemId) this.addEventListener('loadend', () => {
-        if (this.status >= 400) rememberReportError(`jf:${itemId}`, `Jellyfin PlaybackInfo · HTTP ${this.status}`);
+        if (this.status >= 400) {
+          rememberReportError(`jf:${itemId}`, `Jellyfin PlaybackInfo · HTTP ${this.status}`);
+        } else if (this.status >= 200 && this.status < 300) {
+          try {
+            const parsed = typeof this.response === 'string'
+              ? JSON.parse(this.response)
+              : this.response && typeof this.response === 'object'
+                ? this.response
+                : this.responseText
+                  ? JSON.parse(this.responseText)
+                  : null;
+            if (parsed?.SebiTVMediaCategory) rememberPlaybackCategory(itemId, parsed.SebiTVMediaCategory);
+          } catch {}
+        }
       }, { once: true });
       return result;
     };
@@ -117,6 +130,10 @@
       const response = await fetch.call(this, request, options);
       if (playbackItem && !response.ok) {
         rememberReportError(`jf:${playbackItem}`, `Jellyfin PlaybackInfo · HTTP ${response.status}`);
+      } else if (playbackItem && response.ok) {
+        response.clone().json().then((data) => {
+          if (data?.SebiTVMediaCategory) rememberPlaybackCategory(playbackItem, data.SebiTVMediaCategory);
+        }).catch(() => {});
       }
       if (subtitleRequest) {
         const appearance = styled && response.ok ? (await response.clone().json().catch(() => null))?.SebiTVSubtitleAppearance : null;
@@ -195,6 +212,7 @@
     chevronDown: 'M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z',
     chevronRight: 'M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
     eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
+    sparkle: 'M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z',
   };
 
   function ico(name, extraCls = '') {
@@ -211,8 +229,53 @@
     ['other', 'Otros'],
   ];
   const reportErrors = new Map();
+  const playbackCategories = new Map();
   let reportPlaybackId = '';
   let reportCaptureLoader;
+  let sebiMejoraLoader = null;
+
+  function rememberPlaybackCategory(itemId, category) {
+    if (!itemId || !['movies', 'series', 'anime'].includes(category)) return;
+    const key = String(itemId).replace(/-/g, '').toLowerCase();
+    playbackCategories.delete(key);
+    playbackCategories.set(key, category);
+    if (playbackCategories.size > 40) playbackCategories.delete(playbackCategories.keys().next().value);
+  }
+
+  function isQuickPcBrowser() {
+    if (window.NativeShell || window.jmpInfo || window.jellyfinDesktop) return false;
+    const ua = String(navigator.userAgent || '');
+    if (
+      /Android|iPhone|iPad|iPod|Mobile|Tablet|SmartTV|SMART-TV|Tizen|Web0S|webOS|BRAVIA|AppleTV|CrKey|PlayStation|Xbox|Nintendo|FireTV|AFT[A-Z0-9]+|Roku|Viera|NetCast|HbbTV|Oculus|Quest|QtWebEngine|JellyfinMediaPlayer|Electron/i.test(
+        ua
+      )
+    ) {
+      return false;
+    }
+    const fine = typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if ((navigator.platform === 'MacIntel' || /Macintosh/i.test(ua)) && Number(navigator.maxTouchPoints || 0) > 1 && !fine) {
+      return false;
+    }
+    return /Windows NT|Macintosh|Mac OS X|X11|Linux|CrOS/i.test(ua) || fine;
+  }
+
+  function loadSebiMejora() {
+    if (!isQuickPcBrowser()) return Promise.resolve(null);
+    if (window.SebiMejora) return Promise.resolve(window.SebiMejora);
+    if (!sebiMejoraLoader) {
+      sebiMejoraLoader = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = `${API_BASE}/ui/sebimejora.js?t=${Date.now()}`;
+        script.onload = () => (window.SebiMejora ? resolve(window.SebiMejora) : reject(new Error('SebiMejora no disponible')));
+        script.onerror = reject;
+        document.head.appendChild(script);
+      }).catch(() => {
+        sebiMejoraLoader = null;
+        return null;
+      });
+    }
+    return sebiMejoraLoader;
+  }
 
   function rememberReportError(key, message) {
     reportErrors.delete(key);
@@ -2514,8 +2577,8 @@
       { v: 'sd', l: 'SD / 480p (Mínimo espacio en disco)' },
     ];
 
-    const buildSelect = (id, list, currentVal, disallowNone = false) => `
-      <select class="sebitv-select" id="${id}">
+    const buildSelect = (id, list, currentVal, disallowNone = false, disabled = false) => `
+      <select class="sebitv-select" id="${id}" ${disabled ? 'disabled' : ''}>
         ${list
           .filter((o) => !(disallowNone && o.v === 'none'))
           .map((o) => `<option value="${esc(o.v)}" ${o.v === currentVal ? 'selected' : ''}>${esc(o.l)}</option>`)
@@ -2524,7 +2587,36 @@
     `;
 
     try {
-      const { preferences, subtitleAppearanceOptions } = await api('/api/preferences');
+      const [{ preferences, subtitleAppearanceOptions, sebiMejoraOptions }, smApi] = await Promise.all([
+        api('/api/preferences'),
+        loadSebiMejora(),
+      ]);
+      const smCap = smApi ? await smApi.probeCapability() : { isPcBrowser: false, supported: false, message: '' };
+      const smOpts = sebiMejoraOptions || {
+        categories: [
+          { key: 'movies', label: 'Películas' },
+          { key: 'series', label: 'Series' },
+          { key: 'anime', label: 'Anime' },
+        ],
+        fps: [
+          { v: 'original', l: 'Original (Apagado)' },
+          { v: '60', l: 'Fluido (60 FPS)' },
+          { v: '120', l: 'Muy fluido (120 FPS)' },
+          { v: 'display', l: 'Hz de pantalla' },
+        ],
+        quality: [
+          { v: 'original', l: 'Original' },
+          { v: '1080p', l: '1080p (Full HD)' },
+          { v: '1440p', l: '2K (1440p)' },
+          { v: '2160p', l: '4K (2160p)' },
+          { v: 'screen', l: 'Resolución de tu pantalla' },
+        ],
+      };
+      const smSaved = preferences.sebiMejora || {
+        movies: { fps: 'original', quality: 'original' },
+        series: { fps: 'original', quality: 'original' },
+        anime: { fps: 'original', quality: 'original' },
+      };
       const an = preferences.anime || {};
       const rg = preferences.regular || {};
       const { defaults, fonts, positions, size, outlineWidth } = subtitleAppearanceOptions;
@@ -2534,11 +2626,62 @@
       const formatScale = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
       const sizePresets = size.scales.map((scale) => ({ scale, value: Math.round(defaults.size * scale) }));
 
+      const sebiMejoraCardHtml = smCap.isPcBrowser
+        ? `
+        <section class="sebitv-pref-card sebitv-sm-card ${smCap.supported ? '' : 'is-unsupported'}" aria-labelledby="sebitv-sm-heading">
+          <div class="sebitv-sm-header">
+            <h3 class="sebitv-pref-card-header" id="sebitv-sm-heading" style="margin:0;color:var(--sebi-accent);">
+              ${ico('sparkle')}<span>SebiMejora</span>
+              <span class="sebitv-sm-pill">Beta · Solo navegador PC</span>
+            </h3>
+            ${
+              smCap.supported
+                ? `<span class="sebitv-sm-status ok">${ico('check', 'sm')}<span>En tu PC · WebGPU${smCap.adapterName ? ` (${esc(smCap.adapterName)})` : ''}</span></span>`
+                : ''
+            }
+          </div>
+          <p class="sebitv-sm-desc">
+            Aumenta la fluidez (FPS) con interpolación generativa y mejora la nitidez/reescalado directamente en la gráfica de tu ordenador (0 % carga en el servidor). Viene desactivada por defecto y puedes cambiarla al vuelo dentro del reproductor.
+          </p>
+          ${
+            !smCap.supported
+              ? `<div class="sebitv-sm-notice" role="status">${ico('warning', 'sm')}<span>${esc(
+                  smCap.message || 'Tu ordenador o navegador no es compatible con SebiMejora.'
+                )}</span></div>`
+              : ''
+          }
+          <div class="sebitv-sm-cat-grid">
+            ${smOpts.categories
+              .map((cat) => {
+                const cur = smSaved[cat.key] || { fps: 'original', quality: 'original' };
+                const catIcon = cat.key === 'movies' ? 'movie' : cat.key === 'anime' ? 'sparkle' : 'tv';
+                return `
+                  <div class="sebitv-sm-cat-box">
+                    <div class="sebitv-sm-cat-title">${ico(catIcon, 'sm')}<span>${esc(cat.label)}</span></div>
+                    <div class="sebitv-form-group" style="margin-bottom:10px;">
+                      <label for="pref-sm-${cat.key}-fps">Fluidez (FPS / Hercios)</label>
+                      ${buildSelect(`pref-sm-${cat.key}-fps`, smOpts.fps, cur.fps || 'original', false, !smCap.supported)}
+                    </div>
+                    <div class="sebitv-form-group" style="margin-bottom:0;">
+                      <label for="pref-sm-${cat.key}-quality">Calidad / Reescalado</label>
+                      ${buildSelect(`pref-sm-${cat.key}-quality`, smOpts.quality, cur.quality || 'original', false, !smCap.supported)}
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </section>
+      `
+        : '';
+
       body.innerHTML = `
         <div class="sebitv-section-title" style="margin-top:4px;">${ico('tune')}<span>Preferencias de Calidad, Idioma y Subtítulos</span></div>
         <p style="color:var(--sebi-muted);font-size:13px;margin-top:-4px;margin-bottom:16px;">
           El botón <strong>Descargar</strong> aplica automáticamente el idioma, subtítulo y resolución configurados aquí para cada categoría. Para escoger una copia puntual manualmente, utiliza el botón de <strong>Explorador de Versiones</strong>.
         </p>
+
+        ${sebiMejoraCardHtml}
 
         <section class="sebitv-pref-card sebitv-subtitle-card" aria-labelledby="sebitv-subtitle-heading">
           <h3 class="sebitv-pref-card-header" id="sebitv-subtitle-heading">Apariencia de subtítulos de anime</h3>
@@ -2711,9 +2854,28 @@
       const message = body.querySelector('#sebitv-prefs-msg');
       save.onclick = async () => {
         const appearance = readAppearance();
+        const readSebiMejora = () =>
+          smCap.isPcBrowser && smCap.supported
+            ? {
+                movies: {
+                  fps: document.getElementById('pref-sm-movies-fps')?.value || 'original',
+                  quality: document.getElementById('pref-sm-movies-quality')?.value || 'original',
+                },
+                series: {
+                  fps: document.getElementById('pref-sm-series-fps')?.value || 'original',
+                  quality: document.getElementById('pref-sm-series-quality')?.value || 'original',
+                },
+                anime: {
+                  fps: document.getElementById('pref-sm-anime-fps')?.value || 'original',
+                  quality: document.getElementById('pref-sm-anime-quality')?.value || 'original',
+                },
+              }
+            : null;
+        const nextSebiMejora = readSebiMejora();
         const payload = {
           ...(mode.value !== savedMode && { subtitleMode: mode.value }),
           ...(Object.keys(defaults).some((field) => appearance[field] !== savedAppearance[field]) && { subtitleAppearance: appearance }),
+          ...(nextSebiMejora && { sebiMejora: nextSebiMejora }),
           anime: {
             videoQuality: document.getElementById('pref-an-quality').value,
             allowQualityFallback: document.getElementById('pref-an-q-fallback').checked,
@@ -2743,6 +2905,9 @@
           const result = await api('/api/preferences', { method: 'POST', body: JSON.stringify(payload) });
           savedAppearance = result.preferences.subtitleAppearance;
           savedMode = result.preferences.subtitleMode;
+          if (result.preferences.sebiMejora) {
+            sebiMejoraRuntime.savedPrefs = result.preferences.sebiMejora;
+          }
           message.style.color = 'var(--sebi-green)';
           message.textContent = 'Preferencias guardadas';
         } catch (err) {
@@ -4909,6 +5074,428 @@
   }, true);
 
   /* =========================================================================
+     5b. SebiMejora — Control en vivo dentro del reproductor web (Solo PC)
+     ========================================================================= */
+  const SEBIMEJORA_CAT_LABELS = { movies: 'Película', series: 'Serie', anime: 'Anime' };
+  const SEBIMEJORA_CAT_PLURAL = { movies: 'Películas', series: 'Series', anime: 'Anime' };
+  const SEBIMEJORA_FPS_OPTS = [
+    { v: 'original', l: 'Original (Apagado)' },
+    { v: '60', l: 'Fluido (60 FPS)' },
+    { v: '120', l: 'Muy fluido (120 FPS)' },
+    { v: 'display', l: 'Hz de pantalla' },
+  ];
+  const SEBIMEJORA_QUAL_OPTS = [
+    { v: 'original', l: 'Original' },
+    { v: '1080p', l: '1080p (Full HD)' },
+    { v: '1440p', l: '2K (1440p)' },
+    { v: '2160p', l: '4K (2160p)' },
+    { v: 'screen', l: 'Resolución de tu pantalla' },
+  ];
+
+  const sebiMejoraRuntime = {
+    cap: null,
+    engine: null,
+    savedPrefs: null,
+    prefsLoadedForUser: '',
+    activeVideo: null,
+    activeItemId: '',
+    initKey: '',
+    popoverOpen: false,
+    telemetry: null,
+    session: {
+      category: 'movies',
+      fps: 'original',
+      quality: 'original',
+      lastActiveFps: '60',
+      lastActiveQuality: '1080p',
+    },
+  };
+
+  async function ensureSebiMejoraReady() {
+    if (!isQuickPcBrowser()) return null;
+    const apiMod = await loadSebiMejora();
+    if (!apiMod) return null;
+    if (!sebiMejoraRuntime.cap) {
+      sebiMejoraRuntime.cap = await apiMod.probeCapability();
+    }
+    const creds = getCurrentJellyfinCredentials();
+    if (creds.token && sebiMejoraRuntime.prefsLoadedForUser !== (creds.userId || 'anon')) {
+      try {
+        const res = await api('/api/preferences');
+        if (res?.preferences?.sebiMejora) {
+          sebiMejoraRuntime.savedPrefs = res.preferences.sebiMejora;
+          sebiMejoraRuntime.prefsLoadedForUser = creds.userId || 'anon';
+        }
+      } catch {}
+    }
+    return apiMod;
+  }
+
+  async function resolvePlayingMediaCategory(itemId) {
+    const cleanId = String(itemId || '').replace(/-/g, '').toLowerCase();
+    if (cleanId && playbackCategories.has(cleanId)) {
+      return playbackCategories.get(cleanId);
+    }
+    const creds = getCurrentJellyfinCredentials();
+    if (!cleanId || !creds.token || !creds.userId) return 'movies';
+    try {
+      const r = await window.fetch(
+        `${window.location.origin}/Users/${encodeURIComponent(creds.userId)}/Items/${encodeURIComponent(itemId)}?Fields=Path,Genres`,
+        { headers: { 'X-Emby-Token': creds.token } }
+      );
+      if (r.ok) {
+        const info = await r.json();
+        const p = String(info?.Path || '').replace(/\\/g, '/').toLowerCase();
+        const genres = Array.isArray(info?.Genres) ? info.Genres.map((g) => String(g).toLowerCase()) : [];
+        let cat = 'movies';
+        if (p.includes('/anime/') || genres.includes('anime')) cat = 'anime';
+        else if (p.includes('/series/') || info?.Type === 'Episode' || info?.Type === 'Series') cat = 'series';
+        else if (p.includes('/movies/') || info?.Type === 'Movie') cat = 'movies';
+        rememberPlaybackCategory(itemId, cat);
+        return cat;
+      }
+    } catch {}
+    return 'movies';
+  }
+
+  function updateSebiMejoraButtonVisual() {
+    const btn = document.getElementById('sebitv-sebimejora-btn');
+    if (!btn) return;
+    const cap = sebiMejoraRuntime.cap;
+    const isActive =
+      Boolean(cap?.supported) &&
+      (sebiMejoraRuntime.session.fps !== 'original' || sebiMejoraRuntime.session.quality !== 'original');
+    const isStruggling = Boolean(isActive && sebiMejoraRuntime.telemetry?.gpuStruggling);
+    const isUnsupported = Boolean(cap && !cap.supported);
+
+    btn.classList.toggle('is-active', isActive);
+    btn.classList.toggle('is-warning', isStruggling);
+    btn.classList.toggle('is-unsupported', isUnsupported);
+    const nextTitle = isUnsupported
+      ? cap.message || 'SebiMejora no compatible en este ordenador'
+      : isActive
+        ? `SebiMejora activa (${SEBIMEJORA_CAT_LABELS[sebiMejoraRuntime.session.category] || 'Vídeo'})`
+        : 'SebiMejora (Fluidez y Calidad en tu PC)';
+    if (btn.title !== nextTitle) btn.title = nextTitle;
+  }
+
+  function updateSebiMejoraTelemetryDom() {
+    const pop = document.getElementById('sebitv-sebimejora-popover');
+    if (!pop || !sebiMejoraRuntime.popoverOpen) return;
+    const telBox = pop.querySelector('#sebitv-sm-telemetry');
+    const warnBox = pop.querySelector('#sebitv-sm-gpu-warn');
+    if (!telBox) return;
+    const t = sebiMejoraRuntime.telemetry;
+    const isActive =
+      Boolean(sebiMejoraRuntime.cap?.supported) &&
+      (sebiMejoraRuntime.session.fps !== 'original' || sebiMejoraRuntime.session.quality !== 'original');
+    if (!isActive || !t) {
+      if (!telBox.hidden) telBox.hidden = true;
+      if (warnBox && !warnBox.hidden) warnBox.hidden = true;
+      return;
+    }
+    if (telBox.hidden) telBox.hidden = false;
+    const modelLabel =
+      t.fpsMode === 'original'
+        ? 'Sin interpolación'
+        : t.modelStatus === 'ready'
+          ? 'RIFE 4.25 IA'
+          : t.modelStatus === 'loading'
+            ? 'Cargando RIFE 4.25…'
+            : 'Flujo óptico WebGPU';
+    const fpsText =
+      t.fpsMode === 'original'
+        ? `${t.sourceFps || 24} FPS (Original)`
+        : `${t.measuredFps || '—'} FPS reales${t.displayHz ? ` · Pantalla ${t.displayHz} Hz` : ''}`;
+    const resText =
+      t.videoWidth && t.outWidth
+        ? `${t.videoWidth}×${t.videoHeight} → ${t.outWidth}×${t.outHeight} · ${t.upscalerName}`
+        : t.upscalerName;
+    const nextSummary = `${fpsText}\n${resText}\nMotor: ${modelLabel}`;
+    if (telBox.dataset.prev !== nextSummary) {
+      telBox.dataset.prev = nextSummary;
+      telBox.innerHTML = `
+        <div class="sebitv-sm-tel-row"><span>Fluidez</span><strong>${esc(fpsText)}</strong></div>
+        <div class="sebitv-sm-tel-row"><span>Imagen</span><strong>${esc(resText)}</strong></div>
+        <div class="sebitv-sm-tel-row"><span>Motor PC</span><strong>${esc(modelLabel)}</strong></div>
+      `;
+    }
+    if (warnBox) {
+      const showWarn = Boolean(t.gpuStruggling);
+      if (warnBox.hidden === showWarn) warnBox.hidden = !showWarn;
+      if (showWarn) {
+        const msg = `Tu GPU va justa con este ajuste (${t.measuredFps} FPS reales frente a ${t.targetFps} FPS). Mantenemos tu selección.`;
+        if (warnBox.dataset.prev !== msg) {
+          warnBox.dataset.prev = msg;
+          warnBox.textContent = msg;
+        }
+      }
+    }
+  }
+
+  async function applySebiMejoraLiveSession() {
+    updateSebiMejoraButtonVisual();
+    const video = document.querySelector('video.htmlvideoplayer');
+    if (!video || !sebiMejoraRuntime.cap?.supported) return;
+    const apiMod = await loadSebiMejora();
+    if (!apiMod) return;
+    if (!sebiMejoraRuntime.engine) {
+      sebiMejoraRuntime.engine = apiMod.createEngine({
+        apiBase: API_BASE,
+        onTelemetry: (tel) => {
+          sebiMejoraRuntime.telemetry = tel;
+          updateSebiMejoraButtonVisual();
+          updateSebiMejoraTelemetryDom();
+        },
+      });
+    }
+    const { category, fps, quality } = sebiMejoraRuntime.session;
+    try {
+      await sebiMejoraRuntime.engine.attach(video, { category, fps, quality });
+    } catch (err) {
+      console.warn('[SebiMejora] Error iniciando motor WebGPU:', err?.message || err);
+    }
+  }
+
+  function closeSebiMejoraPopover() {
+    sebiMejoraRuntime.popoverOpen = false;
+    document.getElementById('sebitv-sebimejora-popover')?.remove();
+  }
+
+  function renderSebiMejoraPopover() {
+    document.getElementById('sebitv-sebimejora-popover')?.remove();
+    const cap = sebiMejoraRuntime.cap || { isPcBrowser: true, supported: false, message: 'Tu ordenador no es compatible con SebiMejora.' };
+    const { category, fps, quality } = sebiMejoraRuntime.session;
+    const supported = Boolean(cap.supported);
+    const active = supported && (fps !== 'original' || quality !== 'original');
+
+    const pop = document.createElement('div');
+    pop.id = 'sebitv-sebimejora-popover';
+    pop.className = `sebitv-sm-popover ${supported ? '' : 'is-unsupported'}`;
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'SebiMejora');
+    pop.innerHTML = `
+      <div class="sebitv-sm-pop-head">
+        <div class="sebitv-sm-pop-title">
+          ${ico('sparkle', 'sm')}
+          <strong>SebiMejora</strong>
+          <span class="sebitv-sm-pill">En tu PC</span>
+          <span class="sebitv-sm-cat-badge">${esc(SEBIMEJORA_CAT_LABELS[category] || 'Vídeo')}</span>
+        </div>
+        <button type="button" class="sebitv-sm-pop-close" id="sebitv-sm-pop-close" aria-label="Cerrar">${ico('close', 'sm')}</button>
+      </div>
+      ${
+        !supported
+          ? `<div class="sebitv-sm-notice" role="status">${ico('warning', 'sm')}<span>${esc(
+              cap.message || 'Tu ordenador o navegador no es compatible con SebiMejora.'
+            )}</span></div>`
+          : ''
+      }
+      <label class="sebitv-sm-toggle-row ${supported ? '' : 'is-disabled'}">
+        <span>Activar SebiMejora en este vídeo</span>
+        <input type="checkbox" id="sebitv-sm-live-toggle" ${active ? 'checked' : ''} ${supported ? '' : 'disabled'}>
+      </label>
+      <div class="sebitv-sm-pop-fields">
+        <div class="sebitv-form-group" style="margin-bottom:10px;">
+          <label for="sebitv-sm-live-fps">Fluidez (FPS / Hercios)</label>
+          <select class="sebitv-select" id="sebitv-sm-live-fps" ${supported ? '' : 'disabled'}>
+            ${SEBIMEJORA_FPS_OPTS.map((o) => `<option value="${esc(o.v)}" ${o.v === fps ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="sebitv-form-group" style="margin-bottom:0;">
+          <label for="sebitv-sm-live-quality">Calidad / Reescalado</label>
+          <select class="sebitv-select" id="sebitv-sm-live-quality" ${supported ? '' : 'disabled'}>
+            ${SEBIMEJORA_QUAL_OPTS.map((o) => `<option value="${esc(o.v)}" ${o.v === quality ? 'selected' : ''}>${esc(o.l)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="sebitv-sm-telemetry" id="sebitv-sm-telemetry" hidden></div>
+      <div class="sebitv-sm-gpu-warn" id="sebitv-sm-gpu-warn" role="status" hidden></div>
+      <div class="sebitv-sm-pop-foot">
+        <span class="sebitv-sm-pop-hint" id="sebitv-sm-save-status">Solo para este vídeo</span>
+        <button type="button" class="sebitv-pill-btn secondary" id="sebitv-sm-save-pref" ${supported ? '' : 'disabled'}>
+          Guardar en preferencias
+        </button>
+      </div>
+    `;
+
+    const stopEvt = (e) => e.stopPropagation();
+    ['click', 'mousedown', 'mouseup', 'pointerdown', 'keydown'].forEach((ev) => pop.addEventListener(ev, stopEvt));
+
+    const host = document.querySelector('#videoOsdPage') || document.body;
+    host.appendChild(pop);
+
+    pop.querySelector('#sebitv-sm-pop-close').onclick = () => closeSebiMejoraPopover();
+
+    const toggleEl = pop.querySelector('#sebitv-sm-live-toggle');
+    const fpsEl = pop.querySelector('#sebitv-sm-live-fps');
+    const qualEl = pop.querySelector('#sebitv-sm-live-quality');
+    const saveBtn = pop.querySelector('#sebitv-sm-save-pref');
+    const statusEl = pop.querySelector('#sebitv-sm-save-status');
+
+    const syncFromControls = async () => {
+      const nextFps = fpsEl.value;
+      const nextQual = qualEl.value;
+      sebiMejoraRuntime.session.fps = nextFps;
+      sebiMejoraRuntime.session.quality = nextQual;
+      if (nextFps !== 'original') sebiMejoraRuntime.session.lastActiveFps = nextFps;
+      if (nextQual !== 'original') sebiMejoraRuntime.session.lastActiveQuality = nextQual;
+      toggleEl.checked = nextFps !== 'original' || nextQual !== 'original';
+      statusEl.textContent = 'Solo para este vídeo';
+      statusEl.style.color = '';
+      await applySebiMejoraLiveSession();
+      updateSebiMejoraTelemetryDom();
+    };
+
+    toggleEl.onchange = async () => {
+      if (!supported) return;
+      if (toggleEl.checked) {
+        let nextFps = sebiMejoraRuntime.session.lastActiveFps || '60';
+        let nextQual = sebiMejoraRuntime.session.lastActiveQuality || '1080p';
+        if (nextFps === 'original' && nextQual === 'original') {
+          nextFps = '60';
+          nextQual = '1080p';
+        }
+        fpsEl.value = nextFps;
+        qualEl.value = nextQual;
+      } else {
+        if (fpsEl.value !== 'original') sebiMejoraRuntime.session.lastActiveFps = fpsEl.value;
+        if (qualEl.value !== 'original') sebiMejoraRuntime.session.lastActiveQuality = qualEl.value;
+        fpsEl.value = 'original';
+        qualEl.value = 'original';
+      }
+      await syncFromControls();
+    };
+
+    fpsEl.onchange = syncFromControls;
+    qualEl.onchange = syncFromControls;
+
+    saveBtn.onclick = async () => {
+      if (!supported) return;
+      const cat = sebiMejoraRuntime.session.category || 'movies';
+      const basePrefs = sebiMejoraRuntime.savedPrefs || {
+        movies: { fps: 'original', quality: 'original' },
+        series: { fps: 'original', quality: 'original' },
+        anime: { fps: 'original', quality: 'original' },
+      };
+      const nextAll = {
+        ...basePrefs,
+        [cat]: { fps: sebiMejoraRuntime.session.fps, quality: sebiMejoraRuntime.session.quality },
+      };
+      saveBtn.disabled = true;
+      try {
+        const res = await api('/api/preferences', {
+          method: 'POST',
+          body: JSON.stringify({ sebiMejora: nextAll }),
+        });
+        if (res?.preferences?.sebiMejora) {
+          sebiMejoraRuntime.savedPrefs = res.preferences.sebiMejora;
+        }
+        statusEl.textContent = `Guardado en ${SEBIMEJORA_CAT_PLURAL[cat] || 'Preferencias'}`;
+        statusEl.style.color = 'var(--sebi-green)';
+      } catch (err) {
+        statusEl.textContent = err?.message || 'Error al guardar';
+        statusEl.style.color = 'var(--sebi-red)';
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+
+    updateSebiMejoraTelemetryDom();
+  }
+
+  function teardownSebiMejoraPlayer() {
+    closeSebiMejoraPopover();
+    document.getElementById('sebitv-sebimejora-btn')?.remove();
+    if (sebiMejoraRuntime.engine) {
+      sebiMejoraRuntime.engine.detach();
+    }
+    sebiMejoraRuntime.activeVideo = null;
+    sebiMejoraRuntime.activeItemId = '';
+    sebiMejoraRuntime.initKey = '';
+    sebiMejoraRuntime.telemetry = null;
+  }
+
+  function syncSebiMejoraPlayer() {
+    if (!isQuickPcBrowser()) return;
+    const inVideo = /^#!?\/video\b/.test(window.location.hash) && Boolean(getCurrentJellyfinCredentials().token);
+    if (!inVideo) {
+      if (
+        sebiMejoraRuntime.activeVideo ||
+        document.getElementById('sebitv-sebimejora-btn') ||
+        document.getElementById('sebitv-sebimejora-popover')
+      ) {
+        teardownSebiMejoraPlayer();
+      }
+      return;
+    }
+
+    const controls = document.querySelector('#videoOsdPage .osdControls .buttons') || document.querySelector('.osdControls');
+    const video = document.querySelector('video.htmlvideoplayer');
+    if (!controls || !video) return;
+
+    if (!controls.querySelector('#sebitv-sebimejora-btn')) {
+      document.getElementById('sebitv-sebimejora-btn')?.remove();
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'sebitv-sebimejora-btn';
+      btn.className = 'paper-icon-button-light sebitv-sm-osd-btn';
+      btn.title = 'SebiMejora (Fluidez y Calidad en tu PC)';
+      btn.setAttribute('aria-label', 'SebiMejora');
+      btn.innerHTML = `${ico('sparkle')}<span class="sebitv-sm-dot" aria-hidden="true"></span>`;
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await ensureSebiMejoraReady();
+        if (sebiMejoraRuntime.popoverOpen) {
+          closeSebiMejoraPopover();
+        } else {
+          sebiMejoraRuntime.popoverOpen = true;
+          renderSebiMejoraPopover();
+        }
+      };
+      const reportBtn = controls.querySelector('#sebitv-report-player');
+      if (reportBtn) controls.insertBefore(btn, reportBtn);
+      else controls.appendChild(btn);
+      updateSebiMejoraButtonVisual();
+    }
+
+    const itemId = video.currentSrc?.match(/\/Videos\/([a-f0-9-]{32,36})\//i)?.[1] || reportPlaybackId || '';
+    const initKey = `${itemId}:${video.currentSrc || ''}`;
+    if (sebiMejoraRuntime.activeVideo === video && sebiMejoraRuntime.initKey === initKey) {
+      return;
+    }
+    sebiMejoraRuntime.activeVideo = video;
+    sebiMejoraRuntime.activeItemId = itemId;
+    sebiMejoraRuntime.initKey = initKey;
+
+    (async () => {
+      const apiMod = await ensureSebiMejoraReady();
+      if (!apiMod || sebiMejoraRuntime.initKey !== initKey) return;
+      const category = await resolvePlayingMediaCategory(itemId);
+      if (sebiMejoraRuntime.initKey !== initKey) return;
+      const saved = sebiMejoraRuntime.savedPrefs?.[category] || { fps: 'original', quality: 'original' };
+      sebiMejoraRuntime.session = {
+        category,
+        fps: saved.fps || 'original',
+        quality: saved.quality || 'original',
+        lastActiveFps: saved.fps && saved.fps !== 'original' ? saved.fps : '60',
+        lastActiveQuality: saved.quality && saved.quality !== 'original' ? saved.quality : '1080p',
+      };
+      await applySebiMejoraLiveSession();
+      if (sebiMejoraRuntime.popoverOpen) renderSebiMejoraPopover();
+    })();
+  }
+
+  document.addEventListener('click', (event) => {
+    if (!sebiMejoraRuntime.popoverOpen) return;
+    const pop = document.getElementById('sebitv-sebimejora-popover');
+    const btn = document.getElementById('sebitv-sebimejora-btn');
+    if (pop && !pop.contains(event.target) && (!btn || !btn.contains(event.target))) {
+      closeSebiMejoraPopover();
+    }
+  });
+
+  /* =========================================================================
      6. Bucle de refresco en vivo y eventos de ciclo de vida del reproductor
      ========================================================================= */
   async function backgroundPoll() {
@@ -4967,6 +5554,7 @@
     injectProfileMenuOption();
     syncDashboardAdminButtons();
     syncPlayerReport();
+    syncSebiMejoraPlayer();
     syncHudVisibility();
     injectHomeDiscoverRows(false);
     hookNativeJellyfinSearch();
@@ -4975,6 +5563,7 @@
 
   window.addEventListener('hashchange', () => {
     syncHudVisibility();
+    syncSebiMejoraPlayer();
     setTimeout(onRouteOrDomChange, 250);
   });
 
@@ -4995,6 +5584,7 @@
       injectProfileMenuOption();
       syncDashboardAdminButtons();
       syncPlayerReport();
+      syncSebiMejoraPlayer();
       syncHudVisibility();
       if (window.location.hash !== state.lastHash) {
         state.lastHash = window.location.hash;
