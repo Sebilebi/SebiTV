@@ -143,6 +143,31 @@ export class SebiEngine {
     this.queueDrainRunning = false;
     this.qbitNoSeedConfigured = false;
     this.lastCompletedCleanupMs = 0;
+    this.hashToExtId = new Map(); // infoHash -> extId
+  }
+
+  #rememberExtCandidateHash(hash, cand) {
+    if (hash && cand?.extId) {
+      this.hashToExtId.set(String(hash).toLowerCase(), String(cand.extId).toLowerCase());
+    }
+  }
+
+  #addRejectedKey(rejectedSet, hash, cand = null) {
+    const h = hash ? String(hash).toLowerCase() : null;
+    if (h) {
+      rejectedSet.add(h);
+      const extId = cand?.extId ? String(cand.extId).toLowerCase() : this.hashToExtId.get(h);
+      if (extId) rejectedSet.add(`ext:${extId}`);
+    } else if (cand?.extId) {
+      rejectedSet.add(`ext:${String(cand.extId).toLowerCase()}`);
+    }
+  }
+
+  #extraRejectedForHash(hash) {
+    const h = hash ? String(hash).toLowerCase() : null;
+    if (!h) return [];
+    const extId = this.hashToExtId.get(h);
+    return extId ? [h, `ext:${extId}`] : [h];
   }
 
   start() {
@@ -821,10 +846,14 @@ export class SebiEngine {
       en: 'audio Inglés',
       any: 'audio disponible',
     };
+    const otherLangNote =
+      (stats?.languageRejected || 0) > 0
+        ? ` (hay ${stats.languageRejected} en otros idiomas en el Explorador de Versiones)`
+        : '';
     if (item.is_anime && prof.subPrimary !== 'off') {
-      return `No se encontraron torrents con semillas activas para tu perfil (${audLabels[prof.audioPrimary] || 'audio'} + subtítulos). Prueba con el Explorador de Versiones.`;
+      return `No se encontraron torrents con semillas activas para tu perfil (${audLabels[prof.audioPrimary] || 'audio'} + subtítulos)${otherLangNote}. Prueba con el Explorador de Versiones.`;
     }
-    return `No se encontraron torrents con semillas activas en ${audLabels[prof.audioPrimary] || 'el idioma configurado'}. Prueba con el Explorador de Versiones.`;
+    return `No se encontraron torrents con semillas activas en ${audLabels[prof.audioPrimary] || 'el idioma configurado'}${otherLangNote}. Prueba con el Explorador de Versiones.`;
   }
 
   async getRichCatalogItem(itemId, { userId = 'default' } = {}) {
@@ -1742,6 +1771,7 @@ export class SebiEngine {
     const attempts = candidates.slice(0, 8);
 
     let lastErr = null;
+    let skippedRejectedCount = 0;
     for (const cand of attempts) {
       const isManual = cand === manualCandidate;
       const beforeTryEp = this.db.getEpisodeById(ep.id);
@@ -1754,8 +1784,10 @@ export class SebiEngine {
           continue;
         }
         if (!isManual && resolved.infoHash && activeRejectedSet.has(resolved.infoHash.toLowerCase())) {
+          skippedRejectedCount++;
           continue;
         }
+        this.#rememberExtCandidateHash(resolved.infoHash, cand);
 
         logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           episodeId: ep.id,
@@ -1908,7 +1940,14 @@ export class SebiEngine {
 
     const current = this.db.getEpisodeById(ep.id);
     if (current?.status !== 'searching') return current;
-    const finalMsg = lastErr?.message || 'Error iniciando descarga en qBittorrent.';
+    if (!lastErr && skippedRejectedCount > 0) {
+      searchStats.rejectedHash = (searchStats.rejectedHash || 0) + skippedRejectedCount;
+    }
+    const finalMsg =
+      lastErr?.message ||
+      (skippedRejectedCount > 0
+        ? this.#buildNoCandidatesMessage(item, searchStats, uid)
+        : 'Error iniciando descarga en qBittorrent.');
     logger.error('ENGINE', 'episode.download.failed', `Fallo definitivo al iniciar descarga de "${item.title}" S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: ${finalMsg}`, {
       itemId: item.id,
       episodeId: ep.id,
@@ -2149,23 +2188,29 @@ export class SebiEngine {
       : new Set(JSON.parse(item.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
 
     let lastErr = null;
+    let skippedRejectedCount = 0;
     for (const cand of candidates.slice(0, 8)) {
       const beforeTryMov = this.db.getCatalogItemById(item.id);
       if (!beforeTryMov || beforeTryMov.status === 'virtual' || beforeTryMov.status === 'paused') {
         return this.getRichCatalogItem(item.id, { userId: uid });
       }
       try {
+        const resolved = await this.indexers.resolvePlayablePayload(cand);
+        if (!resolved.infoHash && !resolved.magnet && !resolved.torrentUrl) {
+          continue;
+        }
+        if (!manualCandidate && resolved.infoHash && activeMovRejectedSet.has(resolved.infoHash.toLowerCase())) {
+          skippedRejectedCount++;
+          continue;
+        }
+        this.#rememberExtCandidateHash(resolved.infoHash, cand);
         logger.info('QBIT', 'movie.try_candidate', `Probando candidato película "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           itemId: item.id,
           source: cand.source,
-          infoHash: cand.infoHash || null,
+          infoHash: resolved.infoHash || null,
           title: cand.title,
           seeders: cand.seeders,
         });
-        const resolved = await this.indexers.resolvePlayablePayload(cand);
-        if (resolved.infoHash && activeMovRejectedSet.has(resolved.infoHash.toLowerCase())) {
-          continue;
-        }
         await this.qbit.addTorrent({
           magnet: resolved.magnet,
           torrentUrl: resolved.torrentUrl,
@@ -2201,7 +2246,7 @@ export class SebiEngine {
             if (isRevealedEngScene || (realFileInfo.hasExplicitLatino && !realFileInfo.hasExplicitCastellano)) {
               await this.qbit.deleteTorrent(hash, true);
               if (hash) {
-                activeMovRejectedSet.add(hash.toLowerCase());
+                this.#addRejectedKey(activeMovRejectedSet, hash, cand);
                 this.db.updateMovieDownloadState(item.id, {
                   rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
                 });
@@ -2304,9 +2349,16 @@ export class SebiEngine {
       }
     }
 
+    if (!lastErr && skippedRejectedCount > 0) {
+      searchStats.rejectedHash = (searchStats.rejectedHash || 0) + skippedRejectedCount;
+    }
     this.db.updateMovieDownloadState(item.id, {
       status: 'error',
-      statusMessage: lastErr?.message || 'Error iniciando descarga de película.',
+      statusMessage:
+        lastErr?.message ||
+        (skippedRejectedCount > 0
+          ? this.#buildNoCandidatesMessage(item, searchStats, uid)
+          : 'Error iniciando descarga de película.'),
     });
     return this.getRichCatalogItem(item.id, { userId: uid });
   }
@@ -2415,7 +2467,9 @@ export class SebiEngine {
         if (!isDeadStalled) {
           const item = this.db.getCatalogItemById(ep.item_id);
           const alts = item
-            ? await this.searchEpisodeCandidates(item, ep, { extraRejectedHashes: [ep.torrent_hash.toLowerCase()] }).catch(() => [])
+            ? await this.searchEpisodeCandidates(item, ep, {
+                extraRejectedHashes: this.#extraRejectedForHash(ep.torrent_hash),
+              }).catch(() => [])
             : [];
           if (alts.length === 0) {
             this.noAltSlowKeys.add(stallKey);
@@ -2432,14 +2486,14 @@ export class SebiEngine {
           hash: ep.torrent_hash,
           dlSpeedKb: Math.round(dlSpeed / 1024),
         });
-        const rejected = JSON.parse(ep.rejected_hashes_json || '[]');
-        rejected.push(ep.torrent_hash.toLowerCase());
+        const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+        this.#addRejectedKey(rejectedSet, ep.torrent_hash);
         const oldHash = ep.torrent_hash;
         this.db.updateEpisodeState(ep.id, {
           status: 'missing',
           torrentHash: null,
           torrentFileIndex: null,
-          rejectedHashesJson: JSON.stringify(rejected),
+          rejectedHashesJson: JSON.stringify([...rejectedSet]),
         });
         if (
           this.db.countOtherActiveDownloadsUsingHash(oldHash, ep.id) === 0 &&
@@ -2543,7 +2597,7 @@ export class SebiEngine {
         this.stalledTracker.delete(stallKey);
         if (!isDeadStalled) {
           const alts = await this.searchMovieCandidates(movie, {
-            extraRejectedHashes: [movie.torrent_hash.toLowerCase()],
+            extraRejectedHashes: this.#extraRejectedForHash(movie.torrent_hash),
           }).catch(() => []);
           if (alts.length === 0) {
             this.noAltSlowKeys.add(stallKey);
@@ -2561,7 +2615,7 @@ export class SebiEngine {
           dlSpeedKb: Math.round(dlSpeed / 1024),
         });
         const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-        if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
+        this.#addRejectedKey(rejectedSet, movie.torrent_hash);
         const oldHash = movie.torrent_hash;
         this.db.updateMovieDownloadState(movie.id, {
           status: 'virtual',
@@ -2668,7 +2722,7 @@ export class SebiEngine {
             }
           );
           const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-          if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
+          this.#addRejectedKey(rejectedSet, ep.torrent_hash);
           const hashToClean = ep.torrent_hash;
           const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
           this.autoRetryCounts.set(`ep:${ep.id}`, retries);
@@ -2788,7 +2842,7 @@ export class SebiEngine {
             reason: evalResult.reason,
           });
           const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-          if (ep.torrent_hash) rejectedSet.add(ep.torrent_hash.toLowerCase());
+          this.#addRejectedKey(rejectedSet, ep.torrent_hash);
           const hashToClean = ep.torrent_hash;
           const retries = (this.autoRetryCounts.get(`ep:${ep.id}`) || 0) + 1;
           this.autoRetryCounts.set(`ep:${ep.id}`, retries);
@@ -2968,7 +3022,7 @@ export class SebiEngine {
             }
           );
           const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-          if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
+          this.#addRejectedKey(rejectedSet, movie.torrent_hash);
           const hashToClean = movie.torrent_hash;
           const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
           this.autoRetryCounts.set(`mov:${movie.id}`, retries);
@@ -3073,7 +3127,7 @@ export class SebiEngine {
             reason: evalResult.reason,
           });
           const rejectedSet = new Set(JSON.parse(movie.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
-          if (movie.torrent_hash) rejectedSet.add(movie.torrent_hash.toLowerCase());
+          this.#addRejectedKey(rejectedSet, movie.torrent_hash);
           const hashToClean = movie.torrent_hash;
           const retries = (this.autoRetryCounts.get(`mov:${movie.id}`) || 0) + 1;
           this.autoRetryCounts.set(`mov:${movie.id}`, retries);

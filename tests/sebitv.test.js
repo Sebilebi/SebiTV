@@ -13,7 +13,7 @@ import {
   parseNyaaRssXml,
   parseTorrentioStreams,
 } from '../src/indexers.js';
-import { scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
+import { matchesTitle, scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
 import { getPreferences, inspectReleaseLanguages, normalizeSebiMejora, savePreferences, SEBIMEJORA_OPTIONS } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
@@ -6229,6 +6229,230 @@ test('SebiMejora: clasificación de categoría en PlaybackInfo y rutas HTTP de s
     else process.env.SEBIMEJORA_ALLOW_LAZY_FETCH = prevLazy;
     if (prevJfUrl === undefined) delete process.env.JELLYFIN_URL;
     else process.env.JELLYFIN_URL = prevJfUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.1 (Reporte #3 Entrega al límite / Runner 2026): bloquea "Runner Runner" (2013) en títulos de 1 palabra, acumula stats.accepted y evita bucle/error genérico con ext.to rechazado', async () => {
+  // 1. Títulos de películas de 1 sola palabra >= 6 letras no deben colisionar con otra obra que empiece igual
+  assert.equal(
+    matchesTitle('Runner Runner [BluRay 1080 px][AC3 5.1-DTS Castellano-DTS 5.1 Ingles+Subs]', ['Entrega al límite', 'Runner'], { mediaType: 'movie' }),
+    false
+  );
+  assert.equal(matchesTitle('Runner 2 (2026) 1080p WEB-DL Castellano', ['Entrega al límite', 'Runner'], { mediaType: 'movie' }), false);
+  assert.equal(matchesTitle('Frozen II (2019) 1080p Castellano', ['Frozen'], { mediaType: 'movie' }), false);
+  assert.equal(matchesTitle('Avatar Fire and Ash 1080p Castellano', ['Avatar'], { mediaType: 'movie' }), false);
+  assert.equal(matchesTitle('Runner 2026 2160p WEBRip', ['Entrega al límite', 'Runner'], { mediaType: 'movie' }), true);
+  assert.equal(matchesTitle('Runner (2026) 1080p WEBRip 5.1 x264 -YTS', ['Entrega al límite', 'Runner'], { mediaType: 'movie' }), true);
+  assert.equal(matchesTitle('Runner [2026] (Alan Ritchson) BluRay x264', ['Entrega al límite', 'Runner'], { mediaType: 'movie' }), true);
+  assert.equal(matchesTitle('Haikyuu!! To the Top - 05 [1080p]', ['Haikyuu!!'], { mediaType: 'tv' }), true);
+  assert.equal(matchesTitle('Overlord III - 08 [1080p]', ['Overlord'], { mediaType: 'tv' }), true);
+  assert.equal(matchesTitle('Bleach 161 1080p', ['Bleach'], { mediaType: 'tv' }), true);
+
+  // 2. scoreAndFilterCandidates: rechaza "Runner Runner" (2013) tanto en perfil usuario como en la Lupa y acumula stats.accepted
+  const rawNormal = [
+    {
+      source: 'ext.to',
+      extId: '18438753',
+      title: 'Runner Runner [BluRay 1080 px][AC3 5.1-DTS Castellano-DTS 5.1 Ingles+Subs]',
+      seeders: 1,
+      sizeBytes: 11_780_000_000,
+      infoHash: null,
+    },
+  ];
+  const rawImdb = [
+    {
+      source: 'imdb:YTS',
+      title: 'Torrentio 4k — Runner 2026 2160p WEBRip | 👤 253 💾 4.37 GB ⚙️ YTS | 🇬🇧 / 🇪🇸',
+      seeders: 253,
+      sizeBytes: 4_370_000_000,
+      infoHash: 'fcf37664560a5349ece3ef1fec3e5f56a74a4dfb',
+      matchedExactImdbEpisode: true,
+    },
+    {
+      source: 'imdb:Cinecalidad',
+      title: 'Torrentio 1080p — Entrega.al.limite.2026.1080p-Dual-Lat | 👤 39 💾 2.83 GB ⚙️ Cinecalidad | Dual Audio / 🇲🇽',
+      seeders: 39,
+      sizeBytes: 2_830_000_000,
+      infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      matchedExactImdbEpisode: true,
+    },
+  ];
+
+  const statsProfile = {
+    raw: 0,
+    noSeeds: 0,
+    rejectedHash: 0,
+    titleMismatch: 0,
+    episodeOrYearMismatch: 0,
+    languageRejected: 0,
+    qualityRejected: 0,
+    accepted: 0,
+  };
+  const scoredNormal = scoreAndFilterCandidates(rawNormal, {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: ['Entrega al límite', 'Runner'],
+    year: 2026,
+    allLanguages: false,
+    statsOut: statsProfile,
+  });
+  const scoredImdb = scoreAndFilterCandidates(rawImdb, {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: ['Entrega al límite', 'Runner'],
+    year: 2026,
+    matchedByImdb: true,
+    allLanguages: false,
+    statsOut: statsProfile,
+  });
+  assert.equal(scoredNormal.length, 0);
+  assert.equal(scoredImdb.length, 0);
+  assert.equal(statsProfile.titleMismatch, 1);
+  assert.equal(statsProfile.languageRejected, 2);
+  assert.equal(statsProfile.accepted, 0);
+
+  // Lupa (allLanguages=true): acepta las 2 copias reales de 2026, rechaza Runner Runner (2013) y acumula stats.accepted
+  const statsLupa = { raw: 0, noSeeds: 0, rejectedHash: 0, titleMismatch: 0, episodeOrYearMismatch: 0, languageRejected: 0, qualityRejected: 0, accepted: 0 };
+  const lupaNormal = scoreAndFilterCandidates(
+    [
+      ...rawNormal,
+      {
+        source: 'knaben:yts',
+        title: 'Runner (2026) 1080p WEBRip 5.1 x264 -YTS',
+        seeders: 2014,
+        sizeBytes: 1_950_000_000,
+        infoHash: '115dd06d80fc0581b1f3b3926caac10aa5749df4',
+      },
+    ],
+    {
+      isAnime: false,
+      mediaType: 'movie',
+      acceptedTitles: ['Entrega al límite', 'Runner'],
+      year: 2026,
+      allLanguages: true,
+      statsOut: statsLupa,
+    }
+  );
+  const lupaImdb = scoreAndFilterCandidates(rawImdb, {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: ['Entrega al límite', 'Runner'],
+    year: 2026,
+    matchedByImdb: true,
+    allLanguages: true,
+    statsOut: statsLupa,
+  });
+  assert.equal(lupaNormal.length, 1);
+  assert.equal(lupaImdb.length, 2);
+  assert.equal(statsLupa.accepted, 3, 'stats.accepted debe acumular los aceptados de ambas pasadas');
+
+  // 3. Candidato ext.to ya rechazado por extId o cuyo infoHash resuelto ya estaba en rejected_hashes_json:
+  //    no debe repetirse ni terminar con "Error iniciando descarga de película."
+  const extBlocked = scoreAndFilterCandidates(
+    [
+      {
+        source: 'ext.to',
+        extId: '998877',
+        title: 'Entrega al limite (2026) [BluRay 1080p Castellano]',
+        seeders: 2,
+        sizeBytes: 5_000_000_000,
+        infoHash: null,
+      },
+    ],
+    {
+      isAnime: false,
+      mediaType: 'movie',
+      acceptedTitles: ['Entrega al límite', 'Runner'],
+      year: 2026,
+      rejectedHashes: ['ext:998877'],
+    }
+  );
+  assert.equal(extBlocked.length, 0);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-report3-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+  try {
+    const extHash = '85e589fca59e1a414884aabbd85bc0875c64392d';
+    let qbitAddCalls = 0;
+    let resolveCalls = 0;
+    const fakeIndexers = {
+      searchTorrentioByImdb: async () => rawImdb,
+      searchPeerflixByImdb: async () => [],
+      searchExt: async ({ query }) =>
+        query.includes('Entrega al limite 2026')
+          ? [
+              {
+                source: 'ext.to',
+                extId: '998877',
+                title: 'Entrega al limite (2026) [BluRay 1080p Castellano]',
+                seeders: 1,
+                sizeBytes: 5_000_000_000,
+                infoHash: null,
+                magnet: null,
+              },
+            ]
+          : [],
+      searchKnaben: async () => [],
+      searchApibay: async () => [],
+      searchProwlarr: async () => [],
+      resolvePlayablePayload: async (cand) => {
+        resolveCalls++;
+        return { ...cand, infoHash: extHash, magnet: `magnet:?xt=urn:btih:${extHash}` };
+      },
+    };
+    const fakeCatalog = {
+      getFullDetails: async () => ({
+        tmdbId: 1377237,
+        mediaType: 'movie',
+        isAnime: false,
+        imdbId: 'tt31349844',
+        title: 'Entrega al límite',
+        originalTitle: 'Runner',
+        searchTitles: ['Entrega al límite', 'Runner'],
+        year: 2026,
+        runtimeMinutes: 97,
+        seasons: [],
+        episodes: [],
+      }),
+    };
+    const fakeQbit = {
+      addTorrent: async () => {
+        qbitAddCalls++;
+      },
+      waitForFilesMetadata: async () => [],
+      deleteTorrent: async () => {},
+    };
+    const fakeJellyfin = {
+      findItemByTmdb: async () => null,
+      refreshLibraries: async () => {},
+    };
+
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: fakeCatalog,
+      indexers: fakeIndexers,
+      qbit: fakeQbit,
+      jellyfin: fakeJellyfin,
+    });
+
+    const reg = await engine.ensureRegistered('movie', 1377237);
+    // Simular que el hash de ext.to ya se había estancado y rechazado previamente (sin extId aún en JSON)
+    db.updateMovieDownloadState(reg.id, {
+      status: 'virtual',
+      rejectedHashesJson: JSON.stringify([extHash]),
+    });
+
+    const result = await engine.requestMovieDownload(1377237, { userId: 'oskar123', isAutoRetry: true });
+    assert.equal(qbitAddCalls, 0, 'No debe volver a añadir a qBittorrent un hash ya rechazado');
+    assert.equal(resolveCalls, 1);
+    assert.equal(result.status, 'error');
+    assert.notEqual(result.status_message, 'Error iniciando descarga de película.');
+    assert.match(result.status_message, /Español Castellano/i);
+    assert.match(result.status_message, /hay 2 en otros idiomas/i);
+  } finally {
+    db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

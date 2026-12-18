@@ -46,7 +46,7 @@ export function cleanSearchQueryTitle(title = '') {
     .trim();
 }
 
-export function matchesTitle(releaseTitle, acceptedTitles = []) {
+export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 'tv' } = {}) {
   const normRelease = normalizeText(releaseTitle);
   const releaseTokens = new Set(normRelease.split(' ').filter(Boolean));
 
@@ -94,15 +94,17 @@ export function matchesTitle(releaseTitle, acceptedTitles = []) {
       const w = words[0];
       const startMatch = coreTitle.match(new RegExp(`^${w}(?![a-z0-9])(.*)$`, 'i'));
       if (!startMatch) continue;
-      if (w.length <= 5) {
+      if (w.length <= 5 || mediaType === 'movie') {
         const rest = startMatch[1] || '';
-        const validShortFollow =
+        const romanFollow = mediaType === 'movie' ? '' : '|ii\\b|iii\\b|iv\\b|v\\b';
+        const validSingleWordFollow =
           rest === '' ||
-          /^\s*[-–:|(\[_]/.test(rest) ||
-          /^[\s.]+(?:s?\d{1,2}[ex]\d{1,3}|s\d{1,2}\b|e\d{1,3}\b|(?:19|20)\d{2}\b|\d{3,4}[pi]\b|4k\b|uhd\b|hdr\w*\b|dv\b|imax\b|season\b|temporada\b|cap(?:itulo)?\b|complete\b|completa\b|integrale\b|batch\b|pack\b|ii\b|iii\b|iv\b|v\b|part\b|parte\b|cour\b|ova\b|oad\b|special\b|movie\b|the\s+movie\b|film\b|web(?:-?dl|rip)?\b|bluray\b|bdrip\b|brrip\b|remux\b|bdremux\b|hdtv\b|dvdrip\b|microhd\b|x26[45]\b|h\.?26[45]\b|hevc\b|av1\b|multi\w*\b|dual\w*\b|castellano\b|spanish\b|espa[ñn]ol\b|latino\b|german\b|deutsch\b|english\b|french\b|italian\b)/i.test(
-            rest
-          );
-        if (!validShortFollow) continue;
+          /^\s*[-–—:|(\[_!?,]/.test(rest) ||
+          new RegExp(
+            `^[\\s.]+(?:s?\\d{1,2}[ex]\\d{1,3}|s\\d{1,2}\\b|e\\d{1,3}\\b|ep\\.?\\s*\\d+\\b|(?:0\\d|\\d{3,4})\\b|\\d{3,4}[pi]\\b|4k\\b|uhd\\b|hdr\\w*\\b|dv\\b|sdr\\b|imax\\b|season\\b|temporada\\b|cap(?:itulo)?\\b|complete\\b|completa\\b|integrale\\b|batch\\b|pack\\b${romanFollow}|part\\b|parte\\b|cour\\b|ova\\b|oad\\b|special\\b|movie\\b|the\\s+movie\\b|film\\b|pelicula\\b|web(?:-?dl|rip)?\\b|blu-?ray\\b|bdrip\\b|brrip\\b|remux\\b|bdremux\\b|hdtv\\b|dvdrip\\b|microhd\\b|hdrip\\b|amzn\\b|nf\\b|dsnp\\b|atvp\\b|hmax\\b|v\\d+\\b|extended\\b|unrated\\b|remastered\\b|directors?[\\s._-]*cut\\b|x26[45]\\b|h\\.?26[45]\\b|hevc\\b|av1\\b|aac\\b|ac3\\b|ddp?5\\b|dts\\b|atmos\\b|10bit\\b|multi\\w*\\b|dual\\w*\\b|castellano\\b|spanish\\b|espa[ñn]ol\\b|latino\\b|german\\b|deutsch\\b|english\\b|french\\b|italian\\b|japanese\\b|vose\\b|sub\\w*\\b|esub\\b)`,
+            'i'
+          ).test(rest);
+        if (!validSingleWordFollow) continue;
       }
       return true;
     }
@@ -729,7 +731,11 @@ export function scoreAndFilterCandidates(candidates, context) {
       stats.noSeeds++;
       continue;
     }
-    if (cand.infoHash && rejectedSet.has(cand.infoHash.toLowerCase())) {
+    const candExtKey = cand.extId ? `ext:${String(cand.extId).toLowerCase()}` : null;
+    if (
+      (cand.infoHash && rejectedSet.has(cand.infoHash.toLowerCase())) ||
+      (candExtKey && rejectedSet.has(candExtKey))
+    ) {
       stats.rejectedHash++;
       continue;
     }
@@ -761,7 +767,7 @@ export function scoreAndFilterCandidates(candidates, context) {
       /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || '')) &&
       matchesDistinctiveAnchor;
 
-    if (!isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles)) {
+    if (!isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles, { mediaType })) {
       stats.titleMismatch++;
       continue;
     }
@@ -1091,7 +1097,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     });
   }
 
-  stats.accepted = scored.length;
+  stats.accepted = (stats.accepted || 0) + scored.length;
   return scored.sort((a, b) => b.score - a.score);
 }
 
