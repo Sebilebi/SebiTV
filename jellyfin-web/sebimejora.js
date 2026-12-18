@@ -121,7 +121,174 @@
       return sign | ((mant + 0x00001000) >> 13);
     }
     if (exp >= 31) return sign | 0x7bff;
-    return sign | (exp << 10) | ((mant + 0x00001000) >> 13);
+    return sign | ((exp << 10) + ((mant + 0x00001000) >> 13));
+  }
+
+  /**
+   * Analiza diferencia global y por bloques (8x6) sobre luminancia reducida (64x36)
+   * para distinguir con precisión frames repetidos de anime (on twos/threes), micro-movimiento
+   * (boca/ojos) y cortes de escena reales, tolerando ruido de compresión H.264/HEVC.
+   */
+  function analyzeFrameDiff(prevLuma, currLuma, w = 64, h = 36, category = 'anime') {
+    if (!prevLuma || !currLuma || prevLuma.length !== currLuma.length || !currLuma.length) {
+      return { mad: 1, peakBlockMad: 1, changedBlocksRatio: 1, isDuplicate: false, isSceneCut: false };
+    }
+    const cols = 8;
+    const rows = 6;
+    const bw = Math.max(1, Math.floor(w / cols));
+    const bh = Math.max(1, Math.floor(h / rows));
+    let totalDiff = 0;
+    let peakBlockMad = 0;
+    let changedBlocks = 0;
+    let totalBlocks = 0;
+
+    for (let by = 0; by < rows; by++) {
+      const y0 = by * bh;
+      const y1 = by === rows - 1 ? h : y0 + bh;
+      for (let bx = 0; bx < cols; bx++) {
+        const x0 = bx * bw;
+        const x1 = bx === cols - 1 ? w : x0 + bw;
+        let bDiff = 0;
+        let bCnt = 0;
+        for (let y = y0; y < y1; y++) {
+          const rowOff = y * w;
+          for (let x = x0; x < x1; x++) {
+            const d = Math.abs(currLuma[rowOff + x] - prevLuma[rowOff + x]);
+            bDiff += d;
+            bCnt++;
+          }
+        }
+        totalDiff += bDiff;
+        const bMad = bCnt ? bDiff / (bCnt * 255) : 0;
+        if (bMad > peakBlockMad) peakBlockMad = bMad;
+        if (bMad > 0.055) changedBlocks++;
+        totalBlocks++;
+      }
+    }
+
+    const mad = totalDiff / (currLuma.length * 255);
+    const changedBlocksRatio = totalBlocks ? changedBlocks / totalBlocks : 0;
+    const isSceneCut = mad > 0.165 || (mad > 0.11 && changedBlocksRatio > 0.72);
+    const isDuplicate =
+      !isSceneCut &&
+      (category === 'anime'
+        ? mad < 0.0085 && peakBlockMad < 0.026
+        : mad < 0.0032 && peakBlockMad < 0.012);
+
+    return { mad, peakBlockMad, changedBlocksRatio, isDuplicate, isSceneCut };
+  }
+
+  /**
+   * Rastreador de cadencia temporal para anime (ones/twos/threes) y cine (24/30 FPS):
+   * - Evita el efecto "doble velocidad + trompicón" al extender cada transición única
+   *   a lo largo de su duración real (p. ej. 83.4 ms en anime a 12 dibujos/s, 125 ms a 8 dibujos/s).
+   * - Usa reloj de medios suavizado (PLL) para eliminar el jitter 3:2 pulldown de monitores de 60/144 Hz.
+   */
+  class AnimeCadenceTracker {
+    constructor(category = 'anime') {
+      this.category = category;
+      this.reset();
+    }
+
+    setCategory(category) {
+      this.category = category || 'movies';
+    }
+
+    reset() {
+      this.initialized = false;
+      this.baseFrameSec = 1 / 23.976;
+      this.lastRawMediaTime = -1;
+      this.lastUniqueMediaTime = -1;
+      this.consecutiveDups = 0;
+      this.transitionStartMedia = 0;
+      this.transitionDurationSec = this.baseFrameSec;
+      this.isCutHold = false;
+      // Reloj continuo PLL para eliminar jitter 3:2 de rVFC
+      this.pllAnchorPerf = 0;
+      this.pllAnchorMedia = 0;
+      this.pllRate = 1;
+      this.pllActive = false;
+    }
+
+    onFrame(mediaTime, nowMs, diff, playbackRate = 1) {
+      const rate = Math.max(0.25, Number(playbackRate) || 1);
+      const tSec = Number.isFinite(mediaTime) && mediaTime >= 0 ? mediaTime : nowMs / 1000;
+      if (this.lastRawMediaTime >= 0) {
+        const rawDt = tSec - this.lastRawMediaTime;
+        if (rawDt > 0.008 && rawDt < 0.085) {
+          this.baseFrameSec = this.baseFrameSec * 0.88 + rawDt * 0.12;
+        } else if (rawDt < -0.08 || rawDt > 2.0) {
+          this.reset();
+        }
+      }
+      this.lastRawMediaTime = tSec;
+
+      // Sincronización PLL suave del reloj de medios (sin saltos por 3:2 pulldown)
+      if (!this.pllActive || Math.abs(rate - this.pllRate) > 0.01) {
+        this.pllAnchorPerf = nowMs;
+        this.pllAnchorMedia = tSec;
+        this.pllRate = rate;
+        this.pllActive = true;
+      } else {
+        const predicted = this.pllAnchorMedia + ((nowMs - this.pllAnchorPerf) / 1000) * this.pllRate;
+        const err = tSec - predicted;
+        if (Math.abs(err) > 0.25) {
+          this.pllAnchorPerf = nowMs;
+          this.pllAnchorMedia = tSec;
+        } else {
+          // Corrección suave del 10% por frame: elimina jitter de ±8ms sin acumular deriva
+          this.pllAnchorMedia = predicted + err * 0.1;
+          this.pllAnchorPerf = nowMs;
+        }
+      }
+
+      if (!this.initialized) {
+        this.initialized = true;
+        this.lastUniqueMediaTime = tSec;
+        this.consecutiveDups = 0;
+        this.transitionStartMedia = tSec;
+        this.transitionDurationSec = this.baseFrameSec;
+        this.isCutHold = true;
+        return { action: 'init', cadenceFrames: 1, durationSec: this.baseFrameSec };
+      }
+
+      if (diff?.isSceneCut) {
+        this.lastUniqueMediaTime = tSec;
+        this.consecutiveDups = 0;
+        this.transitionStartMedia = tSec;
+        this.transitionDurationSec = this.baseFrameSec;
+        this.isCutHold = true;
+        return { action: 'cut', cadenceFrames: 1, durationSec: this.baseFrameSec };
+      }
+
+      if (diff?.isDuplicate) {
+        this.consecutiveDups++;
+        return { action: 'hold', cadenceFrames: this.consecutiveDups + 1, durationSec: this.transitionDurationSec };
+      }
+
+      // Nuevo fotograma único real
+      let cadenceFrames = 1;
+      if (this.category === 'anime') {
+        if (this.consecutiveDups === 1) cadenceFrames = 2;
+        else if (this.consecutiveDups === 2) cadenceFrames = 3;
+        else cadenceFrames = 1; // 0 dups (pan 24fps) o >=3 dups (reanudación tras plano fijo)
+      }
+      const durationSec = Math.max(0.014, cadenceFrames * this.baseFrameSec);
+      this.lastUniqueMediaTime = tSec;
+      this.consecutiveDups = 0;
+      this.transitionStartMedia = tSec;
+      this.transitionDurationSec = durationSec;
+      this.isCutHold = false;
+      return { action: 'transition', cadenceFrames, durationSec };
+    }
+
+    getAlpha(nowMs, playbackRate = 1) {
+      if (!this.initialized || this.isCutHold || !this.pllActive) return 1.0;
+      const rate = Math.max(0.25, Number(playbackRate) || 1);
+      const smoothMedia = this.pllAnchorMedia + ((nowMs - this.pllAnchorPerf) / 1000) * rate;
+      const elapsed = smoothMedia - this.transitionStartMedia;
+      return Math.max(0, Math.min(1, elapsed / Math.max(0.012, this.transitionDurationSec)));
+    }
   }
 
   function parseSafetensors(arrayBuffer) {
@@ -468,9 +635,99 @@
     }
   `;
 
+  // Warp exacto a resolución completa de trabajo (align_corners=True) antes de downsampling en IFBlock 1..4
+  // Usa 5 storage buffers (<= límite universal WebGPU de 8 por etapa): 1 pase para (img0,f0) y 1 pase para (img1,f1)
+  const WGSL_WARP_FULL = /* wgsl */ `
+    struct WarpParams {
+      w: u32,
+      h: u32,
+      useFlow1: u32,
+      pad1: u32,
+    };
+    @group(0) @binding(0) var<storage, read> srcImg: array<vec4<f32>>;
+    @group(0) @binding(1) var<storage, read> srcFeat: array<vec4<f32>>;
+    @group(0) @binding(2) var<storage, read> flowBuf: array<vec4<f32>>;
+    @group(0) @binding(3) var<storage, read_write> dstImg: array<vec4<f32>>;
+    @group(0) @binding(4) var<storage, read_write> dstFeat: array<vec4<f32>>;
+    @group(0) @binding(5) var<uniform> p: WarpParams;
+
+    fn sampleV4(buf: ptr<storage, array<vec4<f32>>, read>, x: f32, y: f32) -> vec4<f32> {
+      let cx = clamp(x, 0.0, f32(p.w - 1u));
+      let cy = clamp(y, 0.0, f32(p.h - 1u));
+      let x0 = u32(floor(cx));
+      let y0 = u32(floor(cy));
+      let x1 = min(x0 + 1u, p.w - 1u);
+      let y1 = min(y0 + 1u, p.h - 1u);
+      let fx = cx - f32(x0);
+      let fy = cy - f32(y0);
+      let v00 = (*buf)[y0 * p.w + x0];
+      let v10 = (*buf)[y0 * p.w + x1];
+      let v01 = (*buf)[y1 * p.w + x0];
+      let v11 = (*buf)[y1 * p.w + x1];
+      return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+    }
+
+    @compute @workgroup_size(8, 8, 1)
+    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+      if (gid.x >= p.w || gid.y >= p.h) { return; }
+      let idx = gid.y * p.w + gid.x;
+      let fl = flowBuf[idx];
+      let fx = select(fl.x, fl.z, p.useFlow1 != 0u);
+      let fy = select(fl.y, fl.w, p.useFlow1 != 0u);
+      let sx = f32(gid.x) + fx;
+      let sy = f32(gid.y) + fy;
+      dstImg[idx] = sampleV4(&srcImg, sx, sy);
+      dstFeat[idx] = sampleV4(&srcFeat, sx, sy);
+    }
+  `;
+
+  // Suavizado bilateral 3x3 del campo de flujo (preserva bordes de movimiento y elimina micro-temblor neuronal)
+  const WGSL_SMOOTH_FLOW = /* wgsl */ `
+    struct SmoothParams {
+      w: u32,
+      h: u32,
+      pad0: u32,
+      pad1: u32,
+    };
+    @group(0) @binding(0) var<storage, read> inFlow: array<vec4<f32>>;
+    @group(0) @binding(1) var<storage, read_write> outFlow: array<vec4<f32>>;
+    @group(0) @binding(2) var<uniform> p: SmoothParams;
+
+    @compute @workgroup_size(8, 8, 1)
+    fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+      if (gid.x >= p.w || gid.y >= p.h) { return; }
+      let cx = i32(gid.x);
+      let cy = i32(gid.y);
+      let center = inFlow[gid.y * p.w + gid.x];
+      var acc = center;
+      var wSum = 1.0;
+
+      for (var dy = -1; dy <= 1; dy = dy + 1) {
+        let ny = u32(clamp(cy + dy, 0, i32(p.h) - 1));
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+          if (dx == 0 && dy == 0) { continue; }
+          let nx = u32(clamp(cx + dx, 0, i32(p.w) - 1));
+          let nb = inFlow[ny * p.w + nx];
+          let diff = nb - center;
+          let d2 = dot(diff, diff);
+          // Preservar discontinuidades reales de movimiento entre personaje y fondo
+          let w = exp(-d2 * 0.45) * select(0.5, 0.75, dx == 0 || dy == 0);
+          acc = acc + nb * w;
+          wSum = wSum + w;
+        }
+      }
+
+      var fl = acc / wSum;
+      // Zona muerta subpíxel para suprimir ruido residual en zonas planas
+      let mag = length(fl.xy) + length(fl.zw);
+      let gate = smoothstep(0.16, 0.55, mag);
+      outFlow[gid.y * p.w + gid.x] = fl * gate;
+    }
+  `;
+
   // Empaqueta y escala (align_corners=False) la entrada de cada IFBlock:
   // block0 (isFirst=1): [img0(3), img1(3), f0(4), f1(4), t(1), pad(1)] -> 4 vec4 (16 ch)
-  // block1..4 (isFirst=0): [warp(img0)(3), warp(img1)(3), warp(f0)(4), warp(f1)(4), t(1), mask(1), feat(8), flow/scale(4)] -> 7 vec4 (28 ch)
+  // block1..4 (isFirst=0): [wImg0(3), wImg1(3), wf0(4), wf1(4), t(1), mask(1), feat(8), flow/scale(4)] -> 7 vec4 (28 ch)
   const WGSL_PACK_IFBLOCK_INPUT = /* wgsl */ `
     struct PackParams {
       fullW: u32,
@@ -530,13 +787,13 @@
       let sx = (f32(gid.x) + 0.5) * p.scale - 0.5;
       let sy = (f32(gid.y) + 0.5) * p.scale - 0.5;
 
+      let i0 = sampleVec4(&img0Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
+      let i1 = sampleVec4(&img1Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
+      let f0 = sampleVec4(&f0Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
+      let f1 = sampleVec4(&f1Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
+
       if (p.isFirst != 0u) {
-        let i0 = sampleVec4(&img0Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
-        let i1 = sampleVec4(&img1Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
-        let f0 = sampleVec4(&f0Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
-        let f1 = sampleVec4(&f1Buf, sx, sy, p.fullW, p.fullH, 1u, 0u);
         let base = (gid.y * p.outW + gid.x) * 4u;
-        // [i0.r, i0.g, i0.b, i1.r], [i1.g, i1.b, f0.0, f0.1], [f0.2, f0.3, f1.0, f1.1], [f1.2, f1.3, t, 0]
         outBuf[base + 0u] = vec4<f32>(i0.x, i0.y, i0.z, i1.x);
         outBuf[base + 1u] = vec4<f32>(i1.y, i1.z, f0.x, f0.y);
         outBuf[base + 2u] = vec4<f32>(f0.z, f0.w, f1.x, f1.y);
@@ -544,23 +801,18 @@
         return;
       }
 
-      // Para block1..4, sampleamos flow en (sx, sy) y warpeamos img0/img1/f0/f1 con align_corners=True (px = sx + flow.x)
+      // img0Buf/img1Buf/f0Buf/f1Buf ya están warpeados a resolución completa por WGSL_WARP_FULL (paridad 100% IFNet)
       let fl = sampleVec4(&flowBuf, sx, sy, p.fullW, p.fullH, 1u, 0u);
-      let wi0 = sampleVec4(&img0Buf, sx + fl.x, sy + fl.y, p.fullW, p.fullH, 1u, 0u);
-      let wi1 = sampleVec4(&img1Buf, sx + fl.z, sy + fl.w, p.fullW, p.fullH, 1u, 0u);
-      let wf0 = sampleVec4(&f0Buf, sx + fl.x, sy + fl.y, p.fullW, p.fullH, 1u, 0u);
-      let wf1 = sampleVec4(&f1Buf, sx + fl.z, sy + fl.w, p.fullW, p.fullH, 1u, 0u);
       let m = sampleScalar(&maskBuf, sx, sy, p.fullW, p.fullH);
       let ft0 = sampleVec4(&featBuf, sx, sy, p.fullW, p.fullH, 2u, 0u);
       let ft1 = sampleVec4(&featBuf, sx, sy, p.fullW, p.fullH, 2u, 1u);
       let flScaled = fl / p.scale;
 
       let base = (gid.y * p.outW + gid.x) * 7u;
-      // 28 canales exactos: [wi0(3), wi1(3), wf0(4), wf1(4), t(1), mask(1), feat(8), flow/scale(4)]
-      outBuf[base + 0u] = vec4<f32>(wi0.x, wi0.y, wi0.z, wi1.x);
-      outBuf[base + 1u] = vec4<f32>(wi1.y, wi1.z, wf0.x, wf0.y);
-      outBuf[base + 2u] = vec4<f32>(wf0.z, wf0.w, wf1.x, wf1.y);
-      outBuf[base + 3u] = vec4<f32>(wf1.z, wf1.w, p.timestep, m);
+      outBuf[base + 0u] = vec4<f32>(i0.x, i0.y, i0.z, i1.x);
+      outBuf[base + 1u] = vec4<f32>(i1.y, i1.z, f0.x, f0.y);
+      outBuf[base + 2u] = vec4<f32>(f0.z, f0.w, f1.x, f1.y);
+      outBuf[base + 3u] = vec4<f32>(f1.z, f1.w, p.timestep, m);
       outBuf[base + 4u] = ft0;
       outBuf[base + 5u] = ft1;
       outBuf[base + 6u] = flScaled;
@@ -721,7 +973,10 @@
     }
   `;
 
-  // Síntesis a resolución nativa completa del vídeo con advección temporal continua t in [0, 1] + máscara de oclusión RIFE
+  // Síntesis a resolución nativa completa del vídeo con:
+  // - Bloqueo de regiones estáticas por píxel (elimina el temblor de 1-2 px / "cartoon wobble" en líneas quietas)
+  // - Advección temporal continua t in [0, 1] sobre el campo de flujo RIFE 4.25 suavizado
+  // - Guardia anti-fantasma por consistencia de warp en contornos finos de anime
   const WGSL_SYNTHESIZE_FRAME = /* wgsl */ `
     struct SynthParams {
       outW: u32,
@@ -730,7 +985,7 @@
       flowH: u32,
       t: f32,
       interpolate: u32,
-      pad0: u32,
+      isAnime: u32,
       pad1: u32,
     };
     struct SceneInfo {
@@ -792,24 +1047,53 @@
       return mix(mix(v00, v10, ax), mix(v01, v11, ax), ay);
     }
 
+    fn rgbDiff(a: vec3<f32>, b: vec3<f32>) -> f32 {
+      let d = abs(a - b);
+      return max(d.r, max(d.g, d.b));
+    }
+
     @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
+      let u1 = textureSampleLevel(tex1, samp, in.uv, 0.0).rgb;
       if (p.interpolate == 0u || sceneInfo.isSceneCut != 0u || sceneInfo.isDuplicate != 0u) {
-        return vec4<f32>(textureSampleLevel(tex1, samp, in.uv, 0.0).rgb, 1.0);
+        return vec4<f32>(u1, 1.0);
       }
       let t = clamp(p.t, 0.0, 1.0);
-      if (t <= 0.01) {
-        return vec4<f32>(textureSampleLevel(tex0, samp, in.uv, 0.0).rgb, 1.0);
+      let u0 = textureSampleLevel(tex0, samp, in.uv, 0.0).rgb;
+      if (t <= 0.008) {
+        return vec4<f32>(u0, 1.0);
       }
-      if (t >= 0.99) {
-        return vec4<f32>(textureSampleLevel(tex1, samp, in.uv, 0.0).rgb, 1.0);
+      if (t >= 0.992) {
+        return vec4<f32>(u1, 1.0);
+      }
+
+      // Bloqueo de píxeles estáticos: si el vecindario local no cambió entre frame0 y frame1,
+      // bloqueamos el flujo a 0 para evitar el bailoteo de 1-2 píxeles en personajes quietos y contornos de anime.
+      let stepUv = vec2<f32>(1.5 / f32(max(p.outW, 1u)), 1.5 / f32(max(p.outH, 1u)));
+      var localDiff = rgbDiff(u0, u1);
+      localDiff = max(localDiff, rgbDiff(textureSampleLevel(tex0, samp, in.uv + vec2<f32>(stepUv.x, 0.0), 0.0).rgb, textureSampleLevel(tex1, samp, in.uv + vec2<f32>(stepUv.x, 0.0), 0.0).rgb));
+      localDiff = max(localDiff, rgbDiff(textureSampleLevel(tex0, samp, in.uv - vec2<f32>(stepUv.x, 0.0), 0.0).rgb, textureSampleLevel(tex1, samp, in.uv - vec2<f32>(stepUv.x, 0.0), 0.0).rgb));
+      localDiff = max(localDiff, rgbDiff(textureSampleLevel(tex0, samp, in.uv + vec2<f32>(0.0, stepUv.y), 0.0).rgb, textureSampleLevel(tex1, samp, in.uv + vec2<f32>(0.0, stepUv.y), 0.0).rgb));
+      localDiff = max(localDiff, rgbDiff(textureSampleLevel(tex0, samp, in.uv - vec2<f32>(0.0, stepUv.y), 0.0).rgb, textureSampleLevel(tex1, samp, in.uv - vec2<f32>(0.0, stepUv.y), 0.0).rgb));
+
+      let fl0 = sampleFlow(in.uv);
+      let fl0Mag = length(fl0.xy) + length(fl0.zw);
+      let diffLo = select(0.014, 0.022, p.isAnime != 0u);
+      let diffHi = select(0.045, 0.065, p.isAnime != 0u);
+      let magLo = select(0.24, 0.35, p.isAnime != 0u);
+      let magHi = select(0.75, 1.05, p.isAnime != 0u);
+      let smallMotionGate = smoothstep(diffLo, diffHi, localDiff) * smoothstep(magLo, magHi, fl0Mag);
+      let coherentFlowGate = smoothstep(1.4, 2.8, fl0Mag);
+      let motionGate = max(smallMotionGate, coherentFlowGate);
+
+      if (motionGate < 0.002) {
+        // Región estática: devolvemos imagen original nítida sin warp ni temblor de líneas
+        return vec4<f32>(select(u0, u1, t >= 0.5), 1.0);
       }
 
       let invFlow = vec2<f32>(1.0 / f32(p.flowW - 1u), 1.0 / f32(p.flowH - 1u));
-      // Advección de 1 paso desde t hacia el punto medio t=0.5 donde RIFE estimó el campo de movimiento
-      let fl0 = sampleFlow(in.uv);
-      let velUv = (fl0.zw - fl0.xy) * invFlow;
+      let velUv = (fl0.zw - fl0.xy) * motionGate * invFlow;
       let midUv = clamp(in.uv + (0.5 - t) * velUv, vec2<f32>(0.0), vec2<f32>(1.0));
-      let fl = sampleFlow(midUv);
+      let fl = sampleFlow(midUv) * motionGate;
       let mLogit = sampleMask(midUv);
       let mSig = 1.0 / (1.0 + exp(-clamp(mLogit, -12.0, 12.0)));
 
@@ -818,11 +1102,20 @@
       let c0 = textureSampleLevel(tex0, samp, uv0, 0.0).rgb;
       let c1 = textureSampleLevel(tex1, samp, uv1, 0.0).rgb;
 
-      // Peso de oclusión modulado por tiempo: exacto mSig en t=0.5, suave hacia 1 en t=0 y hacia 0 en t=1
+      // Peso de oclusión temporal con guardia anti-fantasma cuando c0 y c1 discrepan en contornos finos
       let w0Num = (1.0 - t) * mSig;
       let w1Num = t * (1.0 - mSig);
-      let w0 = w0Num / max(w0Num + w1Num, 1e-5);
-      return vec4<f32>(mix(c1, c0, w0), 1.0);
+      var w0 = w0Num / max(w0Num + w1Num, 1e-5);
+
+      let warpErr = length(c0 - c1);
+      let errHi = select(0.55, 0.42, p.isAnime != 0u);
+      let ghostGuard = smoothstep(0.18, errHi, warpErr);
+      let crispW0 = select(0.0, 1.0, w0 >= 0.5);
+      w0 = mix(w0, crispW0, ghostGuard * 0.72);
+
+      let interpCol = mix(c1, c0, w0);
+      let staticCol = select(u0, u1, t >= 0.5);
+      return vec4<f32>(mix(staticCol, interpCol, motionGate), 1.0);
     }
   `;
 
@@ -1316,17 +1609,20 @@
       this.rifePlan = null;
       this.rifePlanBoundWeights = null;
 
-      // Estado temporal de fotogramas
+      // Estado temporal de fotogramas y cadencia de anime (ones/twos/threes)
       this.frameIndex = 0;
       this.hasPrevFrame = false;
       this.hasCurrFrame = false;
       this.lastFrameMediaTime = -1;
-      this.lastFrameArrivalMs = 0;
-      this.frameDurationMs = 1000 / 23.976;
       this.lastPresentMs = 0;
       this.lastSourceFrameCount = 0;
       this.flowSubmittedForPair = -1;
       this.needsRedraw = true;
+      this.cadence = new AnimeCadenceTracker('movies');
+      this.diffCanvas = null;
+      this.diffCtx = null;
+      this.prevUniqueLuma = null;
+      this.currLumaScratch = new Uint8Array(64 * 36);
 
       // Telemetría real (nunca rebaja ni desactiva la selección del usuario)
       this.presentTimes = [];
@@ -1374,6 +1670,8 @@
         capture: mkRender(WGSL_VIDEO_CAPTURE, 'rgba8unorm'),
         sceneAnalyze: mkCompute(WGSL_SCENE_ANALYZE),
         texToVec4: mkCompute(WGSL_TEX_TO_VEC4BUF),
+        warpFull: mkCompute(WGSL_WARP_FULL),
+        smoothFlow: mkCompute(WGSL_SMOOTH_FLOW),
         conv3x3: mkCompute(WGSL_CONV2D_3X3),
         deconv4x4: mkCompute(WGSL_CONV_TRANSPOSE_4X4_S2),
         packBlock: mkCompute(WGSL_PACK_IFBLOCK_INPUT),
@@ -1393,6 +1691,7 @@
         this.#bindVideoEvents();
       }
       this.category = category || 'movies';
+      this.cadence.setCategory(this.category);
       this.fpsMode = fps || 'original';
       this.qualityMode = quality || 'original';
 
@@ -1419,7 +1718,10 @@
     }
 
     async updateSettings({ category, fps, quality } = {}) {
-      if (category) this.category = category;
+      if (category) {
+        this.category = category;
+        this.cadence.setCategory(this.category);
+      }
       if (fps) this.fpsMode = fps;
       if (quality) this.qualityMode = quality;
       if (!this.video) return;
@@ -1453,6 +1755,12 @@
         this.hasCurrFrame = false;
         this.lastFrameMediaTime = -1;
         this.flowSubmittedForPair = -1;
+        this.prevUniqueLuma = null;
+        this.cadence.reset();
+        this.needsRedraw = true;
+      };
+      const onPauseOrPlay = () => {
+        this.cadence.pllActive = false;
         this.needsRedraw = true;
       };
       const onMeta = () => {
@@ -1468,6 +1776,9 @@
       bind(this.video, 'seeking', onSeek);
       bind(this.video, 'seeked', onSeek);
       bind(this.video, 'emptied', onSeek);
+      bind(this.video, 'pause', onPauseOrPlay);
+      bind(this.video, 'play', onPauseOrPlay);
+      bind(this.video, 'ratechange', onPauseOrPlay);
       bind(this.video, 'loadedmetadata', onMeta);
       bind(this.video, 'resize', onMeta);
       bind(window, 'resize', () => {
@@ -1616,7 +1927,12 @@
         this.res.img1Buf,
         this.res.f0Buf,
         this.res.f1Buf,
+        this.res.wImg0Buf,
+        this.res.wImg1Buf,
+        this.res.wf0Buf,
+        this.res.wf1Buf,
         this.res.flowBuf,
+        this.res.flowSmoothBuf,
         this.res.maskBuf,
         this.res.featBuf,
         this.res.blockInBuf,
@@ -1626,6 +1942,9 @@
         this.res.upscaleUniform,
         this.res.rcasUniform,
         this.res.texToVecUniform,
+        this.res.warpFull0Uniform,
+        this.res.warpFull1Uniform,
+        this.res.smoothFlowUniform,
         this.res.fallbackFlowUniform,
       ]) {
         destroyObj(buf);
@@ -1654,7 +1973,7 @@
         devicePixelRatio: window.devicePixelRatio || 1,
         maxDimension: capMax,
       });
-      const flowDims = computeFlowDimensions(vw, vh, 384);
+      const flowDims = computeFlowDimensions(vw, vh, 448);
 
       if (
         this.res &&
@@ -1707,18 +2026,25 @@
       const img1Buf = mkBuf(flowPix * 16);
       const f0Buf = mkBuf(flowPix * 16);
       const f1Buf = mkBuf(flowPix * 16);
+      const wImg0Buf = mkBuf(flowPix * 16);
+      const wImg1Buf = mkBuf(flowPix * 16);
+      const wf0Buf = mkBuf(flowPix * 16);
+      const wf1Buf = mkBuf(flowPix * 16);
       const flowBuf = mkBuf(flowPix * 16);
+      const flowSmoothBuf = mkBuf(flowPix * 16);
       const maskBuf = mkBuf(flowPix * 4);
       const featBuf = mkBuf(flowPix * 32); // 2 vec4 = 8 ch
       // Buffer de entrada de IFBlock: máximo 28 ch (7 vec4) en block4 (scale=1)
       const blockInBuf = mkBuf(flowPix * 7 * 16);
       // Ping-pong scratch: máximo en block4.lastconv salida = (flowW/2)*(flowH/2) * 52 * 4 bytes = flowPix * 52 bytes
-      // y en encode cnn1/cnn2 = (flowW/2)*(flowH/2)*16*4 = flowPix * 16 bytes
       const scratchBytes = Math.max(flowPix * 64, 4 * 1024 * 1024);
       const scratchA = mkBuf(scratchBytes);
       const scratchB = mkBuf(scratchBytes);
 
       const texToVecUniform = createGpuBuffer(d, new Uint32Array([this.flowW, this.flowH, 0, 0]), GPUBufferUsage.UNIFORM);
+      const warpFull0Uniform = createGpuBuffer(d, new Uint32Array([this.flowW, this.flowH, 0, 0]), GPUBufferUsage.UNIFORM);
+      const warpFull1Uniform = createGpuBuffer(d, new Uint32Array([this.flowW, this.flowH, 1, 0]), GPUBufferUsage.UNIFORM);
+      const smoothFlowUniform = createGpuBuffer(d, new Uint32Array([this.flowW, this.flowH, 0, 0]), GPUBufferUsage.UNIFORM);
       const fallbackFlowUniform = createGpuBuffer(d, new Uint32Array([this.flowW, this.flowH, 0, 0]), GPUBufferUsage.UNIFORM);
       const synthUniform = mkBuf(32, GPUBufferUsage.UNIFORM);
       const upscaleUniform = mkBuf(32, GPUBufferUsage.UNIFORM);
@@ -1763,12 +2089,45 @@
             { binding: 0, resource: v0 },
             { binding: 1, resource: v1 },
             { binding: 2, resource: this.sampler },
-            { binding: 3, resource: { buffer: flowBuf } },
+            { binding: 3, resource: { buffer: flowSmoothBuf } },
             { binding: 4, resource: { buffer: maskBuf } },
             { binding: 5, resource: { buffer: sceneBuf } },
             { binding: 6, resource: { buffer: synthUniform } },
           ],
         }),
+      });
+
+      const warpFull0BG = d.createBindGroup({
+        layout: this.pipelines.warpFull.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: img0Buf } },
+          { binding: 1, resource: { buffer: f0Buf } },
+          { binding: 2, resource: { buffer: flowBuf } },
+          { binding: 3, resource: { buffer: wImg0Buf } },
+          { binding: 4, resource: { buffer: wf0Buf } },
+          { binding: 5, resource: { buffer: warpFull0Uniform } },
+        ],
+      });
+
+      const warpFull1BG = d.createBindGroup({
+        layout: this.pipelines.warpFull.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: img1Buf } },
+          { binding: 1, resource: { buffer: f1Buf } },
+          { binding: 2, resource: { buffer: flowBuf } },
+          { binding: 3, resource: { buffer: wImg1Buf } },
+          { binding: 4, resource: { buffer: wf1Buf } },
+          { binding: 5, resource: { buffer: warpFull1Uniform } },
+        ],
+      });
+
+      const smoothFlowBG = d.createBindGroup({
+        layout: this.pipelines.smoothFlow.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: flowBuf } },
+          { binding: 1, resource: { buffer: flowSmoothBuf } },
+          { binding: 2, resource: { buffer: smoothFlowUniform } },
+        ],
       });
 
       const fallbackFlowBG = d.createBindGroup({
@@ -1813,19 +2172,30 @@
         img1Buf,
         f0Buf,
         f1Buf,
+        wImg0Buf,
+        wImg1Buf,
+        wf0Buf,
+        wf1Buf,
         flowBuf,
+        flowSmoothBuf,
         maskBuf,
         featBuf,
         blockInBuf,
         scratchA,
         scratchB,
         texToVecUniform,
+        warpFull0Uniform,
+        warpFull1Uniform,
+        smoothFlowUniform,
         fallbackFlowUniform,
         synthUniform,
         upscaleUniform,
         rcasUniform,
         pairAB: bindPair(viewA, viewB),
         pairBA: bindPair(viewB, viewA),
+        warpFull0BG,
+        warpFull1BG,
+        smoothFlowBG,
         fallbackFlowBG,
         upscaleFromSynthBG,
         rcasPresentBG,
@@ -1920,6 +2290,23 @@
         const scale = scales[i];
         const bw = this.flowW / scale;
         const bh = this.flowH / scale;
+        if (i > 0) {
+          // Warp exacto a resolución completa de trabajo antes de downsampling (100% paridad IFNet_HDv3.py, <=5 buffers/etapa)
+          ops.push({
+            pipeline: this.pipelines.warpFull,
+            bg: r.warpFull0BG,
+            gx: Math.ceil(this.flowW / 8),
+            gy: Math.ceil(this.flowH / 8),
+            gz: 1,
+          });
+          ops.push({
+            pipeline: this.pipelines.warpFull,
+            bg: r.warpFull1BG,
+            gx: Math.ceil(this.flowW / 8),
+            gy: Math.ceil(this.flowH / 8),
+            gz: 1,
+          });
+        }
         const packData = new ArrayBuffer(32);
         const packU32 = new Uint32Array(packData);
         const packF32 = new Float32Array(packData);
@@ -1935,10 +2322,10 @@
         const packBG = d.createBindGroup({
           layout: this.pipelines.packBlock.getBindGroupLayout(0),
           entries: [
-            { binding: 0, resource: { buffer: r.img0Buf } },
-            { binding: 1, resource: { buffer: r.img1Buf } },
-            { binding: 2, resource: { buffer: r.f0Buf } },
-            { binding: 3, resource: { buffer: r.f1Buf } },
+            { binding: 0, resource: { buffer: i === 0 ? r.img0Buf : r.wImg0Buf } },
+            { binding: 1, resource: { buffer: i === 0 ? r.img1Buf : r.wImg1Buf } },
+            { binding: 2, resource: { buffer: i === 0 ? r.f0Buf : r.wf0Buf } },
+            { binding: 3, resource: { buffer: i === 0 ? r.f1Buf : r.wf1Buf } },
             { binding: 4, resource: { buffer: r.flowBuf } },
             { binding: 5, resource: { buffer: r.maskBuf } },
             { binding: 6, resource: { buffer: r.featBuf } },
@@ -1998,13 +2385,68 @@
         });
       }
 
+      // 3. Suavizado bilateral 3x3 final del campo de flujo (elimina micro-temblor neuronal en contornos quietos)
+      ops.push({
+        pipeline: this.pipelines.smoothFlow,
+        bg: r.smoothFlowBG,
+        gx: Math.ceil(this.flowW / 8),
+        gy: Math.ceil(this.flowH / 8),
+        gz: 1,
+      });
+
       this.rifePlan = { uniforms, ops };
       this.rifePlanBoundWeights = sharedRifeWeights;
+    }
+
+    #sampleSmallLuma() {
+      if (!this.video || this.video.readyState < 2) return null;
+      if (!this.diffCanvas && typeof document !== 'undefined') {
+        this.diffCanvas = document.createElement('canvas');
+        this.diffCanvas.width = 64;
+        this.diffCanvas.height = 36;
+        this.diffCtx = this.diffCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (!this.diffCtx) return null;
+      try {
+        this.diffCtx.drawImage(this.video, 0, 0, 64, 36);
+        const rgba = this.diffCtx.getImageData(0, 0, 64, 36).data;
+        const luma = this.currLumaScratch;
+        for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+          luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+        }
+        return luma;
+      } catch {
+        return null;
+      }
     }
 
     #captureCurrentVideoFrame(nowMs, mediaTime = null) {
       if (!this.device || !this.video || this.video.readyState < 2) return false;
       if (!this.#ensureResources()) return false;
+
+      const mt = mediaTime != null ? mediaTime : this.video.currentTime;
+      const wantFpsBoost = this.fpsMode !== 'original';
+      let decision = { action: 'transition', cadenceFrames: 1 };
+
+      if (wantFpsBoost && !this.video.paused) {
+        const luma = this.#sampleSmallLuma();
+        const diff =
+          luma && this.prevUniqueLuma
+            ? analyzeFrameDiff(this.prevUniqueLuma, luma, 64, 36, this.category)
+            : { isDuplicate: false, isSceneCut: false };
+        decision = this.cadence.onFrame(mt, nowMs, diff, this.video.playbackRate);
+        if (decision.action === 'hold' && this.hasCurrFrame) {
+          // Fotograma repetido de anime (on twos/threes): no sobrescribimos el par ni cortamos la transición
+          this.lastFrameMediaTime = mt;
+          return true;
+        }
+        if (luma) {
+          if (!this.prevUniqueLuma) this.prevUniqueLuma = new Uint8Array(luma.length);
+          this.prevUniqueLuma.set(luma);
+        }
+      } else {
+        this.cadence.onFrame(mt, nowMs, { isDuplicate: false, isSceneCut: false }, this.video.playbackRate);
+      }
 
       let extTex;
       try {
@@ -2013,7 +2455,7 @@
         return false;
       }
 
-      // Alternar entre frameA y frameB para conservar (prev, curr) sin copiar texturas
+      // Alternar entre frameA y frameB para conservar (prevUnique, currUnique) sin copiar texturas
       this.frameIndex = (this.frameIndex + 1) & 1;
       const targetView = this.frameIndex === 0 ? this.res.viewA : this.res.viewB;
 
@@ -2041,24 +2483,17 @@
       pass.draw(3);
       pass.end();
 
-      if (this.hasCurrFrame) {
+      if (this.hasCurrFrame && decision.action !== 'cut') {
         this.hasPrevFrame = true;
+      } else if (decision.action === 'cut') {
+        this.hasPrevFrame = false;
       }
       this.hasCurrFrame = true;
-
-      const mt = mediaTime != null ? mediaTime : this.video.currentTime;
-      if (this.lastFrameMediaTime >= 0) {
-        const dt = (mt - this.lastFrameMediaTime) * 1000;
-        if (dt > 8 && dt < 120) {
-          this.frameDurationMs = this.frameDurationMs * 0.85 + dt * 0.15;
-        }
-      }
       this.lastFrameMediaTime = mt;
-      this.lastFrameArrivalMs = nowMs;
       this.lastSourceFrameCount++;
 
-      // Si hay par de frames y la interpolación está activa, calculamos flujo (RIFE 4.25 o respaldo) UNA vez por par
-      if (this.hasPrevFrame && this.fpsMode !== 'original') {
+      // Si hay par de frames únicos reales y la interpolación está activa, calculamos flujo UNA vez por transición
+      if (this.hasPrevFrame && wantFpsBoost && decision.action === 'transition') {
         const pair = this.frameIndex === 0 ? this.res.pairBA : this.res.pairAB;
         const cpass = encoder.beginComputePass();
         cpass.setPipeline(this.pipelines.sceneAnalyze);
@@ -2081,6 +2516,9 @@
           cpass.setPipeline(this.pipelines.fallbackFlow);
           cpass.setBindGroup(0, this.res.fallbackFlowBG);
           cpass.dispatchWorkgroups(Math.ceil(this.flowW / 8), Math.ceil(this.flowH / 8), 1);
+          cpass.setPipeline(this.pipelines.smoothFlow);
+          cpass.setBindGroup(0, this.res.smoothFlowBG);
+          cpass.dispatchWorkgroups(Math.ceil(this.flowW / 8), Math.ceil(this.flowH / 8), 1);
         }
         cpass.end();
         this.flowSubmittedForPair = this.lastSourceFrameCount;
@@ -2094,13 +2532,12 @@
     #presentFrame(nowMs) {
       if (!this.device || !this.res || !this.ctx || !this.hasCurrFrame) return;
 
-      const hasValidFlow = this.hasPrevFrame && this.flowSubmittedForPair === this.lastSourceFrameCount;
+      const hasValidFlow =
+        this.hasPrevFrame && !this.cadence.isCutHold && this.flowSubmittedForPair === this.lastSourceFrameCount;
       const wantInterp = this.fpsMode !== 'original' && hasValidFlow && !this.video.paused && !this.video.ended;
       if (this.video.paused && !this.needsRedraw) return;
       this.needsRedraw = false;
-      const rate = Math.max(0.25, Number(this.video.playbackRate) || 1);
-      const effectiveDur = Math.max(12, this.frameDurationMs / rate);
-      const alpha = wantInterp ? Math.max(0, Math.min(1, (nowMs - this.lastFrameArrivalMs) / effectiveDur)) : 1.0;
+      const alpha = wantInterp ? this.cadence.getAlpha(nowMs, this.video.playbackRate) : 1.0;
 
       const synthData = new ArrayBuffer(32);
       const sU32 = new Uint32Array(synthData);
@@ -2111,6 +2548,7 @@
       sU32[3] = this.flowH;
       sF32[4] = alpha;
       sU32[5] = wantInterp ? 1 : 0;
+      sU32[6] = this.category === 'anime' ? 1 : 0;
       this.device.queue.writeBuffer(this.res.synthUniform, 0, synthData);
 
       const upMode = this.qualityMode === 'original' ? 0 : this.category === 'anime' ? 2 : 1;
@@ -2258,7 +2696,8 @@
     getTelemetry() {
       const active = this.isEffectActive() && this.running;
       const measuredFps = active ? this.presentTimes.length : 0;
-      const sourceFps = this.frameDurationMs > 0 ? Math.round((1000 / this.frameDurationMs) * 10) / 10 : 0;
+      const baseSec = this.cadence?.baseFrameSec || 1 / 23.976;
+      const sourceFps = baseSec > 0 ? Math.round((1 / baseSec) * 10) / 10 : 0;
       const displayHz = this.estimatedDisplayHz || 60;
       let targetFps = sourceFps;
       if (this.fpsMode === '60') targetFps = Math.min(60, displayHz);
@@ -2330,6 +2769,8 @@
     detectPcBrowser,
     computeTargetResolution,
     computeFlowDimensions,
+    analyzeFrameDiff,
+    AnimeCadenceTracker,
     f16ToF32,
     f32ToF16,
     parseSafetensors,

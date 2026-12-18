@@ -6021,11 +6021,11 @@ test('SebiMejora: detección estricta de navegador PC, cálculo de resoluciones 
   assert.equal(neverDownscale.enhanceOnly, true);
 
   // 3. Dimensiones de flujo RIFE siempre múltiplos de 64
-  const flow169 = sm.computeFlowDimensions(1920, 1080, 384);
+  const flow169 = sm.computeFlowDimensions(1920, 1080, 448);
   assert.equal(flow169.width % 64, 0);
   assert.equal(flow169.height % 64, 0);
-  assert.equal(flow169.width, 384);
-  assert.equal(flow169.height, 192);
+  assert.equal(flow169.width, 448);
+  assert.equal(flow169.height, 256);
 
   // 4. Parser safetensors + empaquetado Conv2d / ConvTranspose2d con plegado de beta
   const wConv = new Uint16Array(4 * 3 * 3 * 3);
@@ -6081,6 +6081,44 @@ test('SebiMejora: detección estricta de navegador PC, cálculo de resoluciones 
   // ob=0, kIdx=1*4+3=7, ib=0, oj=1 (oc=1), lane 2 (ic=2) -> u32 offset = (7*1 + 0)*8 + 1*2 + 1 = 59 (low16)
   const deconvWord = packedDeconv.packedWeights[7 * 8 + 1 * 2 + 1];
   assert.ok(Math.abs(sm.f16ToF32(deconvWord & 0xffff) - -0.75) < 1e-3);
+
+  // 5. Detección de frames repetidos de anime (on twos/threes), micro-movimiento de boca, corte de escena y cadencia PLL
+  const baseLuma = new Uint8Array(64 * 36).fill(100);
+  const noisyDupLuma = new Uint8Array(64 * 36);
+  for (let i = 0; i < noisyDupLuma.length; i++) noisyDupLuma[i] = 100 + ((i % 3) - 1); // ruido compresión ±1
+  const dupDiff = sm.analyzeFrameDiff(baseLuma, noisyDupLuma, 64, 36, 'anime');
+  assert.equal(dupDiff.isDuplicate, true);
+  assert.equal(dupDiff.isSceneCut, false);
+
+  // Movimiento pequeño localizado (ej. boca hablando en 1 bloque): NO debe marcarse como duplicado
+  const mouthLuma = new Uint8Array(baseLuma);
+  for (let y = 12; y < 18; y++) for (let x = 24; x < 32; x++) mouthLuma[y * 64 + x] = 220;
+  const mouthDiff = sm.analyzeFrameDiff(baseLuma, mouthLuma, 64, 36, 'anime');
+  assert.equal(mouthDiff.isDuplicate, false);
+  assert.equal(mouthDiff.isSceneCut, false);
+
+  // Corte de escena completo
+  const cutLuma = new Uint8Array(64 * 36).fill(210);
+  const cutDiff = sm.analyzeFrameDiff(baseLuma, cutLuma, 64, 36, 'anime');
+  assert.equal(cutDiff.isSceneCut, true);
+  assert.equal(cutDiff.isDuplicate, false);
+
+  // Cadencia de anime "on twos" [A1, A2, B1, B2, C1, C2] a 24 FPS:
+  // B1 debe transicionar en ~83.3 ms (2 frames), B2 debe devolver 'hold' sin congelar, y alpha en B2 debe ser ~0.50 (velocidad 1.0x)
+  const tracker = new sm.AnimeCadenceTracker('anime');
+  const dt = 1 / 24;
+  assert.equal(tracker.onFrame(0 * dt, 1000 + 0 * 41.67, { isDuplicate: false, isSceneCut: false }).action, 'init');
+  assert.equal(tracker.onFrame(1 * dt, 1000 + 1 * 41.67, { isDuplicate: true, isSceneCut: false }).action, 'hold');
+  const b1 = tracker.onFrame(2 * dt, 1000 + 2 * 41.67, { isDuplicate: false, isSceneCut: false });
+  assert.equal(b1.action, 'transition');
+  assert.equal(b1.cadenceFrames, 2);
+  assert.ok(Math.abs(b1.durationSec - 2 * dt) < 0.005);
+  // Al llegar B2 (41.67ms después de B1), el duplicado se mantiene y alpha va justo por la mitad (~0.50), NO a 1.0 (sin doble velocidad)
+  assert.equal(tracker.onFrame(3 * dt, 1000 + 3 * 41.67, { isDuplicate: true, isSceneCut: false }).action, 'hold');
+  const alphaMid = tracker.getAlpha(1000 + 3 * 41.67, 1);
+  assert.ok(alphaMid > 0.42 && alphaMid < 0.58, `alpha esperado ~0.50 en B2, obtenido ${alphaMid}`);
+  const alphaEnd = tracker.getAlpha(1000 + 4 * 41.67, 1);
+  assert.ok(alphaEnd > 0.92 && alphaEnd <= 1.0, `alpha esperado ~1.0 al llegar C1, obtenido ${alphaEnd}`);
 });
 
 test('SebiMejora: clasificación de categoría en PlaybackInfo y rutas HTTP de script, modelo y preferencias', async () => {
