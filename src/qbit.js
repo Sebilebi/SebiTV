@@ -72,7 +72,7 @@ export class QbitClient {
 
     const tryAdd = async (urls) => {
       try {
-        await this.#request('/api/v2/torrents/add', {
+        const res = await this.#request('/api/v2/torrents/add', {
           method: 'POST',
           form: {
             urls,
@@ -82,20 +82,33 @@ export class QbitClient {
             firstLastPiecePrio: 'true',
           },
         });
+        const text = await res.text().catch(() => '');
+        if (text && text.trim().startsWith('{')) {
+          try {
+            const data = JSON.parse(text);
+            const firstId = Array.isArray(data?.added_torrent_ids) ? data.added_torrent_ids[0] : null;
+            if (typeof firstId === 'string' && /^[a-f0-9]{40}$/i.test(firstId.trim())) {
+              return { addedHash: firstId.trim().toLowerCase() };
+            }
+          } catch {
+            // ignorar JSON parcial
+          }
+        }
+        return {};
       } catch (err) {
         // En qBittorrent v5.x, HTTP 409 significa que ese mismo infoHash ya está añadido en el cliente
         if (!String(err.message).includes('HTTP 409')) {
           throw err;
         }
+        return {};
       }
     };
 
     try {
-      await tryAdd(primaryUrl);
+      return await tryAdd(primaryUrl);
     } catch (err) {
       if (torrentUrl && magnet && primaryUrl === torrentUrl) {
-        await tryAdd(magnet);
-        return;
+        return await tryAdd(magnet);
       }
       throw err;
     }

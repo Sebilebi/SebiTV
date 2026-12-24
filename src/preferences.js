@@ -408,7 +408,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
       /\[judas\]|\b(japanese|japon[eé]s|\bjpn\b|\bjap\b|erai-raws|subsplease|toonshub|ember|feibanyama|nandesuka|gekijou?[\s-]*ban)\b/i.test(
         t
       ) ||
-      (!hasVerifiedCastellano && !hasExplicitLatino && /⚙️\s*nyaasi\b/i.test(t)));
+      (!hasVerifiedCastellano && !hasExplicitLatino && /⚙️\s*(?:nyaasi|animetosho|nekobt)\b/i.test(t)));
 
   const isKnownEnglishGroup =
     !hasEsFlag &&

@@ -82,9 +82,12 @@ const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker-udp.gbitt.info:80/announce',
   'udp://tracker.bittor.pw:1337/announce',
   'udp://tracker.dler.org:6969/announce',
+  'udp://tracker2.dler.org:80/announce',
+  'http://tracker.dler.com:6969/announce',
   'udp://tracker.tryhackx.org:6969/announce',
+  'udp://tracker.bitsearch.to:1337/announce',
+  'udp://tracker.theoks.net:6969/announce',
   'http://nyaa.tracker.wf:7777/announce',
-  'http://tracker.bt4g.com:2095/announce',
 ];
 
 const UDP_SCRAPE_TRACKERS = [
@@ -321,7 +324,7 @@ export function parseNyaaRssXml(xml = '') {
 }
 
 const TORRENTIO_PROVIDERS =
-  'providers=yts,eztv,rarbg,1337x,thepiratebay,kickasstorrents,torrentgalaxy,magnetdl,nyaasi,tokyotosho,mejortorrent,wolfmax4k,cinecalidad';
+  'providers=yts,eztv,1337x,ext,thepiratebay,torrentgalaxy,uindex,knaben,magnetdl,nyaasi,animetosho,tokyotosho,nekobt,ilcorsaronero,mejortorrent,wolfmax4k,cinecalidad';
 
 /**
  * Parsea la respuesta JSON de addons Stremio (Torrentio / Peerflix) indexados por imdb_id,
@@ -754,6 +757,50 @@ export class IndexerHub {
       return out;
     } catch (err) {
       logger.warn('INDEXER', 'apibay.error', `Fallo consultando Apibay: ${err.message}`, { query });
+      return [];
+    }
+  }
+
+  async searchSolidTorrents(query) {
+    if (!query || !String(query).trim()) return [];
+    try {
+      const url = `https://solidtorrents.to/api/v1/search?q=${encodeURIComponent(query)}&sort=seeders`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const items = Array.isArray(data?.results) ? data.results : [];
+      const nonVideoExtRe = /\.(epub|pdf|mobi|azw3|cbz|cbr|mp3|flac|m4a|exe|apk|dmg)$/i;
+      const out = items
+        .map((it) => {
+          const hash = normalizeInfoHash(it?.infohash || '');
+          const title = decodeHtmlEntities(String(it?.title || '').trim());
+          if (!hash || !title) return null;
+          if (Number(it?.category) === 9 || nonVideoExtRe.test(title)) return null;
+          const sizeBytes = Number(it?.size || 0);
+          const seeders = Number(it?.seeders ?? it?.swarm?.seeders ?? 0);
+          const leechers = Number(it?.leechers ?? it?.swarm?.leechers ?? 0);
+          return {
+            source: 'solidtorrents',
+            extId: null,
+            detailUrl: null,
+            title,
+            sizeBytes,
+            sizeStr: sizeBytes ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB` : '',
+            filesCount: 1,
+            seeders: Number.isFinite(seeders) ? Math.max(seeders, 0) : 0,
+            leechers: Number.isFinite(leechers) ? Math.max(leechers, 0) : 0,
+            magnet: buildMagnetFromHash(hash, title),
+            infoHash: hash,
+          };
+        })
+        .filter(Boolean);
+      logger.info('INDEXER', 'solidtorrents.search', `SolidTorrents devolvió ${out.length} resultados`, { query });
+      return out;
+    } catch (err) {
+      logger.warn('INDEXER', 'solidtorrents.error', `Fallo consultando SolidTorrents: ${err.message}`, { query });
       return [];
     }
   }

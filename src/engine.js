@@ -831,7 +831,7 @@ export class SebiEngine {
     return summarizeProfileRule(getPreferences(this.db, userId), Boolean(isAnime));
   }
 
-  #buildNoCandidatesMessage(item, stats = null, userId = null) {
+  #buildNoCandidatesMessage(item, stats = null, userId = null, { timedOutCount = 0 } = {}) {
     const prefs = getPreferences(this.db, userId);
     const prof = item.is_anime ? prefs.anime : prefs.regular;
     const qLabels = { '4k': '4K UHD', '1080p': '1080p', '720p': '720p', sd: 'SD' };
@@ -850,6 +850,15 @@ export class SebiEngine {
       (stats?.languageRejected || 0) > 0
         ? ` (hay ${stats.languageRejected} en otros idiomas en el Explorador de Versiones)`
         : '';
+    if (timedOutCount > 0) {
+      const targetDesc =
+        item.is_anime && prof.subPrimary !== 'off'
+          ? `${audLabels[prof.audioPrimary] || 'audio'} + subtítulos`
+          : audLabels[prof.audioPrimary] || 'el idioma configurado';
+      const srcWord = timedOutCount === 1 ? 'La fuente encontrada' : `Ninguna de las ${timedOutCount} fuentes encontradas`;
+      const verb = timedOutCount === 1 ? 'no tiene' : 'tiene';
+      return `${srcWord} en ${targetDesc} ${verb} semillas activas ahora mismo${otherLangNote}. Prueba con el Explorador de Versiones.`;
+    }
     if (item.is_anime && prof.subPrimary !== 'off') {
       return `No se encontraron torrents con semillas activas para tu perfil (${audLabels[prof.audioPrimary] || 'audio'} + subtítulos)${otherLangNote}. Prueba con el Explorador de Versiones.`;
     }
@@ -980,7 +989,6 @@ export class SebiEngine {
       const hashes = probePool.map((c) => c.infoHash).filter(Boolean);
       const liveMap = await this.indexers.scrapeUdpSeeders(hashes, isLupa ? 1800 : 2200).catch(() => new Map());
       if (liveMap.size > 0) {
-        const boost = isLupa ? 180 : 260;
         for (const c of probePool) {
           const live = c.infoHash ? liveMap.get(c.infoHash.toLowerCase()) : null;
           if (live && live.seeders > 0) {
@@ -988,6 +996,19 @@ export class SebiEngine {
             c.seeders = Math.max(c.seeders || 0, live.seeders);
             if (!c.liveVerifiedSeeds) {
               c.liveVerifiedSeeds = live.seeders;
+              // Graduar el impulso según semillas vivas reales: un enjambre sano (>=4) debe
+              // adelantarse a copias con 1 sola semilla que suele estar tras NAT/desconectada.
+              const boost = isLupa
+                ? live.seeders === 1
+                  ? 110
+                  : live.seeders <= 3
+                    ? 160
+                    : 180 + Math.min(140, Math.round(Math.log2(live.seeders) * 24))
+                : live.seeders === 1
+                  ? 150
+                  : live.seeders <= 3
+                    ? 220
+                    : 260 + Math.min(180, Math.round(Math.log2(live.seeders) * 32));
               c.score = (c.score || 0) + boost;
             }
           }
@@ -1184,6 +1205,15 @@ export class SebiEngine {
               return [];
             })
         );
+        // Consultar también por IMDb + episodio sin forzar "Castellano" (encuentra [Esp], Multi-Audio europeo y Lupa)
+        tasks.push(
+          this.indexers
+            .searchExt({ query: `S${s2}E${e2}`, category: 2, imdbId: item.imdb_id })
+            .then((r) => {
+              imdbTaggedResults.push(...r);
+              return [];
+            })
+        );
       }
       tasks.push(this.indexers.searchExt({ query: `${esAscii} S${s2}E${e2} Castellano`, category: 2 }));
       tasks.push(this.indexers.searchExt({ query: `${esAscii} ${ep.season_number}x${e2} Castellano`, category: 2 }));
@@ -1204,6 +1234,10 @@ export class SebiEngine {
       tasks.push(this.indexers.searchKnaben(`${esAscii} S${s2} Castellano`));
       tasks.push(this.indexers.searchApibay(`${esAscii} ${ep.season_number}x${e2} Castellano`));
       tasks.push(this.indexers.searchApibay(`${esAscii} S${s2}E${e2} Castellano`));
+      if (typeof this.indexers.searchSolidTorrents === 'function') {
+        tasks.push(this.indexers.searchSolidTorrents(`${esAscii} S${s2}E${e2} Castellano`));
+        tasks.push(this.indexers.searchSolidTorrents(`${esAscii} S${s2} Castellano`));
+      }
       tasks.push(this.indexers.searchProwlarr(`${esAscii} S${s2}E${e2} Castellano`, [5000]));
     }
 
@@ -1420,11 +1454,21 @@ export class SebiEngine {
               return [];
             })
         );
+        // Consultar también por IMDb sin forzar la palabra literal "Castellano" (encuentra [Esp], Spanish, Multi-Audio europeo y Lupa)
+        tasks.push(
+          this.indexers
+            .searchExt({ query: '', category: 1, imdbId: item.imdb_id })
+            .then((r) => {
+              imdbTagged.push(...r);
+              return [];
+            })
+        );
       }
       tasks.push(this.indexers.searchExt({ query: `${esAscii} ${item.year || ''} Castellano`.trim(), category: 1 }));
       tasks.push(this.indexers.searchExt({ query: `${esAscii} Castellano`, category: 1 }));
       if (origAscii !== esAscii) {
         tasks.push(this.indexers.searchExt({ query: `${origAscii} Castellano`, category: 1 }));
+        tasks.push(this.indexers.searchExt({ query: esAscii, category: 1 }));
         tasks.push(this.indexers.searchKnaben(`${origAscii} Castellano`));
         // Si el título está traducido al español, buscar sin tildes/":" ni "Castellano" forzado encuentra también rips [AC3 Spanish] / [Spanish-English]
         tasks.push(this.indexers.searchKnaben(esAscii));
@@ -1442,6 +1486,15 @@ export class SebiEngine {
       tasks.push(this.indexers.searchKnaben(`${esAscii} ${item.year || ''} Castellano`.trim()));
       tasks.push(this.indexers.searchKnaben(`${esAscii} Castellano`));
       tasks.push(this.indexers.searchApibay(`${esAscii} Castellano`));
+      if (typeof this.indexers.searchSolidTorrents === 'function') {
+        tasks.push(this.indexers.searchSolidTorrents(`${esAscii} Castellano`));
+        if (origAscii !== esAscii) {
+          tasks.push(this.indexers.searchSolidTorrents(esAscii));
+        }
+        if (allLanguages) {
+          tasks.push(this.indexers.searchSolidTorrents(`${origAscii} ${item.year || ''}`.trim()));
+        }
+      }
       tasks.push(this.indexers.searchProwlarr(`${esAscii} Castellano`, [2000]));
     }
 
@@ -1769,9 +1822,21 @@ export class SebiEngine {
 
     const activeRejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
     const attempts = candidates.slice(0, 8);
+    const persistEpRejection = (h, c) => {
+      if (h) this.#addRejectedKey(activeRejectedSet, h, c);
+      if (c?.infoHash && c.infoHash.toLowerCase() !== String(h || '').toLowerCase()) {
+        this.#addRejectedKey(activeRejectedSet, c.infoHash, c);
+      }
+      this.db.updateEpisodeState(ep.id, {
+        rejectedHashesJson: JSON.stringify([...activeRejectedSet]),
+      });
+    };
 
     let lastErr = null;
     let skippedRejectedCount = 0;
+    let triedCount = 0;
+    let metadataTimeouts = 0;
+    let manualNoAlternative = false;
     for (const cand of attempts) {
       const isManual = cand === manualCandidate;
       const beforeTryEp = this.db.getEpisodeById(ep.id);
@@ -1788,6 +1853,7 @@ export class SebiEngine {
           continue;
         }
         this.#rememberExtCandidateHash(resolved.infoHash, cand);
+        triedCount++;
 
         logger.info('QBIT', 'torrent.try_candidate', `Probando candidato "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           episodeId: ep.id,
@@ -1798,14 +1864,17 @@ export class SebiEngine {
           isPack: cand.isPack,
         });
 
-        await this.qbit.addTorrent({
+        const addRes = await this.qbit.addTorrent({
           magnet: resolved.magnet,
           torrentUrl: resolved.torrentUrl,
           savePath: '/data/downloads',
         });
 
-        const hash = resolved.infoHash;
+        const hash = addRes?.addedHash || resolved.infoHash;
         if (!hash) throw new Error('No se pudo determinar el infoHash del torrent añadido.');
+        if (addRes?.addedHash && resolved.infoHash && addRes.addedHash !== resolved.infoHash.toLowerCase()) {
+          this.#rememberExtCandidateHash(addRes.addedHash, cand);
+        }
 
         const files = await this.qbit.waitForFilesMetadata(hash, 20000);
         const afterMetaEp = this.db.getEpisodeById(ep.id);
@@ -1821,12 +1890,13 @@ export class SebiEngine {
               this.db.countOtherActiveMovieDownloadsUsingHash(hash, -1) === 0) {
             await this.qbit.deleteTorrent(hash, true);
           }
+          metadataTimeouts++;
+          persistEpRejection(hash, cand);
           lastErr = new Error('No se recibieron a tiempo los metadatos de la fuente.');
           logger.warn('QBIT', 'torrent.metadata_timeout', lastErr.message, {
             itemId: item.id, episodeId: ep.id, userId: uid, hash, source: cand.source,
           });
           if (isManual && !isUnreleasedFutureEpisode(ep)) {
-            activeRejectedSet.add(hash.toLowerCase());
             this.db.updateEpisodeState(ep.id, { statusMessage: 'La fuente seleccionada no responde. Buscando otra compatible…' });
             const alternatives = await this.searchEpisodeCandidates(item, ep, {
               userId: uid,
@@ -1840,6 +1910,7 @@ export class SebiEngine {
                 itemId: item.id, episodeId: ep.id, userId: uid, hash, alternatives: alternatives.length,
               });
             } else {
+              manualNoAlternative = true;
               lastErr = new Error('La fuente seleccionada no responde y no hay otra compatible con tu perfil.');
             }
           }
@@ -1862,6 +1933,7 @@ export class SebiEngine {
             availableFiles: files.slice(0, 15).map((f) => f.name),
           });
           await this.qbit.deleteTorrent(hash, true);
+          persistEpRejection(hash, cand);
           throw new Error('El torrent no contiene un archivo de vídeo correspondiente a este capítulo.');
         }
 
@@ -1876,6 +1948,7 @@ export class SebiEngine {
               ) && !realFileInfo.hasExplicitCastellano;
             if (isRevealedEngScene || (realFileInfo.hasExplicitLatino && !realFileInfo.hasExplicitCastellano)) {
               await this.qbit.deleteTorrent(hash, true);
+              persistEpRejection(hash, cand);
               throw new Error(`Archivo real descartado por idioma no Castellano (${targetFile.name}).`);
             }
           }
@@ -1888,6 +1961,7 @@ export class SebiEngine {
           });
         } catch (sizeErr) {
           await this.qbit.deleteTorrent(hash, true);
+          persistEpRejection(hash, cand);
           throw sizeErr;
         }
 
@@ -1943,11 +2017,13 @@ export class SebiEngine {
     if (!lastErr && skippedRejectedCount > 0) {
       searchStats.rejectedHash = (searchStats.rejectedHash || 0) + skippedRejectedCount;
     }
-    const finalMsg =
-      lastErr?.message ||
-      (skippedRejectedCount > 0
-        ? this.#buildNoCandidatesMessage(item, searchStats, uid)
-        : 'Error iniciando descarga en qBittorrent.');
+    const allEpTimedOut = !manualNoAlternative && triedCount > 0 && metadataTimeouts === triedCount;
+    const finalMsg = allEpTimedOut
+      ? this.#buildNoCandidatesMessage(item, searchStats, uid, { timedOutCount: metadataTimeouts })
+      : lastErr?.message ||
+        (skippedRejectedCount > 0
+          ? this.#buildNoCandidatesMessage(item, searchStats, uid)
+          : 'Error iniciando descarga en qBittorrent.');
     logger.error('ENGINE', 'episode.download.failed', `Fallo definitivo al iniciar descarga de "${item.title}" S${pad2(ep.season_number)}E${pad2(ep.episode_number)}: ${finalMsg}`, {
       itemId: item.id,
       episodeId: ep.id,
@@ -2183,13 +2259,27 @@ export class SebiEngine {
       return this.getRichCatalogItem(item.id, { userId: uid });
     }
 
-    const activeMovRejectedSet = manualCandidate
-      ? new Set()
-      : new Set(JSON.parse(item.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
+    const activeMovRejectedSet = new Set(
+      JSON.parse(item.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase())
+    );
+    const attempts = manualCandidate ? [manualCandidate] : candidates.slice(0, 8);
+    const persistMovRejection = (h, c) => {
+      if (h) this.#addRejectedKey(activeMovRejectedSet, h, c);
+      if (c?.infoHash && c.infoHash.toLowerCase() !== String(h || '').toLowerCase()) {
+        this.#addRejectedKey(activeMovRejectedSet, c.infoHash, c);
+      }
+      this.db.updateMovieDownloadState(item.id, {
+        rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
+      });
+    };
 
     let lastErr = null;
     let skippedRejectedCount = 0;
-    for (const cand of candidates.slice(0, 8)) {
+    let triedCount = 0;
+    let metadataTimeouts = 0;
+    let manualNoAlternative = false;
+    for (const cand of attempts) {
+      const isManual = cand === manualCandidate;
       const beforeTryMov = this.db.getCatalogItemById(item.id);
       if (!beforeTryMov || beforeTryMov.status === 'virtual' || beforeTryMov.status === 'paused') {
         return this.getRichCatalogItem(item.id, { userId: uid });
@@ -2199,11 +2289,12 @@ export class SebiEngine {
         if (!resolved.infoHash && !resolved.magnet && !resolved.torrentUrl) {
           continue;
         }
-        if (!manualCandidate && resolved.infoHash && activeMovRejectedSet.has(resolved.infoHash.toLowerCase())) {
+        if (!isManual && resolved.infoHash && activeMovRejectedSet.has(resolved.infoHash.toLowerCase())) {
           skippedRejectedCount++;
           continue;
         }
         this.#rememberExtCandidateHash(resolved.infoHash, cand);
+        triedCount++;
         logger.info('QBIT', 'movie.try_candidate', `Probando candidato película "${cand.title}" (${cand.source}, ${cand.seeders} seeds)`, {
           itemId: item.id,
           source: cand.source,
@@ -2211,13 +2302,16 @@ export class SebiEngine {
           title: cand.title,
           seeders: cand.seeders,
         });
-        await this.qbit.addTorrent({
+        const addRes = await this.qbit.addTorrent({
           magnet: resolved.magnet,
           torrentUrl: resolved.torrentUrl,
           savePath: '/data/downloads',
         });
 
-        const hash = resolved.infoHash;
+        const hash = addRes?.addedHash || resolved.infoHash;
+        if (addRes?.addedHash && resolved.infoHash && addRes.addedHash !== resolved.infoHash.toLowerCase()) {
+          this.#rememberExtCandidateHash(addRes.addedHash, cand);
+        }
         const files = await this.qbit.waitForFilesMetadata(hash, 22000);
         const afterMetaMov = this.db.getCatalogItemById(item.id);
         if (!afterMetaMov || afterMetaMov.status === 'virtual' || afterMetaMov.status === 'paused') {
@@ -2226,16 +2320,62 @@ export class SebiEngine {
           return this.getRichCatalogItem(item.id, { userId: uid });
         }
         if (files.length === 0) {
-          await this.qbit.deleteTorrent(hash, true);
-          throw new Error('Tiempo agotado descargando metadatos del magnet (sin semillas activas).');
+          if (this.db.countOtherActiveDownloadsUsingHash(hash, -1) === 0 &&
+              this.db.countOtherActiveMovieDownloadsUsingHash(hash, item.id) === 0) {
+            await this.qbit.deleteTorrent(hash, true);
+          }
+          metadataTimeouts++;
+          persistMovRejection(hash, cand);
+          lastErr = new Error('Tiempo agotado descargando metadatos del magnet (sin semillas activas).');
+          logger.warn('QBIT', 'movie.candidate_failed', `Candidato película descartado "${cand.title}": ${lastErr.message}`, {
+            itemId: item.id,
+            infoHash: hash || cand.infoHash || null,
+            candidateTitle: cand.title,
+            error: lastErr.message,
+          });
+          if (isManual) {
+            this.db.updateMovieDownloadState(item.id, {
+              statusMessage: 'La fuente seleccionada no responde. Buscando otra compatible…',
+            });
+            const alternatives = await this.searchMovieCandidates(item, {
+              statsOut: searchStats,
+              userId: uid,
+              extraRejectedHashes: [hash ? hash.toLowerCase() : null].filter(Boolean),
+            });
+            const currentMov = this.db.getCatalogItemById(item.id);
+            if (!currentMov || currentMov.status !== 'searching') {
+              return this.getRichCatalogItem(item.id, { userId: uid });
+            }
+            if (alternatives.length > 0) {
+              attempts.push(...alternatives.slice(0, 8));
+              logger.info('ENGINE', 'movie.manual_source_fallback', 'Buscando otra fuente de película con el perfil del usuario.', {
+                itemId: item.id,
+                tmdbId: item.tmdb_id,
+                userId: uid,
+                hash,
+                alternatives: alternatives.length,
+              });
+            } else {
+              manualNoAlternative = true;
+              const otherLangNote =
+                (searchStats?.languageRejected || 0) > 0
+                  ? ` (hay ${searchStats.languageRejected} en otros idiomas en el Explorador de Versiones)`
+                  : '';
+              lastErr = new Error(
+                `La fuente seleccionada no responde y no hay otra compatible con tu perfil${otherLangNote}.`
+              );
+            }
+          }
+          continue;
         }
         const movieFile = selectMovieFileFromTorrent(files, cand.hintFileIndex ?? null);
         if (!movieFile) {
           await this.qbit.deleteTorrent(hash, true);
+          persistMovRejection(hash, cand);
           throw new Error('El torrent no contiene un archivo de película válido.');
         }
 
-        if (!manualCandidate && !item.is_anime) {
+        if (!isManual && !item.is_anime) {
           const regPref = getPreferences(this.db, uid).regular;
           if (regPref.audioPrimary === 'es-ES' && regPref.audioSecondary === 'none') {
             const realFileInfo = inspectReleaseLanguages(movieFile.name);
@@ -2245,18 +2385,13 @@ export class SebiEngine {
               ) && !realFileInfo.hasExplicitCastellano;
             if (isRevealedEngScene || (realFileInfo.hasExplicitLatino && !realFileInfo.hasExplicitCastellano)) {
               await this.qbit.deleteTorrent(hash, true);
-              if (hash) {
-                this.#addRejectedKey(activeMovRejectedSet, hash, cand);
-                this.db.updateMovieDownloadState(item.id, {
-                  rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
-                });
-              }
+              persistMovRejection(hash, cand);
               throw new Error(`Película descartada por idioma no Castellano (${movieFile.name}).`);
             }
           }
         }
 
-        if (!manualCandidate && item.is_anime) {
+        if (!isManual && item.is_anime) {
           const animePref = getPreferences(this.db, uid).anime;
           const candLang = inspectReleaseLanguages(`${cand.title || ''} | ${movieFile.name || ''}`);
           const hasVerifiedAnimeOrJa =
@@ -2282,12 +2417,7 @@ export class SebiEngine {
           );
           if (animePref.audioPrimary === 'ja' && !hasVerifiedAnimeOrJa && hasEnglishSdhSub && !hasNonEnglishSub) {
             await this.qbit.deleteTorrent(hash, true);
-            if (hash) {
-              activeMovRejectedSet.add(hash.toLowerCase());
-              this.db.updateMovieDownloadState(item.id, {
-                rejectedHashesJson: JSON.stringify([...activeMovRejectedSet]),
-              });
-            }
+            persistMovRejection(hash, cand);
             logger.warn(
               'QBIT',
               'movie.wrong_content_rejected',
@@ -2303,10 +2433,11 @@ export class SebiEngine {
         try {
           this.#assertSafeFileSizeAndDisk(movieFile.size, {
             isEpisode: false,
-            manual: Boolean(manualCandidate),
+            manual: isManual,
           });
         } catch (sizeErr) {
           await this.qbit.deleteTorrent(hash, true);
+          persistMovRejection(hash, cand);
           throw sizeErr;
         }
 
@@ -2331,7 +2462,7 @@ export class SebiEngine {
           statusMessage: `Descargando (${cand.source})`,
           torrentHash: hash,
           torrentFileIndex: movieFile.index,
-          manualOverride: Boolean(manualCandidate),
+          manualOverride: isManual,
           progress: Math.round((movieFile.progress || 0) * 100),
         });
         if ((movieFile.progress || 0) < 0.005) {
@@ -2349,16 +2480,22 @@ export class SebiEngine {
       }
     }
 
+    const afterLoopMov = this.db.getCatalogItemById(item.id);
+    if (!afterLoopMov || afterLoopMov.status !== 'searching') {
+      return this.getRichCatalogItem(item.id, { userId: uid });
+    }
     if (!lastErr && skippedRejectedCount > 0) {
       searchStats.rejectedHash = (searchStats.rejectedHash || 0) + skippedRejectedCount;
     }
+    const allMovTimedOut = !manualNoAlternative && triedCount > 0 && metadataTimeouts === triedCount;
     this.db.updateMovieDownloadState(item.id, {
       status: 'error',
-      statusMessage:
-        lastErr?.message ||
-        (skippedRejectedCount > 0
-          ? this.#buildNoCandidatesMessage(item, searchStats, uid)
-          : 'Error iniciando descarga de película.'),
+      statusMessage: allMovTimedOut
+        ? this.#buildNoCandidatesMessage(item, searchStats, uid, { timedOutCount: metadataTimeouts })
+        : lastErr?.message ||
+          (skippedRejectedCount > 0
+            ? this.#buildNoCandidatesMessage(item, searchStats, uid)
+            : 'Error iniciando descarga de película.'),
     });
     return this.getRichCatalogItem(item.id, { userId: uid });
   }

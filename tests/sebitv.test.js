@@ -6494,3 +6494,282 @@ test('v1.9.1 (Reporte #3 Entrega al límite / Runner 2026): bloquea "Runner Runn
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.9.3 (Reporte #4 Bridget Jones): persiste rechazos de timeout de metadatos sin bucles, fallback manual en películas, mensaje claro con otros idiomas, ext.to sin Castellano forzado, SolidTorrents y boost UDP graduado', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-report4-test-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+  try {
+    const hDead1 = '1d5b93565efecea5df38957a77508b0eb62ddf02';
+    const hStall = 'b6d596e968119a14741d3c40cc479789c62a6812';
+    const hDead2 = '583140b52e16d3831dc6a03e71d1867d14993b5b';
+    const hGood = '2f79c84937f2293821ff55a66f7e0d9bd150425e';
+    const hHybridV1 = '16a183a6de07e25893f3f159e3971db2763afac5';
+    const hHybridV2 = '755874c557a890b1dab7c53b166fe6bde1bb9997';
+
+    const extQueries = [];
+    const solidQueries = [];
+    const addedHashes = [];
+    const deletedHashes = [];
+    let allowGood = false;
+
+    const fakeCatalog = {
+      getFullDetails: async () => ({
+        tmdbId: 1272149,
+        mediaType: 'movie',
+        isAnime: false,
+        imdbId: 'tt32063050',
+        title: 'Bridget Jones: Loca por él',
+        originalTitle: 'Bridget Jones: Mad About the Boy',
+        searchTitles: ['Bridget Jones: Loca por él', 'Bridget Jones: Mad About the Boy'],
+        year: 2025,
+        runtimeMinutes: 125,
+        seasons: [],
+        episodes: [],
+      }),
+    };
+
+    const fakeIndexers = {
+      searchTorrentioByImdb: async () => [
+        {
+          source: 'imdb:Wolfmax4k',
+          title: 'Torrentio 1080p — Bridget Jones Loca por el (2025) [Bluray 1080p][Esp] | 👤 2 💾 8.5 GB ⚙️ Wolfmax4k | 🇵🇹 / 🇪🇸',
+          seeders: 2,
+          sizeBytes: 8_500_000_000,
+          infoHash: hDead1,
+          magnet: `magnet:?xt=urn:btih:${hDead1}`,
+          matchedExactImdbEpisode: true,
+        },
+        {
+          source: 'imdb:Wolfmax4k',
+          title: 'Torrentio 720p — Bridget Jones Loca por el (2025) [Bluray 720p][Esp] | 👤 1 💾 5.41 GB ⚙️ Wolfmax4k | 🇵🇹 / 🇪🇸',
+          seeders: 1,
+          sizeBytes: 5_410_000_000,
+          infoHash: hStall,
+          magnet: `magnet:?xt=urn:btih:${hStall}`,
+          matchedExactImdbEpisode: true,
+        },
+        {
+          source: 'imdb:1337x',
+          title:
+            'Torrentio 1080p — Bridget Jones: Mad About the Boy (2025) (1080p BluRay x265 10bit EAC3 7.1 English German Italian Spanish r00t) [QxR] | 👤 3 💾 8.33 GB ⚙️ 1337x | 🇬🇧 / 🇮🇹 / 🇪🇸 / 🇩🇪',
+          seeders: 3,
+          sizeBytes: 8_330_000_000,
+          infoHash: hDead2,
+          magnet: `magnet:?xt=urn:btih:${hDead2}`,
+          matchedExactImdbEpisode: true,
+        },
+        {
+          source: 'imdb:1337x',
+          title:
+            'Torrentio 1080p — Bridget Jones: Mad About the Boy (2025) PROPER (1080p BluRay x265 10bit EAC3 7.1 English Spanish r00t) [QxR] | 👤 22 💾 7.68 GB ⚙️ 1337x | 🇬🇧 / 🇪🇸',
+          seeders: 22,
+          sizeBytes: 7_680_000_000,
+          infoHash: '58bd22f5c5a2404d90ce42f3319f432324136a15',
+          magnet: 'magnet:?xt=urn:btih:58bd22f5c5a2404d90ce42f3319f432324136a15',
+          matchedExactImdbEpisode: true,
+        },
+        {
+          source: 'imdb:YTS',
+          title: 'Torrentio 1080p — Bridget Jones: Mad About the Boy 2025 1080p BluRay | 👤 52 💾 2.21 GB ⚙️ YTS',
+          seeders: 52,
+          sizeBytes: 2_210_000_000,
+          infoHash: '4f85bfac870e9ae724b6f59b8a9ad77d69f23eec',
+          magnet: 'magnet:?xt=urn:btih:4f85bfac870e9ae724b6f59b8a9ad77d69f23eec',
+          matchedExactImdbEpisode: true,
+        },
+      ],
+      searchPeerflixByImdb: async () =>
+        allowGood
+          ? [
+              {
+                source: 'peerflix:Peerflix',
+                title:
+                  'Peerflix 1080p — Bridget Jones Mad About The Boy (2025) [1080p][Castellano][Ver-Peliculas-Online.org].mp4 | 🇪🇸 | 👤 1 💾 2.02 GB 🌐 Peerflix',
+                seeders: 1,
+                sizeBytes: 2_020_000_000,
+                infoHash: hGood,
+                magnet: `magnet:?xt=urn:btih:${hGood}`,
+                matchedExactImdbEpisode: true,
+              },
+            ]
+          : [],
+      searchExt: async (params) => {
+        extQueries.push(params);
+        return [];
+      },
+      searchKnaben: async () => [],
+      searchApibay: async () => [],
+      searchSolidTorrents: async (q) => {
+        solidQueries.push(q);
+        return [];
+      },
+      searchProwlarr: async () => [],
+      scrapeUdpSeeders: async (hashes) => {
+        const m = new Map();
+        if (hashes.includes(hDead1)) m.set(hDead1, { seeders: 1, leechers: 4 });
+        if (hashes.includes(hDead2)) m.set(hDead2, { seeders: 14, leechers: 2 });
+        if (hashes.includes(hStall)) m.set(hStall, { seeders: 2, leechers: 1 });
+        if (hashes.includes(hGood)) m.set(hGood, { seeders: 8, leechers: 1 });
+        return m;
+      },
+      resolvePlayablePayload: async (cand) => ({
+        magnet: cand.magnet,
+        torrentUrl: cand.torrentUrl || null,
+        infoHash: cand.infoHash,
+      }),
+    };
+
+    const fakeQbit = {
+      addTorrent: async ({ magnet }) => {
+        const hash = magnet.match(/btih:([a-f0-9]{40})/i)?.[1]?.toLowerCase() || '';
+        addedHashes.push(hash);
+        if (hash === hHybridV1) return { addedHash: hHybridV2 };
+        return {};
+      },
+      waitForFilesMetadata: async (hash) => {
+        if (hash === hStall) {
+          return [{ index: 0, name: 'Bridget Jones Loca por el (2025) [Bluray 720p][Esp].mkv', size: 5_410_000_000, progress: 0 }];
+        }
+        if (hash === hGood || hash === hHybridV2) {
+          return [{ index: 0, name: 'Bridget Jones Loca por el (2025) [1080p][Castellano].mkv', size: 2_020_000_000, progress: 0 }];
+        }
+        return [];
+      },
+      selectOnlyNeededFiles: async () => {},
+      deleteTorrent: async (hash) => {
+        deletedHashes.push(hash);
+      },
+    };
+
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: fakeCatalog,
+      indexers: fakeIndexers,
+      qbit: fakeQbit,
+      jellyfin: { findItemByTmdb: async () => null, refreshLibraries: async () => {} },
+    });
+
+    // 1. Verificar consultas ampliadas (ext.to por imdbId sin Castellano forzado + SolidTorrents) y boost UDP graduado
+    const reg = await engine.ensureRegistered('movie', 1272149);
+    const ranked = await engine.searchMovieCandidates(db.getCatalogItemById(reg.id), { userId: 'oskar123' });
+    assert.ok(
+      extQueries.some((p) => p.imdbId === 'tt32063050' && !p.query),
+      'Debe consultar ext.to por imdbId sin forzar la palabra Castellano'
+    );
+    assert.ok(
+      extQueries.some((p) => p.query === 'Bridget Jones Loca por el' && !p.imdbId),
+      'Debe consultar ext.to por título español sin forzar Castellano'
+    );
+    assert.ok(
+      solidQueries.some((q) => q === 'Bridget Jones Loca por el'),
+      'Debe consultar SolidTorrents con el título español'
+    );
+    assert.equal(ranked[0].infoHash, hDead2, 'Un enjambre con 14 semillas UDP vivas debe adelantarse a una copia con 1 semilla');
+
+    // 2. Primer intento automático: hDead2 y hDead1 agotan metadatos (y SE PERSISTEN en rejected_hashes_json), luego hStall arranca
+    const r1 = await engine.requestMovieDownload(1272149, { userId: 'oskar123' });
+    assert.equal(r1.status, 'downloading');
+    assert.equal(r1.torrent_hash, hStall);
+    const storedAfterR1 = JSON.parse(db.getCatalogItemById(reg.id).rejected_hashes_json || '[]');
+    assert.ok(storedAfterR1.includes(hDead2), 'hDead2 debe quedar persistido tras timeout de metadatos');
+    assert.ok(storedAfterR1.includes(hDead1), 'hDead1 debe quedar persistido tras timeout de metadatos');
+
+    // 3. Simular stalled_switch sobre hStall: al reintentar (isAutoRetry: true), NO debe repetir hDead1 ni hDead2
+    const rejectedBeforeRetry = new Set(storedAfterR1);
+    rejectedBeforeRetry.add(hStall);
+    db.updateMovieDownloadState(reg.id, {
+      status: 'virtual',
+      torrentHash: null,
+      rejectedHashesJson: JSON.stringify([...rejectedBeforeRetry]),
+    });
+    const addsBeforeRetry = addedHashes.length;
+    const r2 = await engine.requestMovieDownload(1272149, { userId: 'oskar123', isAutoRetry: true });
+    assert.equal(addedHashes.length, addsBeforeRetry, 'NO debe reintentar hashes que ya fallaron por timeout de metadatos');
+    assert.equal(r2.status, 'error');
+    assert.match(r2.status_message, /hay 2 en otros idiomas en el Explorador de Versiones/i);
+
+    // 4. Si todos los candidatos agotan metadatos en el primer intento (sin ninguno que arranque), el mensaje debe mencionar otros idiomas
+    db.updateMovieDownloadState(reg.id, { status: 'virtual', rejectedHashesJson: '[]' });
+    const prevWait = fakeQbit.waitForFilesMetadata;
+    fakeQbit.waitForFilesMetadata = async () => [];
+    const rAllTimeout = await engine.requestMovieDownload(1272149, { userId: 'oskar123', resetRejected: true });
+    assert.equal(rAllTimeout.status, 'error');
+    assert.match(rAllTimeout.status_message, /Ninguna de las 3 fuentes encontradas en audio Español Castellano tiene semillas activas ahora mismo/i);
+    assert.match(rAllTimeout.status_message, /hay 2 en otros idiomas en el Explorador de Versiones/i);
+    fakeQbit.waitForFilesMetadata = prevWait;
+
+    // 5. Selección manual desde Lupa que agota metadatos -> fallback automático a alternativa compatible del perfil (hGood)
+    allowGood = true;
+    db.updateMovieDownloadState(reg.id, { status: 'virtual', rejectedHashesJson: '[]' });
+    const manualDead = {
+      source: 'imdb:1337x',
+      title: 'Bridget Jones QxR Orig Castellano',
+      infoHash: hDead2,
+      magnet: `magnet:?xt=urn:btih:${hDead2}`,
+      seeders: 3,
+    };
+    const rManualFallback = await engine.requestMovieDownload(1272149, {
+      userId: 'oskar123',
+      manualCandidate: manualDead,
+    });
+    assert.equal(rManualFallback.status, 'downloading');
+    assert.equal(rManualFallback.torrent_hash, hGood);
+    assert.equal(rManualFallback.manual_override, 0);
+
+    // 6. Resolución de hash híbrido BitTorrent v2 devuelto por qBittorrent v5 (added_torrent_ids)
+    db.updateMovieDownloadState(reg.id, { status: 'virtual', torrentHash: null, rejectedHashesJson: '[]' });
+    const rHybrid = await engine.requestMovieDownload(1272149, {
+      userId: 'oskar123',
+      manualCandidate: {
+        source: 'solidtorrents',
+        title: 'Bridget Jones 4 Loca por él HDrip 1080p.mkv',
+        infoHash: hHybridV1,
+        magnet: `magnet:?xt=urn:btih:${hHybridV1}`,
+        seeders: 18,
+      },
+    });
+    assert.equal(rHybrid.status, 'downloading');
+    assert.equal(rHybrid.torrent_hash, hHybridV2, 'Debe rastrear el hash v2 real asignado por qBittorrent v5');
+
+    // 7. Episodio: un candidato automático que agota metadatos queda persistido en rejected_hashes_json para no repetirse
+    const tvShow = db.upsertCatalogItem({ tmdbId: 99001, mediaType: 'tv', title: 'Serie Test', folderPath: tmpDir });
+    db.upsertEpisode({ itemId: tvShow.id, seasonNumber: 1, episodeNumber: 1, title: 'Piloto' });
+    const epRow = db.getEpisodeByCoords(tvShow.id, 1, 1);
+    const epDeadHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const epEngine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: {},
+      jellyfin: {},
+      indexers: { resolvePlayablePayload: async (c) => c },
+      qbit: {
+        addTorrent: async () => ({}),
+        waitForFilesMetadata: async () => [],
+        deleteTorrent: async () => {},
+      },
+    });
+    epEngine.searchEpisodeCandidates = async (_it, _ep, { statsOut } = {}) => {
+      if (statsOut) statsOut.languageRejected = 5;
+      return [
+        {
+          source: 'imdb:Wolfmax4k',
+          title: 'Serie Test S01E01 1080p Castellano',
+          infoHash: epDeadHash,
+          magnet: `magnet:?xt=urn:btih:${epDeadHash}`,
+          seeders: 1,
+        },
+      ];
+    };
+    const epFail = await epEngine.requestEpisodeDownload(epRow.id, { userId: 'oskar123' });
+    assert.equal(epFail.status, 'error');
+    assert.ok(
+      JSON.parse(epFail.rejected_hashes_json || '[]').includes(epDeadHash),
+      'El episodio debe persistir el hash tras timeout de metadatos'
+    );
+    assert.match(epFail.status_message, /hay 5 en otros idiomas en el Explorador de Versiones/i);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
