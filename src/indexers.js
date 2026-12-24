@@ -68,6 +68,126 @@ export function extractInfoHashFromMagnet(magnet = '') {
   return m ? normalizeInfoHash(m[1]) : null;
 }
 
+/**
+ * Extrae el infoHash v1 (SHA-1 del diccionario bencode "info") directamente de un archivo .torrent.
+ * Implementación BEP 3 pura sin dependencias externas.
+ */
+export function extractInfoHashFromTorrentBuffer(input) {
+  if (!input) return null;
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  if (buf.length < 10 || buf[0] !== 0x64) return null; // 'd'
+
+  const skipValue = (pos) => {
+    if (pos >= buf.length) return -1;
+    const ch = buf[pos];
+    if (ch === 0x69) {
+      // i<num>e
+      const end = buf.indexOf(0x65, pos + 1);
+      return end === -1 ? -1 : end + 1;
+    }
+    if (ch === 0x6c) {
+      // l...e
+      let p = pos + 1;
+      while (p < buf.length && buf[p] !== 0x65) {
+        p = skipValue(p);
+        if (p < 0) return -1;
+      }
+      return p < buf.length ? p + 1 : -1;
+    }
+    if (ch === 0x64) {
+      // d...e
+      let p = pos + 1;
+      while (p < buf.length && buf[p] !== 0x65) {
+        p = skipValue(p); // key
+        if (p < 0) return -1;
+        p = skipValue(p); // val
+        if (p < 0) return -1;
+      }
+      return p < buf.length ? p + 1 : -1;
+    }
+    if (ch >= 0x30 && ch <= 0x39) {
+      const colon = buf.indexOf(0x3a, pos);
+      if (colon === -1) return -1;
+      const len = Number.parseInt(buf.subarray(pos, colon).toString('ascii'), 10);
+      if (!Number.isFinite(len) || len < 0 || colon + 1 + len > buf.length) return -1;
+      return colon + 1 + len;
+    }
+    return -1;
+  };
+
+  let p = 1;
+  while (p < buf.length && buf[p] !== 0x65) {
+    const colon = buf.indexOf(0x3a, p);
+    if (colon === -1) return null;
+    const keyLen = Number.parseInt(buf.subarray(p, colon).toString('ascii'), 10);
+    if (!Number.isFinite(keyLen) || keyLen < 0 || colon + 1 + keyLen > buf.length) return null;
+    const key = buf.subarray(colon + 1, colon + 1 + keyLen).toString('utf8');
+    const valStart = colon + 1 + keyLen;
+    const valEnd = skipValue(valStart);
+    if (valEnd < 0) return null;
+    if (key === 'info') {
+      return crypto.createHash('sha1').update(buf.subarray(valStart, valEnd)).digest('hex').toLowerCase();
+    }
+    p = valEnd;
+  }
+  return null;
+}
+
+const NON_VIDEO_EXT_RE = /\.(epub|pdf|mobi|azw3|cbz|cbr|mp3|flac|m4a|exe|apk|dmg|zip|rar|7z)$/i;
+const LANG_CODE_TO_FLAG = {
+  'es-es': '🇪🇸',
+  es: '🇪🇸',
+  spa: '🇪🇸',
+  'es-419': '🇲🇽',
+  'es-la': '🇲🇽',
+  'spa-la': '🇲🇽',
+  ja: '🇯🇵',
+  jpn: '🇯🇵',
+  en: '🇬🇧',
+  eng: '🇬🇧',
+  fr: '🇫🇷',
+  'fr-fr': '🇫🇷',
+  fre: '🇫🇷',
+  fra: '🇫🇷',
+  de: '🇩🇪',
+  ger: '🇩🇪',
+  deu: '🇩🇪',
+  it: '🇮🇹',
+  ita: '🇮🇹',
+  pt: '🇵🇹',
+  'pt-pt': '🇵🇹',
+  'pt-br': '🇧🇷',
+  ru: '🇷🇺',
+  rus: '🇷🇺',
+  ko: '🇰🇷',
+  kor: '🇰🇷',
+  zh: '🇨🇳',
+  'zh-hans': '🇨🇳',
+  'zh-hant': '🇹🇼',
+  ar: '🇸🇦',
+  pl: '🇵🇱',
+  nl: '🇳🇱',
+  tr: '🇹🇷',
+  id: '🇮🇩',
+  th: '🇹🇭',
+  vi: '🇻🇳',
+};
+
+function langCodesToFlags(raw = '') {
+  const codes = Array.isArray(raw)
+    ? raw
+    : String(raw || '')
+        .split(/[\s,;]+/)
+        .filter(Boolean);
+  const flags = [];
+  for (const c of codes) {
+    const key = String(c).trim().toLowerCase();
+    const flag = LANG_CODE_TO_FLAG[key] || LANG_CODE_TO_FLAG[key.split('-')[0]];
+    if (flag && !flags.includes(flag)) flags.push(flag);
+  }
+  return flags.join(' ');
+}
+
 const DEFAULT_PUBLIC_TRACKERS = [
   'udp://tracker.opentrackr.org:1337/announce',
   'udp://open.stealth.si:80/announce',
@@ -196,7 +316,13 @@ export function buildMagnetFromHash(infoHash, dn = '', extraTrackers = []) {
   const hash = String(infoHash).toLowerCase();
   const allTr = [...new Set([...extraTrackers, ...DEFAULT_PUBLIC_TRACKERS])];
   const trQuery = allTr.map((t) => `&tr=${encodeURIComponent(t)}`).join('');
-  return `magnet:?xt=urn:btih:${hash}&dn=${encodeURIComponent(dn)}${trQuery}`;
+  let safeDn = hash;
+  try {
+    safeDn = encodeURIComponent(String(dn || ''));
+  } catch {
+    safeDn = encodeURIComponent(String(dn || '').replace(/[\uD800-\uDFFF]/g, ''));
+  }
+  return `magnet:?xt=urn:btih:${hash}&dn=${safeDn}${trQuery}`;
 }
 
 export function mergeMagnetTrackers(baseMagnet = '', extraMagnet = '') {
@@ -374,6 +500,266 @@ export function parseTorrentioStreams(streams = [], { providerPrefix = 'imdb' } 
       infoHash,
       hintFileIndex: Number.isInteger(st.fileIdx) ? st.fileIdx : null,
       matchedExactImdbEpisode: true,
+    });
+  }
+  return out;
+}
+
+/**
+ * Parsea la respuesta JSON de Meteor Stremio (https://meteorfortheweebs.midnightignite.me),
+ * preservando separadamente las pistas de audio reales (🌐 -> 🔊🌐) y subtítulos reales (💬 -> 💬🌐)
+ * verificados por MediaInfo para evitar falsos positivos de idioma.
+ */
+export function parseMeteorStreams(streams = []) {
+  const out = [];
+  const flagRe = /[\u{1F1E6}-\u{1F1FF}]{2}/gu;
+
+  for (const st of streams) {
+    const infoHash = normalizeInfoHash(st?.infoHash || '');
+    if (!infoHash) continue;
+
+    const desc = String(st.description || st.title || '');
+    const lines = desc
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const firstLine = (lines[0] || '').replace(/^[📄📁🎬]\s*/u, '').trim();
+    const filename = String(st.behaviorHints?.filename || firstLine || infoHash).trim();
+    const folderName = String(st.behaviorHints?.folderName || '').trim();
+
+    const techLine = (lines.find((l) => l.startsWith('📺')) || '').replace(/^📺\s*/, '').trim();
+    const audioLine = (lines.find((l) => l.startsWith('🌐')) || '').replace(/^🌐\s*/, '').trim();
+    const subLine = (lines.find((l) => l.startsWith('💬')) || '').replace(/^💬\s*/, '').trim();
+
+    const audioFlags = (audioLine.match(flagRe) || []).join(' ');
+    const subFlags = (subLine.match(flagRe) || []).join(' ');
+
+    const seedHint = st.behaviorHints?.seeders;
+    const seedMatch = desc.match(/(?:👥|👤)\s*(\d+)/);
+    const seeders = Number.isFinite(Number(seedHint))
+      ? Math.max(0, Number(seedHint))
+      : seedMatch
+        ? Math.max(0, Number.parseInt(seedMatch[1], 10))
+        : 1;
+
+    const sizeHint = Number(st.behaviorHints?.videoSize || 0);
+    const sizeMatch = desc.match(/💾\s*([\d.,]+\s*(?:TiB|TB|GiB|GB|MiB|MB|KiB|KB))/i);
+    const sizeBytes = sizeHint > 0 ? sizeHint : parseSizeToBytes(sizeMatch ? sizeMatch[1] : '');
+    const sizeStr = sizeMatch
+      ? sizeMatch[1].trim()
+      : sizeBytes > 0
+        ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB`
+        : '';
+
+    const trackerMatch = desc.match(/⚙️\s*([^\n|]+)/);
+    const tracker = trackerMatch ? trackerMatch[1].trim() : 'p2p';
+
+    const titleParts = [];
+    if (folderName && folderName.toLowerCase() !== filename.toLowerCase()) {
+      titleParts.push(folderName);
+    }
+    titleParts.push(filename);
+    if (techLine) titleParts.push(`📺 ${techLine.replace(/\s*\|\s*/g, ' ')}`);
+    if (audioFlags) titleParts.push(`🔊🌐 ${audioFlags}`);
+    if (subFlags) titleParts.push(`💬🌐 ${subFlags}`);
+
+    const extraTrackers = (st.sources || [])
+      .filter((s) => typeof s === 'string' && s.startsWith('tracker:'))
+      .map((s) => s.slice('tracker:'.length))
+      .filter(Boolean);
+
+    out.push({
+      source: `meteor:${tracker}`,
+      extId: null,
+      detailUrl: null,
+      title: `Meteor — ${titleParts.join(' | ')}`,
+      sizeBytes,
+      sizeStr,
+      filesCount: 1,
+      seeders,
+      leechers: 0,
+      magnet: buildMagnetFromHash(infoHash, filename, extraTrackers),
+      infoHash,
+      hintFileIndex: Number.isInteger(st.fileIdx) ? st.fileIdx : null,
+      matchedExactImdbEpisode: true,
+    });
+  }
+  return out;
+}
+
+const SINSITIO_EXCLUDED_CATS = new Set([
+  'musica',
+  'xxx',
+  'detodounpoco',
+  'juegos',
+  'programas',
+  'ebooks',
+  'revistas',
+  'otros',
+]);
+
+/**
+ * Parsea las tarjetas de resultados del formulario POST de búsqueda de https://www.sinsitio.site/
+ */
+export function parseSinSitioSearchHtml(html = '', baseUrl = 'https://www.sinsitio.site') {
+  const results = [];
+  const seen = new Set();
+  const addMatch = (rawUrl, rawTitle) => {
+    const detailUrl = decodeHtmlEntities(String(rawUrl || '').trim());
+    const cleanUrl = detailUrl.startsWith('http')
+      ? detailUrl
+      : `${baseUrl.replace(/\/+$/, '')}/${detailUrl.replace(/^\/+/, '')}`;
+    if (!/sinsitio\.site\/([a-z0-9-]+)\/\d+-[^"'#?<\s]+\.html$/i.test(cleanUrl)) return;
+    if (/haz-tu-pedido/i.test(cleanUrl) || seen.has(cleanUrl)) return;
+    const catMatch = cleanUrl.match(/sinsitio\.site\/([a-z0-9-]+)\/\d+-/i);
+    const category = catMatch ? catMatch[1].toLowerCase() : '';
+    if (SINSITIO_EXCLUDED_CATS.has(category)) return;
+    const title = decodeHtmlEntities(String(rawTitle || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    if (!title) return;
+    seen.add(cleanUrl);
+    results.push({ detailUrl: cleanUrl, title, category });
+  };
+
+  for (const m of html.matchAll(/<h4[^>]*class="[^"]*short-link[^"]*"[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    addMatch(m[1], m[2]);
+  }
+  if (results.length === 0) {
+    for (const m of html.matchAll(/<a[^>]*href="(https?:\/\/(?:www\.)?sinsitio\.site\/[a-z0-9-]+\/\d+-[^"]+\.html)"[^>]*title="([^"]+)"/gi)) {
+      addMatch(m[1], m[2]);
+    }
+  }
+  return results;
+}
+
+/**
+ * Parsea la ficha individual de SinSitio y extrae cada enlace directo de descarga .torrent
+ */
+export function parseSinSitioDetailHtml(
+  html = '',
+  { detailUrl = '', cardTitle = '', category = '', baseUrl = 'https://www.sinsitio.site' } = {}
+) {
+  const h1Raw = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] || cardTitle || '';
+  const pageTitle = decodeHtmlEntities(h1Raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  const postBodyMatch =
+    html.match(/<div[^>]*class="[^"]*(?:full-text|fdesc|fullstory)[^"]*"[^>]*>([\s\S]*?)<\/div>/i)?.[1] ||
+    html.match(/<article[\s\S]*?<\/article>/i)?.[0] ||
+    '';
+  const postBodyPlain = decodeHtmlEntities(
+    postBodyMatch.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/gi, ' ').replace(/\s+/g, ' ')
+  );
+  const isAudioMic = /\b(audio[\s._-]*mic|mic[\s._-]*dub|ts[\s._-]*screener|camrip)\b/i.test(
+    `${pageTitle} ${postBodyPlain}`
+  );
+  const isLatinoCat = category === 'audiolatino' || category === 'dvdrip-bdrip-latino';
+  const yearMatch =
+    pageTitle.match(/\b(19\d{2}|20\d{2})\b/) ||
+    postBodyPlain.match(/\b(?:a[ñn]o|estreno)\s*:?\s*(19\d{2}|20\d{2})\b/i);
+  const pageYear = yearMatch ? yearMatch[1] : '';
+
+  const out = [];
+  const seenIds = new Set();
+  for (const m of html.matchAll(/<a[^>]*href="([^"]*do=download&(?:amp;)?id=(\d+)[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const rawHref = decodeHtmlEntities(m[1]);
+    const id = m[2];
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const torrentUrl = rawHref.startsWith('http')
+      ? rawHref
+      : `${baseUrl.replace(/\/+$/, '')}/${rawHref.replace(/^\/+/, '')}`;
+
+    const rawLinkText = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+      .replace(/^[🎬📥⬇🎞️]+\s*/u, '')
+      .trim();
+    const sizeMatch = rawLinkText.match(/([\d.,]+\s*(?:TiB|TB|GiB|GB|MiB|MB|KiB|KB))\s*$/i);
+    const sizeStr = sizeMatch ? sizeMatch[1].trim() : '';
+    const sizeBytes = parseSizeToBytes(sizeStr);
+    const cleanLinkName = sizeMatch ? rawLinkText.slice(0, sizeMatch.index).trim() : rawLinkText;
+
+    let title = cleanLinkName || pageTitle;
+    if (pageYear && !new RegExp(`\\b${pageYear}\\b`).test(title)) {
+      title = `${title} (${pageYear})`;
+    }
+    if (isAudioMic && !/\b(audio[\s._-]*mic|mic[\s._-]*dub|camrip|screener)\b/i.test(title)) {
+      title = `${title} [AUDIO MIC]`;
+    }
+
+    const explicitCast = /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a)\b/i.test(title);
+    const explicitLat = /\b(latino|latam|es-419|audio[\s._-]*latino)\b/i.test(title);
+    if (isLatinoCat && !explicitCast) {
+      if (!explicitLat) title = `${title} [Audio Latino]`;
+    } else if (!explicitLat) {
+      if (!/\b(castellano|spanish|espa[ñn]ol)\b/i.test(title)) {
+        title = `${title} [Castellano]`;
+      }
+      if (!/\bsinsitio\b/i.test(title)) {
+        title = `${title} [SinSitio]`;
+      }
+    }
+
+    out.push({
+      source: 'sinsitio',
+      extId: null,
+      sinsitioId: id,
+      detailUrl,
+      torrentUrl,
+      title,
+      sizeBytes,
+      sizeStr,
+      filesCount: 1,
+      seeders: 2,
+      leechers: 0,
+      magnet: null,
+      infoHash: null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Parsea la respuesta JSON de la API oficial de NekoBT (https://nekobt.to/api/v1/torrents/search)
+ * inyectando sus metadatos verificados audio_lang / sub_lang como 🔊🌐 y 💬🌐.
+ */
+export function parseNekoBtResults(items = []) {
+  const out = [];
+  for (const it of items) {
+    const hash = normalizeInfoHash(it?.infohash || '') || extractInfoHashFromMagnet(it?.magnet || '');
+    const rawTitle = decodeHtmlEntities(String(it?.title || '').trim());
+    if (!hash || !rawTitle || NON_VIDEO_EXT_RE.test(rawTitle)) continue;
+
+    const audioFlags = langCodesToFlags(it.audio_lang || '');
+    const subFlags = langCodesToFlags(it.sub_lang || '');
+    const parts = [rawTitle];
+    if (audioFlags) parts.push(`🔊🌐 ${audioFlags}`);
+    if (subFlags) parts.push(`💬🌐 ${subFlags}`);
+
+    const extraTrackers = [];
+    if (it.magnet) {
+      for (const tm of String(it.magnet).matchAll(/[?&]tr=([^&]+)/gi)) {
+        try {
+          extraTrackers.push(decodeURIComponent(tm[1]));
+        } catch {
+          // ignore malformed tracker param
+        }
+      }
+    }
+    const sizeBytes = Number(it.filesize || 0);
+    const seeders = Number.parseInt(String(it.seeders ?? 0), 10) || 0;
+    const leechers = Number.parseInt(String(it.leechers ?? 0), 10) || 0;
+
+    out.push({
+      source: 'nekobt',
+      extId: null,
+      detailUrl: it.id ? `https://nekobt.to/torrents/${it.id}` : null,
+      title: parts.join(' | '),
+      sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+      sizeStr: sizeBytes > 0 ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB` : '',
+      filesCount: it.batch ? 12 : 1,
+      seeders: Math.max(seeders, 0),
+      leechers: Math.max(leechers, 0),
+      magnet: buildMagnetFromHash(hash, rawTitle, extraTrackers),
+      infoHash: hash,
     });
   }
   return out;
@@ -772,13 +1158,12 @@ export class IndexerHub {
       if (!res.ok) return [];
       const data = await res.json();
       const items = Array.isArray(data?.results) ? data.results : [];
-      const nonVideoExtRe = /\.(epub|pdf|mobi|azw3|cbz|cbr|mp3|flac|m4a|exe|apk|dmg)$/i;
       const out = items
         .map((it) => {
           const hash = normalizeInfoHash(it?.infohash || '');
           const title = decodeHtmlEntities(String(it?.title || '').trim());
           if (!hash || !title) return null;
-          if (Number(it?.category) === 9 || nonVideoExtRe.test(title)) return null;
+          if (Number(it?.category) === 9 || NON_VIDEO_EXT_RE.test(title)) return null;
           const sizeBytes = Number(it?.size || 0);
           const seeders = Number(it?.seeders ?? it?.swarm?.seeders ?? 0);
           const leechers = Number(it?.leechers ?? it?.swarm?.leechers ?? 0);
@@ -805,7 +1190,386 @@ export class IndexerHub {
     }
   }
 
+  /**
+   * Consulta directa por IMDb ID en TorrentsDB (agregador Stremio rápido sin Cloudflare:
+   * LimeTorrent, YggTorrent, Rutracker, Rutor, TorrentCSV, Nyaa, Knaben, ilCorSaRoNeRo, etc.).
+   */
+  async searchTorrentsDbByImdb({ imdbId, mediaType, seasonNumber = null, episodeNumber = null }) {
+    if (!imdbId || !imdbId.startsWith('tt')) return [];
+    const kind = mediaType === 'movie' ? 'movie' : 'series';
+    const target =
+      kind === 'movie' ? imdbId : `${imdbId}:${Number(seasonNumber)}:${Number(episodeNumber)}`;
+    const url = `https://torrentsdb.com/stream/${kind}/${encodeURIComponent(target)}.json`;
+
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': this.getConfig().extUserAgent, Accept: 'application/json' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const parsed = parseTorrentioStreams(data?.streams || [], { providerPrefix: 'torrentsdb' });
+      logger.info('INDEXER', 'torrentsdb.search', `TorrentsDB (${target}) devolvió ${parsed.length} streams`, {
+        target,
+        count: parsed.length,
+      });
+      return parsed;
+    } catch (err) {
+      logger.warn('INDEXER', 'torrentsdb.error', `Fallo consultando TorrentsDB (${target}): ${err.message}`, {
+        target,
+      });
+      return [];
+    }
+  }
+
+  /**
+   * Consulta directa por IMDb ID en Meteor Stremio (sin Cloudflare, MediaInfo verificado con
+   * idiomas reales de audio 🌐 y subtítulos 💬 separados, incluyendo Wolfmax4k, PCTNew y packs 4K/Multi).
+   */
+  async searchMeteorByImdb({ imdbId, mediaType, seasonNumber = null, episodeNumber = null }) {
+    if (!imdbId || !imdbId.startsWith('tt')) return [];
+    const kind = mediaType === 'movie' ? 'movie' : 'series';
+    const target =
+      kind === 'movie' ? imdbId : `${imdbId}:${Number(seasonNumber)}:${Number(episodeNumber)}`;
+    const url = `https://meteorfortheweebs.midnightignite.me/stream/${kind}/${encodeURIComponent(target)}.json`;
+
+    try {
+      const res = await fetch(url, {
+        headers: { 'User-Agent': this.getConfig().extUserAgent, Accept: 'application/json' },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const parsed = parseMeteorStreams(data?.streams || []);
+      logger.info('INDEXER', 'meteor.search', `Meteor (${target}) devolvió ${parsed.length} streams`, {
+        target,
+        count: parsed.length,
+      });
+      return parsed;
+    } catch (err) {
+      logger.warn('INDEXER', 'meteor.error', `Fallo consultando Meteor (${target}): ${err.message}`, { target });
+      return [];
+    }
+  }
+
+  /**
+   * Búsqueda directa en SinSitio (https://www.sinsitio.site/) sin Cloudflare:
+   * catálogo 100% español con descarga directa de archivos .torrent (0s espera magnet).
+   */
+  async searchSinSitio(query, { mediaType = 'movie', acceptedTitles = [], seasonNumber = null } = {}) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return [];
+
+    const norm = (s) =>
+      String(s || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    const stopWords = new Set(['el', 'la', 'los', 'las', 'de', 'del', 'en', 'un', 'una', 'por', 'para', 'con', 'y', 'the', 'of', 'and', 'in']);
+    const titleSets = [...new Set([cleanQ, ...(acceptedTitles || [])])]
+      .map((t) =>
+        norm(t)
+          .split(' ')
+          .filter((w) => (w.length >= 2 || /^\d+$/.test(w)) && !stopWords.has(w))
+      )
+      .filter((ws) => ws.length > 0);
+
+    try {
+      const res = await fetch('https://www.sinsitio.site/', {
+        method: 'POST',
+        headers: {
+          'User-Agent': this.getConfig().extUserAgent,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+          'Accept-Language': 'es-ES,es;q=0.9',
+        },
+        body: new URLSearchParams({
+          do: 'search',
+          subaction: 'search',
+          story: cleanQ,
+        }).toString(),
+        signal: AbortSignal.timeout(8500),
+      });
+      if (!res.ok) return [];
+      const html = await res.text();
+      if (/just a moment|cf-turnstile|challenges\.cloudflare/i.test(html)) return [];
+
+      const cards = parseSinSitioSearchHtml(html);
+      const tvCats = new Set(['series', 'series-mkv', 'series-que-ya-son-clasicos']);
+
+      const rankedCards = cards
+        .filter((card) => {
+          if (mediaType === 'movie' && tvCats.has(card.category)) return false;
+          const cardTokens = new Set(norm(card.title).split(' ').filter(Boolean));
+          const titleOk =
+            titleSets.length === 0 ||
+            titleSets.some((ws) => {
+              const matched = ws.filter((w) => cardTokens.has(w)).length;
+              return ws.length === 1 ? matched === 1 : matched >= Math.ceil(ws.length * 0.6);
+            });
+          if (!titleOk) return false;
+          if (mediaType === 'tv' && Number.isInteger(seasonNumber) && seasonNumber > 0) {
+            const sm = card.title.match(/\b(?:t|s|temporada|season)\s*0*(\d{1,2})\b|\b0*(\d{1,2})x\d+/i);
+            const cardSeason = sm ? Number(sm[1] || sm[2]) : null;
+            if (cardSeason && cardSeason !== seasonNumber) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const aScore = (mediaType === 'tv' && tvCats.has(a.category) ? 10 : 0) + (a.category.includes('latino') ? -3 : 0);
+          const bScore = (mediaType === 'tv' && tvCats.has(b.category) ? 10 : 0) + (b.category.includes('latino') ? -3 : 0);
+          return bScore - aScore;
+        })
+        .slice(0, 4);
+
+      if (rankedCards.length === 0) return [];
+
+      const detailBatches = await Promise.all(
+        rankedCards.map(async (card) => {
+          try {
+            const detRes = await fetch(card.detailUrl, {
+              headers: {
+                'User-Agent': this.getConfig().extUserAgent,
+                Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+                Referer: 'https://www.sinsitio.site/',
+              },
+              signal: AbortSignal.timeout(6500),
+            });
+            if (!detRes.ok) return [];
+            return parseSinSitioDetailHtml(await detRes.text(), card);
+          } catch {
+            return [];
+          }
+        })
+      );
+
+      const out = detailBatches.flat();
+      logger.info('INDEXER', 'sinsitio.search', `SinSitio devolvió ${out.length} enlaces .torrent (${rankedCards.length} fichas)`, {
+        query: cleanQ,
+        mediaType,
+      });
+      return out;
+    } catch (err) {
+      logger.warn('INDEXER', 'sinsitio.error', `Fallo consultando SinSitio: ${err.message}`, { query: cleanQ });
+      return [];
+    }
+  }
+
+  async resolveSinSitioTorrent(candidate) {
+    if (!candidate?.torrentUrl) {
+      throw new Error('El candidato de SinSitio no tiene enlace de descarga .torrent.');
+    }
+    const res = await fetch(candidate.torrentUrl, {
+      headers: {
+        'User-Agent': this.getConfig().extUserAgent,
+        Referer: candidate.detailUrl || 'https://www.sinsitio.site/',
+        Accept: 'application/x-bittorrent,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) {
+      throw new Error(`SinSitio devolvió HTTP ${res.status} al descargar el archivo .torrent.`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 32 || buf[0] !== 0x64) {
+      throw new Error('SinSitio no devolvió un archivo .torrent válido.');
+    }
+    const infoHash = extractInfoHashFromTorrentBuffer(buf);
+    const magnet = infoHash ? buildMagnetFromHash(infoHash, candidate.title || infoHash) : null;
+    if (infoHash) candidate.infoHash = infoHash;
+    if (magnet) candidate.magnet = magnet;
+    return {
+      torrentBuffer: buf,
+      torrentFilename: `sinsitio-${candidate.sinsitioId || infoHash || 'dl'}.torrent`,
+      torrentUrl: candidate.torrentUrl,
+      magnet,
+      infoHash,
+    };
+  }
+
+  /**
+   * API JSON oficial de NekoBT (https://nekobt.to) especializada en Anime con idiomas de audio y subtítulos verificados.
+   */
+  async searchNekoBt(query) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return [];
+    try {
+      const url = `https://nekobt.to/api/v1/torrents/search?query=${encodeURIComponent(cleanQ)}`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+        signal: AbortSignal.timeout(9000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const items = data?.data?.results || data?.results || [];
+      const out = parseNekoBtResults(Array.isArray(items) ? items : []);
+      logger.info('INDEXER', 'nekobt.search', `NekoBT devolvió ${out.length} resultados`, { query: cleanQ });
+      return out;
+    } catch (err) {
+      logger.warn('INDEXER', 'nekobt.error', `Fallo consultando NekoBT: ${err.message}`, { query: cleanQ });
+      return [];
+    }
+  }
+
+  /**
+   * API JSON oficial de Torrents-CSV (https://torrents-csv.com) rápida y sin Cloudflare.
+   */
+  async searchTorrentsCsv(query) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return [];
+    try {
+      const url = `https://torrents-csv.com/service/search?q=${encodeURIComponent(cleanQ)}&size=30`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const items = Array.isArray(data?.torrents) ? data.torrents : [];
+      const out = items
+        .map((it) => {
+          const hash = normalizeInfoHash(it?.infohash || '');
+          const title = decodeHtmlEntities(String(it?.name || '').trim());
+          if (!hash || !title || NON_VIDEO_EXT_RE.test(title)) return null;
+          const sizeBytes = Number(it?.size_bytes || 0);
+          const seeders = Number(it?.seeders || 0);
+          const leechers = Number(it?.leechers || 0);
+          return {
+            source: 'torrents-csv',
+            extId: null,
+            detailUrl: null,
+            title,
+            sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+            sizeStr: sizeBytes > 0 ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB` : '',
+            filesCount: 1,
+            seeders: Number.isFinite(seeders) ? Math.max(seeders, 0) : 0,
+            leechers: Number.isFinite(leechers) ? Math.max(leechers, 0) : 0,
+            magnet: buildMagnetFromHash(hash, title),
+            infoHash: hash,
+          };
+        })
+        .filter(Boolean);
+      logger.info('INDEXER', 'torrents_csv.search', `Torrents-CSV devolvió ${out.length} resultados`, { query: cleanQ });
+      return out;
+    } catch (err) {
+      logger.warn('INDEXER', 'torrents_csv.error', `Fallo consultando Torrents-CSV: ${err.message}`, { query: cleanQ });
+      return [];
+    }
+  }
+
+  /**
+   * API JSON directa de YTS por IMDb ID (respaldo rápido sin Cloudflare para películas VOSE / 4K / 1080p).
+   */
+  async searchYtsByImdb(imdbId) {
+    if (!imdbId || !imdbId.startsWith('tt')) return [];
+    const hosts = ['https://yts.lt', 'https://yts.bz'];
+    for (const host of hosts) {
+      try {
+        const url = `${host}/api/v2/list_movies.json?query_term=${encodeURIComponent(imdbId)}`;
+        const res = await fetch(url, {
+          headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) continue;
+        const data = await res.json();
+        const movies = data?.data?.movies || [];
+        const matched = movies.find((m) => String(m?.imdb_code || '').toLowerCase() === imdbId.toLowerCase()) || movies[0];
+        if (!matched || !Array.isArray(matched.torrents)) return [];
+        const baseName = decodeHtmlEntities(String(matched.title_long || matched.title || '').trim());
+        const out = matched.torrents
+          .map((t) => {
+            const hash = normalizeInfoHash(t?.hash || '');
+            if (!hash) return null;
+            const title = `${baseName} [${t.quality || '1080p'}] [${t.type || 'BluRay'}] [YTS]`;
+            const sizeBytes = Number(t.size_bytes || 0) || parseSizeToBytes(t.size || '');
+            return {
+              source: 'yts',
+              extId: null,
+              detailUrl: matched.url || null,
+              title,
+              sizeBytes,
+              sizeStr: t.size || (sizeBytes ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB` : ''),
+              filesCount: 1,
+              seeders: Number(t.seeds || 0),
+              leechers: Number(t.peers || 0),
+              magnet: buildMagnetFromHash(hash, title),
+              infoHash: hash,
+              matchedExactImdbEpisode: true,
+            };
+          })
+          .filter(Boolean);
+        logger.info('INDEXER', 'yts.search', `YTS (${imdbId}) devolvió ${out.length} torrents`, { imdbId });
+        return out;
+      } catch {
+        // intentar siguiente mirror
+      }
+    }
+    return [];
+  }
+
+  /**
+   * API JSON directa de EZTV por IMDb ID numérico (respaldo rápido sin Cloudflare para series TV).
+   */
+  async searchEztvByImdb({ imdbId, seasonNumber = null, episodeNumber = null }) {
+    if (!imdbId || !imdbId.startsWith('tt')) return [];
+    const numId = imdbId.replace(/^tt0*/i, '');
+    if (!/^\d+$/.test(numId)) return [];
+    try {
+      const url = `https://eztvx.to/api/get-torrents?imdb_id=${encodeURIComponent(numId)}&limit=60`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+        signal: AbortSignal.timeout(7500),
+      });
+      if (!res.ok) return [];
+      const data = await res.json();
+      const items = Array.isArray(data?.torrents) ? data.torrents : [];
+      const out = items
+        .filter((it) => {
+          const s = Number.parseInt(String(it?.season ?? -1), 10);
+          const e = Number.parseInt(String(it?.episode ?? -1), 10);
+          if (seasonNumber !== null && s !== Number(seasonNumber)) return false;
+          if (episodeNumber !== null && e !== 0 && e !== Number(episodeNumber)) return false;
+          return true;
+        })
+        .map((it) => {
+          const hash = normalizeInfoHash(it?.hash || '') || extractInfoHashFromMagnet(it?.magnet_url || '');
+          const title = decodeHtmlEntities(String(it?.title || it?.filename || '').trim());
+          if (!hash || !title) return null;
+          const sizeBytes = Number.parseInt(String(it?.size_bytes || '0'), 10) || 0;
+          return {
+            source: 'eztv',
+            extId: null,
+            detailUrl: null,
+            title,
+            sizeBytes,
+            sizeStr: sizeBytes ? `${(sizeBytes / 1024 ** 3).toFixed(2)} GB` : '',
+            filesCount: Number.parseInt(String(it?.episode ?? 1), 10) === 0 ? 6 : 1,
+            seeders: Number(it?.seeds || 0),
+            leechers: Number(it?.peers || 0),
+            magnet: buildMagnetFromHash(hash, title),
+            infoHash: hash,
+            matchedExactImdbEpisode: Number.parseInt(String(it?.episode ?? -1), 10) === Number(episodeNumber),
+          };
+        })
+        .filter(Boolean);
+      logger.info('INDEXER', 'eztv.search', `EZTV (${imdbId}) devolvió ${out.length} torrents`, {
+        imdbId,
+        seasonNumber,
+        episodeNumber,
+      });
+      return out;
+    } catch (err) {
+      logger.warn('INDEXER', 'eztv.error', `Fallo consultando EZTV (${imdbId}): ${err.message}`, { imdbId });
+      return [];
+    }
+  }
+
   async resolvePlayablePayload(candidate) {
+    if (candidate?.source === 'sinsitio' && candidate.torrentUrl) {
+      return this.resolveSinSitioTorrent(candidate);
+    }
     if (candidate.magnet || candidate.torrentUrl) {
       return {
         magnet: candidate.magnet || null,

@@ -196,14 +196,16 @@ export function summarizeProfileRule(preferences = DEFAULT_PREFERENCES, isAnime 
 }
 
 function parseCleanCandidateNames(rawTitle = '') {
-  const stripped = String(rawTitle || '').replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '').trim();
+  const stripped = String(rawTitle || '')
+    .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
+    .trim();
   const segments = stripped
     .split(/\s*\|\s*/)
     .map((s) => s.trim())
     .filter(
       (s) =>
         s &&
-        !/^(?:👤|💾|⚙️)/.test(s) &&
+        !/^(?:👤|💾|⚙️|🔊|🌐|💬|📺)/.test(s) &&
         !/^(?:multi\s*subs?|dual\s*audio|[\u{1F1E6}-\u{1F1FF}\s/+•-]+)$/iu.test(s)
     );
 
@@ -219,18 +221,27 @@ function parseCleanCandidateNames(rawTitle = '') {
 export function inspectReleaseLanguages(rawTitle = '') {
   const t = String(rawTitle);
 
-  const flagCount = (t.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length;
-  const hasEsFlag = t.includes('🇪🇸');
-  const hasMxFlag = t.includes('🇲🇽');
-  const hasJpFlag = t.includes('🇯🇵');
-  const hasGbFlag = t.includes('🇬🇧') || t.includes('🇺🇸');
-  const hasFrFlag = t.includes('🇫🇷');
-  const hasItFlag = t.includes('🇮🇹');
-  const hasDeFlag = t.includes('🇩🇪');
-  const hasPtFlag = t.includes('🇵🇹') || t.includes('🇧🇷');
-  const hasRuFlag = t.includes('🇷🇺');
+  // Metadatos verificados por MediaInfo/API (Meteor, NekoBT) que separan estrictamente audio (🔊🌐) de subtítulos (💬🌐)
+  const probedAudioMatch = t.match(/🔊🌐\s*([^|\n]+)/);
+  const probedSubMatch = t.match(/💬🌐\s*([^|\n]+)/);
+  const hasProbedAudio = Boolean(probedAudioMatch);
+  const hasProbedSubs = Boolean(probedSubMatch);
+  const probedAudioText = probedAudioMatch ? probedAudioMatch[1] : '';
+  const probedSubText = probedSubMatch ? probedSubMatch[1] : '';
+  const tAudio = hasProbedSubs ? t.replace(/\s*\|\s*💬🌐[^|\n]+|💬🌐[^|\n]+/g, '') : t;
 
-  const strippedTitle = t.replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '');
+  const flagCount = (tAudio.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length;
+  const hasEsFlag = tAudio.includes('🇪🇸');
+  const hasMxFlag = tAudio.includes('🇲🇽');
+  const hasJpFlag = tAudio.includes('🇯🇵');
+  const hasGbFlag = tAudio.includes('🇬🇧') || tAudio.includes('🇺🇸');
+  const hasFrFlag = tAudio.includes('🇫🇷');
+  const hasItFlag = tAudio.includes('🇮🇹');
+  const hasDeFlag = tAudio.includes('🇩🇪');
+  const hasPtFlag = tAudio.includes('🇵🇹') || tAudio.includes('🇧🇷');
+  const hasRuFlag = tAudio.includes('🇷🇺');
+
+  const strippedTitle = tAudio.replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '');
   const filenamePart = strippedTitle.split('|')[0] || strippedTitle;
   const hasBracketedSubLangList =
     /\[(?:eng|ita|fre|fra|ger|deu|por|spa|spa-la)\]\s*\[(?:eng|ita|fre|fra|ger|deu|por|spa|spa-la)\]/i.test(
@@ -240,28 +251,43 @@ export function inspectReleaseLanguages(rawTitle = '') {
     /\b(?:subs?|subtitles?)[\s._:-]+(?:(?:eng|ita|fre|fra|ger|deu|por|spa|esp|lat)[\s._/-]+){1,4}(?:spa|esp)\b/i.test(
       filenamePart
     );
+  const hasProbedEuropeanFlag =
+    hasItFlag ||
+    hasDeFlag ||
+    hasRuFlag ||
+    tAudio.includes('🇵🇹') ||
+    tAudio.includes('🇳🇱') ||
+    tAudio.includes('🇵🇱') ||
+    tAudio.includes('🇨🇿');
+  const hasEuropeanRegionBLang =
+    hasProbedEuropeanFlag ||
+    /\b(italian|italiano|\bita\b|german|deutsch|\bger\b|\bdeu\b|dutch|\bdut\b|\bnld\b|polish|\bpol\b|czech|\bcze\b|russian|\brus\b|portuguese|\bpal\b)\b/i.test(
+      tAudio
+    );
   const euroLangToken =
     '(?:ita|fre|fra|ger|deu|por|cze|pol|dut|nld|rus|hun|tur|rum|ron|dan|swe|nor|fin|gre|ell|eng|jpn|hin|kor|chi|zho|spa|esp)';
   const langChainMatches =
     filenamePart.match(new RegExp(`\\b${euroLangToken}(?:[\\s._/+-]+${euroLangToken}){1,12}\\b`, 'gi')) || [];
-  // En releases europeos Región B (ej. MIRCrew "Ita Eng Spa h265 10bit SubS" o SGF "Eng.Fre.Ger.Ita.Por.Spa"),
-  // la cadena contigua de códigos ISO con un idioma europeo Región B + Spa/Esp identifica pistas de audio reales (Castellano).
+  // En releases europeos Región B (ej. MIRCrew "Ita Eng Spa h265 10bit SubS", SGF "Eng.Fre.Ger.Ita.Por.Spa"
+  // o Meteor/NekoBT con MediaInfo verificado 🔊🌐 🇩🇪 🇮🇹 🇪🇸), la presencia de idioma europeo Región B + Spa/🇪🇸 identifica Castellano real.
   const hasEuropeanMultiAudio =
-    !hasBracketedSubLangList &&
-    !hasSubsBeforeLangs &&
-    !/\b(erai-raws|subsplease|toonshub|multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|vostfr)\b/i.test(
-      filenamePart
-    ) &&
-    langChainMatches.some(
-      (chain) =>
-        /\b(?:ita|ger|deu|por|cze|pol|dut|nld)\b/i.test(chain) && /\b(?:spa|esp)\b/i.test(chain)
-    ) &&
-    !/\b(?:spa|esp)(?:subs?|[\s._-]*subtitles?)\b/i.test(filenamePart);
+    (hasProbedAudio && hasEsFlag && hasProbedEuropeanFlag) ||
+    (!hasBracketedSubLangList &&
+      !hasSubsBeforeLangs &&
+      !/\b(erai-raws|subsplease|toonshub|multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|vostfr)\b/i.test(
+        filenamePart
+      ) &&
+      langChainMatches.some(
+        (chain) =>
+          /\b(?:ita|ger|deu|por|cze|pol|dut|nld)\b/i.test(chain) && /\b(?:spa|esp)\b/i.test(chain)
+      ) &&
+      !/\b(?:spa|esp)(?:subs?|[\s._-]*subtitles?)\b/i.test(filenamePart));
 
   const isMultiSubWithoutMultiAudio =
     !hasEuropeanMultiAudio &&
-    /\b(multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|erai-raws|subsplease|toonshub)\b/i.test(t) &&
-    !/\b(multi[\s._-]*audio|dual[\s._-]*audio|castellano)\b/i.test(t);
+    !hasProbedAudio &&
+    /\b(multiple[\s._-]*subtitles?|multi[\s._-]*subs?|msubs?|erai-raws|subsplease|toonshub)\b/i.test(tAudio) &&
+    !/\b(multi[\s._-]*audio|dual[\s._-]*audio|castellano)\b/i.test(tAudio);
   const isSpaSubTagInFilename =
     !hasEuropeanMultiAudio &&
     (hasSubsBeforeLangs ||
@@ -272,46 +298,37 @@ export function inspectReleaseLanguages(rawTitle = '') {
     (!isSpaSubTagInFilename && /\b(multi|dual|\bspa\b|\besp\b|spanish|castellano)\b/i.test(filenamePart));
   const isEnglishSceneWebDl =
     /\bwith\s+asl\b|-(?:kitsune|flux|ntb|ethel|successfulcrab|tepes|peculate|edith|fenix|rawr|cakes|ggwp|playweb)\b/i.test(
-      t
+      tAudio
     );
 
-  const hasExplicitCastellanoKeyword = /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es)\b/i.test(t);
+  const hasExplicitCastellanoKeyword = /\b(castellano|espa[ñn]ol\s+de\s+espa[ñn]a|es-es)\b/i.test(tAudio);
   const hasSpanishTracker =
     /\b(dontorrent|mejortorrent|wolfa?max\w*|atomohd|pctnew|newpct\d*|pctmix|pctreload|lokotorrents|zonatorrent|pelispanda|grantorrent|zonapelis|sinsitio|torrenflix|atomixhq|divxtotal|elitetorrent|descargas2020|selecta[\s._-]*visi[oó]n|eth@n|bryan_122|mony2007)\b/i.test(
-      t
+      tAudio
     );
   const hasVerifiedCastellano = hasExplicitCastellanoKeyword || hasSpanishTracker;
 
   // En releases internacionales en inglés o anime MultiSub (Erai-raws "[ENG][SPA-LA][SPA]"), Torrentio lista banderas de subtítulos, no audios doblados
   const flagsAreSubtitlesOnly =
-    isMultiSubWithoutMultiAudio ||
-    ((flagCount >= 4 || (hasGbFlag && flagCount >= 2) || isEnglishSceneWebDl) &&
-      !/\b(multi[\s._-]*audio|dual[\s._-]*audio)\b/i.test(t) &&
-      !hasFilenameSpaAudio &&
-      !hasVerifiedCastellano);
+    !hasProbedAudio &&
+    (isMultiSubWithoutMultiAudio ||
+      ((flagCount >= 4 || (hasGbFlag && flagCount >= 2) || isEnglishSceneWebDl) &&
+        !/\b(multi[\s._-]*audio|dual[\s._-]*audio)\b/i.test(tAudio) &&
+        !hasFilenameSpaAudio &&
+        !hasVerifiedCastellano));
 
   const isVoseOnly =
-    /\b(vose|v\.o\.s\.e\.?|subtitulad[oa]|sub[\s._-]*esp(?:a[ñn]ol)?)\b/i.test(t) &&
-    !/\b(dual|multi[\s._-]*audio|castellano\s+ac3|ac3.*castellano)\b/i.test(t) &&
+    !hasProbedAudio &&
+    /\b(vose|v\.o\.s\.e\.?|subtitulad[oa]|sub[\s._-]*esp(?:a[ñn]ol)?)\b/i.test(tAudio) &&
+    !/\b(dual|multi[\s._-]*audio|castellano\s+ac3|ac3.*castellano)\b/i.test(tAudio) &&
     !hasVerifiedCastellano;
 
   // En discos/encodes norteamericanos Región A / NTSC (ej. [QxR]/SAMPA/Tigole o tríada "English French Spanish" sin idiomas europeos de Región B como Ita/Ger/Por),
   // la pista "Spanish" es Español Latino (es-419), nunca Castellano de España.
-  const hasEuropeanRegionBLang =
-    hasItFlag ||
-    hasDeFlag ||
-    hasRuFlag ||
-    t.includes('🇵🇹') ||
-    t.includes('🇳🇱') ||
-    t.includes('🇵🇱') ||
-    t.includes('🇨🇿') ||
-    /\b(italian|italiano|\bita\b|german|deutsch|\bger\b|\bdeu\b|dutch|\bdut\b|\bnld\b|polish|\bpol\b|czech|\bcze\b|russian|\brus\b|portuguese|\bpor\b|\bpal\b)\b/i.test(
-      t
-    );
-  const hasSpanishMention = hasEsFlag || /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b)\b/i.test(t);
+  const hasSpanishMention = hasEsFlag || /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b)\b/i.test(tAudio);
   const hasEngAndFre =
-    (hasGbFlag || /\b(english|\beng\b)\b/i.test(t)) && (hasFrFlag || /\b(french|\bfre\b|\bfra\b)\b/i.test(t));
-  const isNorthAmericanGroupOrNtsc = /\b(qxr|sampa|tigole|vyndros|taoe|utr|rzerox|afm72|edge2020|ntsc)\b/i.test(t);
+    (hasGbFlag || /\b(english|\beng\b)\b/i.test(tAudio)) && (hasFrFlag || /\b(french|\bfre\b|\bfra\b)\b/i.test(tAudio));
+  const isNorthAmericanGroupOrNtsc = /\b(qxr|r00t|sampa|tigole|vyndros|taoe|utr|rzerox|afm72|edge2020|ntsc)\b/i.test(tAudio);
   const isNorthAmericanSpanishAudio =
     !hasVerifiedCastellano &&
     !hasEuropeanRegionBLang &&
@@ -321,110 +338,140 @@ export function inspectReleaseLanguages(rawTitle = '') {
     hasSpanishMention &&
     (hasEngAndFre || isNorthAmericanGroupOrNtsc);
 
-  const hasExplicitLatino =
-    !isMultiSubWithoutMultiAudio &&
-    (hasMxFlag ||
-      isNorthAmericanSpanishAudio ||
-      /\b(latino|latam|es-la|es-419|spa-la|dual[\s._-]*lat|audio[\s._-]*latino|cinecalidad|pelisenhd|hackstore|megapeliculas\w*|somosmovies|yaske|dual[\s._-]*yg|dem3nt3|dmnt)\b/i.test(
-        t
-      ) ||
-      /\.dual\.y(?:\s*\||$)/i.test(t) ||
-      /\.yg(?:\b|⭐|\s|$)/i.test(t));
+  const latinoKeywordRe =
+    /\b(latino|latam|es-la|es-419|spa-la|dual[\s._-]*lat|audio[\s._-]*latino|cinecalidad|pelisenhd|hackstore|megapeliculas\w*|somosmovies|yaske|dual[\s._-]*yg|dem3nt3|dmnt)\b/i;
+
+  const hasExplicitLatino = hasProbedAudio
+    ? hasMxFlag ||
+      (hasEsFlag &&
+        (isNorthAmericanSpanishAudio ||
+          latinoKeywordRe.test(tAudio) ||
+          /\.dual\.y(?:\s*\||$)/i.test(tAudio) ||
+          /\.yg(?:\b|⭐|\s|$)/i.test(tAudio)))
+    : !isMultiSubWithoutMultiAudio &&
+      (hasMxFlag ||
+        isNorthAmericanSpanishAudio ||
+        latinoKeywordRe.test(tAudio) ||
+        /\.dual\.y(?:\s*\||$)/i.test(tAudio) ||
+        /\.yg(?:\b|⭐|\s|$)/i.test(tAudio));
 
   const hasBothSpaVariants =
     hasExplicitLatino &&
     (hasExplicitCastellanoKeyword ||
       (hasEuropeanMultiAudio && hasEsFlag) ||
-      (/\bspa-la\b/i.test(t) && /\[spa\]/i.test(t)));
+      (hasProbedAudio && hasEsFlag && hasMxFlag) ||
+      (/\bspa-la\b/i.test(tAudio) && /\[spa\]/i.test(tAudio)));
 
-  const hasExplicitCastellano =
-    hasBothSpaVariants ||
-    (hasVerifiedCastellano && !hasExplicitLatino) ||
-    (!hasExplicitLatino && /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(t)) ||
-    (hasEsFlag && !flagsAreSubtitlesOnly && !hasExplicitLatino) ||
-    (!isVoseOnly &&
-      !hasExplicitLatino &&
-      !flagsAreSubtitlesOnly &&
-      /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(t));
+  const hasExplicitCastellano = hasProbedAudio
+    ? hasBothSpaVariants || (hasEsFlag && !hasExplicitLatino)
+    : hasBothSpaVariants ||
+      (hasVerifiedCastellano && !hasExplicitLatino) ||
+      (!hasExplicitLatino && /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(tAudio)) ||
+      (hasEsFlag && !flagsAreSubtitlesOnly && !hasExplicitLatino) ||
+      (!isVoseOnly &&
+        !hasExplicitLatino &&
+        !flagsAreSubtitlesOnly &&
+        /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(tAudio));
 
   const isFrenchOnlyMulti =
-    (/\b(truefrench|subfrench|vff|vfi|vostfr|tsundere[\s._-]*raws)\b/i.test(t) ||
-      /-(?:kaf|amb3r|fw|serqph|ulysse|slay3r|franime)(?:\b|\.|\[|\s|\||$)/i.test(t)) &&
+    (/\b(truefrench|subfrench|vff|vfi|vfq|vf2|vostfr|multi[\s._-]*ca|tsundere[\s._-]*raws)\b/i.test(tAudio) ||
+      /-(?:kaf|amb3r|fw|serqph|ulysse|slay3r|franime)(?:\b|\.|\[|\s|\||$)/i.test(tAudio)) &&
     !hasEsFlag &&
-    !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(t);
+    !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(tAudio);
 
   const isOtherNonSpanishMulti =
-    (/\b(phdteam|v3sp4ev3r|b-global)\b/i.test(t) ||
-      /\bbili(?:bili)?[\s._-]*(?:web-?dl|webrip)\b/i.test(t) ||
-      /\bita[\s._-]+eng\b/i.test(t) ||
-      /-(?:afg|msd)(?:\b|\.|\[|\s|\||$)/i.test(t)) &&
+    (/\b(phdteam|v3sp4ev3r|b-global)\b/i.test(tAudio) ||
+      /\bbili(?:bili)?[\s._-]*(?:web-?dl|webrip)\b/i.test(tAudio) ||
+      /\bita[\s._-]+eng\b/i.test(tAudio) ||
+      /-(?:afg|msd)(?:\b|\.|\[|\s|\||$)/i.test(tAudio)) &&
     !hasEsFlag &&
-    !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(t);
+    !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(tAudio);
+
+  const probedSubFlagCount = hasProbedSubs
+    ? (probedSubText.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length
+    : 0;
+  const probedHasSpaSub = hasProbedSubs && (probedSubText.includes('🇪🇸') || probedSubText.includes('🇲🇽'));
+  const probedHasEngSub = hasProbedSubs && (probedSubText.includes('🇬🇧') || probedSubText.includes('🇺🇸'));
 
   const isCrunchyrollImplicitSub =
+    !hasProbedSubs &&
     !isFrenchOnlyMulti &&
     !isOtherNonSpanishMulti &&
-    !/\b(eng(?:lish)?[\s._-]*subs?(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(t) &&
-    /\bcr[\s._-]*(?:web-?dl|webrip)\b/i.test(t) &&
-    !/\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle)\b/i.test(t);
+    !/\b(eng(?:lish)?[\s._-]*subs?(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(tAudio) &&
+    /\bcr[\s._-]*(?:web-?dl|webrip)\b/i.test(tAudio) &&
+    !/\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle)\b/i.test(tAudio);
 
-  const hasMultiSub =
-    !isFrenchOnlyMulti &&
-    !isOtherNonSpanishMulti &&
-    ((flagsAreSubtitlesOnly && hasEsFlag) ||
-      isCrunchyrollImplicitSub ||
-      /\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle|multi[\s._-]*language)\b/i.test(
+  const hasMultiSub = hasProbedSubs
+    ? probedSubFlagCount >= 3 && probedHasSpaSub
+    : !isFrenchOnlyMulti &&
+      !isOtherNonSpanishMulti &&
+      ((flagsAreSubtitlesOnly && hasEsFlag) ||
+        isCrunchyrollImplicitSub ||
+        /\b(erai-raws|toonshub|nandesuka|multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle|multi[\s._-]*language)\b/i.test(
+          t
+        ) ||
+        /(?<![-\w])multi(?![-\w])/i.test(t));
+
+  const hasVerifiedSpanishInMultiSub = hasProbedSubs
+    ? hasMultiSub && probedHasSpaSub
+    : hasMultiSub &&
+      (hasEsFlag ||
+        isCrunchyrollImplicitSub ||
+        /\[judas\]|\b(erai-raws|toonshub|nandesuka|\bspa\b|\besp\b|spanish|castellano|espa[ñn]ol)\b/i.test(t));
+
+  const hasSpanishSub = hasProbedSubs
+    ? probedHasSpaSub
+    : hasMultiSub ||
+      isVoseOnly ||
+      /\b(sub[\s._-]*(?:esp|spa|castellano|latino|espa[ñn]ol)|subs?[\s._-]*(?:es\b|es-en|spa\b)|\[sub\.?\s*espa[ñn]ol\])\b/i.test(
         t
-      ) ||
-      /(?<![-\w])multi(?![-\w])/i.test(t));
+      );
 
-  const hasVerifiedSpanishInMultiSub =
-    hasMultiSub &&
-    (hasEsFlag ||
-      isCrunchyrollImplicitSub ||
-      /\[judas\]|\b(erai-raws|toonshub|nandesuka|\bspa\b|\besp\b|spanish|castellano|espa[ñn]ol)\b/i.test(t));
-
-  const hasSpanishSub =
-    hasMultiSub ||
-    isVoseOnly ||
-    /\b(sub[\s._-]*(?:esp|spa|castellano|latino|espa[ñn]ol)|subs?[\s._-]*(?:es\b|es-en|spa\b)|\[sub\.?\s*espa[ñn]ol\])\b/i.test(
-      t
-    );
-
+  const probedAudioFlagCount = hasProbedAudio
+    ? (probedAudioText.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length
+    : 0;
   const hasMultiAudio =
     !isFrenchOnlyMulti &&
     (hasEuropeanMultiAudio ||
-      (/\b(multi[\s._-]*audio|dual[\s._-]*audio|\bdual\b|\bmulti\b)\b/i.test(t) &&
-        !/\b(multisub|multi-subs|multi[\s._-]*sub)\b/i.test(t)) ||
+      probedAudioFlagCount >= 2 ||
+      (/\b(multi[\s._-]*audio|dual[\s._-]*audio|\bdual\b|\bmulti\b)\b/i.test(tAudio) &&
+        !/\b(multisub|multi-subs|multi[\s._-]*sub)\b/i.test(tAudio)) ||
       (hasFilenameSpaAudio && flagCount >= 3 && !flagsAreSubtitlesOnly));
 
-  const hasDualOrMultiAudioTag = /\b(dual[\s._-]*audio|multi[\s._-]*audio)\b/i.test(t);
+  const hasDualOrMultiAudioTag = /\b(dual[\s._-]*audio|multi[\s._-]*audio)\b/i.test(tAudio);
   const hasEngDubOnly =
     !hasDualOrMultiAudioTag &&
-    /\b(eng(?:lish)?[\s._-]*dub(?:bed)?(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(t);
+    !hasJpFlag &&
+    /\b(eng(?:lish)?[\s._-]*dub(?:bed)?(?:[\s._-]*only)?|dubbed[\s._-]*only)\b/i.test(tAudio);
   const hasJapaneseAudio =
     !hasEngDubOnly &&
     (hasJpFlag ||
-      /\[judas\]|\b(japanese|japon[eé]s|\bjpn\b|\bjap\b|erai-raws|subsplease|toonshub|ember|feibanyama|nandesuka|gekijou?[\s-]*ban)\b/i.test(
-        t
-      ) ||
-      (!hasVerifiedCastellano && !hasExplicitLatino && /⚙️\s*(?:nyaasi|animetosho|nekobt)\b/i.test(t)));
+      (!hasProbedAudio &&
+        (/\[judas\]|\b(japanese|japon[eé]s|\bjpn\b|\bjap\b|erai-raws|subsplease|toonshub|ember|feibanyama|nandesuka|gekijou?[\s-]*ban)\b/i.test(
+          tAudio
+        ) ||
+          (!hasVerifiedCastellano && !hasExplicitLatino && /⚙️\s*(?:nyaasi|animetosho|nekobt)\b/i.test(tAudio)))));
 
   const isKnownEnglishGroup =
+    !hasProbedAudio &&
     !hasEsFlag &&
     !hasJpFlag &&
     !hasExplicitCastellano &&
     !hasExplicitLatino &&
     (isEnglishSceneWebDl ||
-      /\b(yts|yify|uindex\.org|galaxyrg\w*|galaxytv|psa|rarbg|qxr|vyndros|tigole|rmteam|megusta|ezx)\b/i.test(t) ||
-      /-world(?:\b|\[|\s|\||$)/i.test(t));
+      /\b(yts|yify|uindex\.org|galaxyrg\w*|galaxytv|psa|rarbg|qxr|vyndros|tigole|rmteam|megusta|ezx)\b/i.test(tAudio) ||
+      /-world(?:\b|\[|\s|\||$)/i.test(tAudio));
 
   const hasEnglishAudio =
     !isMultiSubWithoutMultiAudio &&
-    (hasGbFlag || hasEngDubOnly || isKnownEnglishGroup || /\b(english|\beng\b|truehd\s+eng|eac3.*eng)\b/i.test(t));
+    (hasGbFlag ||
+      hasEngDubOnly ||
+      isKnownEnglishGroup ||
+      (!hasProbedAudio && /\b(english|\beng\b|truehd\s+eng|eac3.*eng)\b/i.test(tAudio)));
 
-  const hasEnglishSub =
-    hasMultiSub || /\b(subsplease|eng(?:lish)?[\s._-]*subs?|sub[\s._-]*eng|es-en)\b/i.test(t);
+  const hasEnglishSub = hasProbedSubs
+    ? probedHasEngSub
+    : hasMultiSub || /\b(subsplease|eng(?:lish)?[\s._-]*subs?|sub[\s._-]*eng|es-en)\b/i.test(t);
 
   const badges = [];
   if (hasExplicitCastellano) badges.push('🇪🇸 Castellano');
@@ -433,11 +480,11 @@ export function inspectReleaseLanguages(rawTitle = '') {
   if (hasEnglishAudio) badges.push('🇬🇧 Inglés');
   if (hasMultiAudio) badges.push('🌐 Multi-Audio');
   if (!flagsAreSubtitlesOnly) {
-    if (isFrenchOnlyMulti || hasFrFlag || /\b(french|truefrench|vff|vf\b|vostfr)\b/i.test(t)) badges.push('🇫🇷 Francés');
-    if (hasItFlag || /\b(\bita\b|italiano)\b/i.test(t)) badges.push('🇮🇹 Italiano');
-    if (hasDeFlag || /\b(german|deutsch|\bger\b)\b/i.test(t)) badges.push('🇩🇪 Alemán');
+    if (isFrenchOnlyMulti || hasFrFlag || /\b(french|truefrench|vff|vfq|vf\b|vostfr)\b/i.test(tAudio)) badges.push('🇫🇷 Francés');
+    if (hasItFlag || /\b(\bita\b|italiano)\b/i.test(tAudio)) badges.push('🇮🇹 Italiano');
+    if (hasDeFlag || /\b(german|deutsch|\bger\b)\b/i.test(tAudio)) badges.push('🇩🇪 Alemán');
     if (hasPtFlag) badges.push('🇧🇷 Portugués');
-    if (hasRuFlag || /\b(\brus\b|russian)\b/i.test(t)) badges.push('🇷🇺 Ruso');
+    if (hasRuFlag || /\b(\brus\b|russian)\b/i.test(tAudio)) badges.push('🇷🇺 Ruso');
   }
 
   if (hasMultiSub) badges.push(hasVerifiedSpanishInMultiSub ? '💬 MultiSub (incl. ES)' : '💬 MultiSub');
@@ -478,6 +525,8 @@ export function inspectReleaseLanguages(rawTitle = '') {
   else if (/\b(web-dl|webdl|webrip|amzn|nf|dsnp|atvp|hmax)\b/i.test(t)) codecTags.push('WEB-DL');
   else if (/\bhdtv\b/i.test(t)) codecTags.push('HDTV');
   else if (/\bdvdrip\b/i.test(t)) codecTags.push('DVDRip');
+  if (/\b(audio[\s._-]*mic|mic[\s._-]*dub|line[\s._-]*audio)\b/i.test(t)) codecTags.push('AUDIO MIC');
+  else if (/\b(hdcam|camrip|ts-screener|hdts|telesync)\b/i.test(t)) codecTags.push('CAM/TS');
 
   const { displayTitle, subFileTitle } = parseCleanCandidateNames(t);
 

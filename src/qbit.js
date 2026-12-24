@@ -27,13 +27,15 @@ export class QbitClient {
     }
   }
 
-  async #request(endpoint, { method = 'GET', form = null, retryAuth = true } = {}) {
+  async #request(endpoint, { method = 'GET', form = null, formData = null, retryAuth = true } = {}) {
     const cfg = this.getConfig();
     const headers = { Referer: cfg.qbitUrl };
     if (this.cookie) headers.Cookie = this.cookie;
 
     let body;
-    if (form) {
+    if (formData) {
+      body = formData;
+    } else if (form) {
       headers['Content-Type'] = 'application/x-www-form-urlencoded';
       body = new URLSearchParams(form).toString();
     }
@@ -47,7 +49,7 @@ export class QbitClient {
 
     if (res.status === 403 && retryAuth && cfg.qbitPass) {
       await this.#login();
-      return this.#request(endpoint, { method, form, retryAuth: false });
+      return this.#request(endpoint, { method, form, formData, retryAuth: false });
     }
 
     if (!res.ok) {
@@ -66,9 +68,34 @@ export class QbitClient {
     }
   }
 
-  async addTorrent({ magnet, torrentUrl, savePath = '/data/downloads', category = 'sebitv' }) {
+  async addTorrent({
+    magnet,
+    torrentUrl,
+    torrentBuffer = null,
+    torrentFilename = null,
+    savePath = '/data/downloads',
+    category = 'sebitv',
+  }) {
     const primaryUrl = torrentUrl || magnet;
-    if (!primaryUrl) throw new Error('Se requiere magnet o torrentUrl para añadir a qBittorrent.');
+    if (!torrentBuffer && !primaryUrl) {
+      throw new Error('Se requiere magnet, torrentUrl o archivo .torrent para añadir a qBittorrent.');
+    }
+
+    const parseAddResponse = async (res) => {
+      const text = await res.text().catch(() => '');
+      if (text && text.trim().startsWith('{')) {
+        try {
+          const data = JSON.parse(text);
+          const firstId = Array.isArray(data?.added_torrent_ids) ? data.added_torrent_ids[0] : null;
+          if (typeof firstId === 'string' && /^[a-f0-9]{40}$/i.test(firstId.trim())) {
+            return { addedHash: firstId.trim().toLowerCase() };
+          }
+        } catch {
+          // ignorar JSON parcial
+        }
+      }
+      return {};
+    };
 
     const tryAdd = async (urls) => {
       try {
@@ -82,19 +109,7 @@ export class QbitClient {
             firstLastPiecePrio: 'true',
           },
         });
-        const text = await res.text().catch(() => '');
-        if (text && text.trim().startsWith('{')) {
-          try {
-            const data = JSON.parse(text);
-            const firstId = Array.isArray(data?.added_torrent_ids) ? data.added_torrent_ids[0] : null;
-            if (typeof firstId === 'string' && /^[a-f0-9]{40}$/i.test(firstId.trim())) {
-              return { addedHash: firstId.trim().toLowerCase() };
-            }
-          } catch {
-            // ignorar JSON parcial
-          }
-        }
-        return {};
+        return await parseAddResponse(res);
       } catch (err) {
         // En qBittorrent v5.x, HTTP 409 significa que ese mismo infoHash ya está añadido en el cliente
         if (!String(err.message).includes('HTTP 409')) {
@@ -103,6 +118,34 @@ export class QbitClient {
         return {};
       }
     };
+
+    if (torrentBuffer && torrentBuffer.length > 0) {
+      try {
+        const fd = new FormData();
+        fd.append(
+          'torrents',
+          new Blob([torrentBuffer], { type: 'application/x-bittorrent' }),
+          torrentFilename || 'release.torrent'
+        );
+        fd.append('savepath', savePath);
+        fd.append('category', category);
+        fd.append('sequentialDownload', 'false');
+        fd.append('firstLastPiecePrio', 'true');
+        const res = await this.#request('/api/v2/torrents/add', {
+          method: 'POST',
+          formData: fd,
+        });
+        return await parseAddResponse(res);
+      } catch (err) {
+        if (String(err.message).includes('HTTP 409')) {
+          return {};
+        }
+        if (primaryUrl) {
+          return await tryAdd(primaryUrl);
+        }
+        throw err;
+      }
+    }
 
     try {
       return await tryAdd(primaryUrl);

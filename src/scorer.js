@@ -1,7 +1,8 @@
 import { DEFAULT_PREFERENCES, inspectReleaseLanguages } from './preferences.js';
 
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|webm|m4v|ts)$/i;
-const CAM_RE = /\b(hdcam|camrip|cam|ts-screener|hdts|telesync|telecine|workprint)\b/i;
+const CAM_RE =
+  /\b(hdcam|camrip|cam|ts-screener|hdts|telesync|telecine|workprint|screener|audio[\s._-]*mic|mic[\s._-]*dub|line[\s._-]*audio)\b/i;
 const RAW_DISC_RE = /\b(bdmv|bdiso|dvd5|dvd9)\b|\.iso(?:\b|\s|\||$)/i;
 const ANIME_RAW_RE = /\b(\[raw\]|raw-raws|\braw\b)\b/i;
 
@@ -50,9 +51,9 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
   const normRelease = normalizeText(releaseTitle);
   const releaseTokens = new Set(normRelease.split(' ').filter(Boolean));
 
-  // Título limpio sin prefijo "Torrentio ... —" ni etiquetas iniciales "[Judas]" / "(2020)" para validar títulos de 1 sola palabra
+  // Título limpio sin prefijo "Torrentio/Peerflix/TorrentsDB/Meteor ... —" ni etiquetas iniciales "[Judas]" / "(2020)" para validar títulos de 1 sola palabra
   const coreTitle = String(releaseTitle || '')
-    .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
+    .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
     .replace(/^(?:\s*(?:\[[^\]]*\]|\([^)]*\))\s*)+/, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -196,7 +197,7 @@ function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
       }
       const prefixRaw = releaseTitle
         .slice(0, ordMatch.index)
-        .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
+        .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
         .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
       const prefixWords = normalizeText(prefixRaw)
         .split(' ')
@@ -323,7 +324,7 @@ function isBareSeasonOneAnimeMismatch(
   if (/\bs0*1\s*[-~]\s*s?0*[2-9]\b|\bcomplete\s+series\b|\bserie\s+completa\b/i.test(titleNoCrc)) return false;
 
   const barePart = titleNoCrc
-    .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
+    .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
     .split('|')[0];
   const epSplit = barePart.match(
     new RegExp(`^(.*?)(?:\\s-\\s*|\\bep(?:isode)?[\\s._-]*|\\[)0*${episodeNumber}(?:v\\d)?(?:\\s|\\]|\\[|\\(|\\.|$)`, 'i')
@@ -510,7 +511,7 @@ export function classifyEpisodeMatch(
     // En Temporada 1 de animes multitemporada sin S01 explícito: rechazar si lleva subtítulo de arco posterior antes del "- 10" (ej. "Dr. Stone Science Future - 10", "Haikyuu!! To the Top - 07")
     if (seasonNumber === 1 && totalRegularSeasons > 1 && explicitSeason === null && acceptedTitles.length > 0) {
       const dashSplit = releaseTitle
-        .replace(/^(?:Torrentio|Peerflix)[^—]*—\s*/i, '')
+        .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
         .split(/\s+-\s+\d{1,3}\b|\[\d{1,3}\]/)[0];
       if (dashSplit && dashSplit !== releaseTitle) {
         const baseWords = new Set();
@@ -732,9 +733,11 @@ export function scoreAndFilterCandidates(candidates, context) {
       continue;
     }
     const candExtKey = cand.extId ? `ext:${String(cand.extId).toLowerCase()}` : null;
+    const candSinSitioKey = cand.sinsitioId ? `sinsitio:${String(cand.sinsitioId).toLowerCase()}` : null;
     if (
       (cand.infoHash && rejectedSet.has(cand.infoHash.toLowerCase())) ||
-      (candExtKey && rejectedSet.has(candExtKey))
+      (candExtKey && rejectedSet.has(candExtKey)) ||
+      (candSinSitioKey && rejectedSet.has(candSinSitioKey))
     ) {
       stats.rejectedHash++;
       continue;
@@ -1042,7 +1045,7 @@ export function scoreAndFilterCandidates(candidates, context) {
 
     if (CAM_RE.test(title)) score -= 550;
     if (/anidex/i.test(String(cand.source || ''))) score -= 120;
-    if (cand.source === 'nyaa.si') score += 30;
+    if (cand.source === 'nyaa.si' || cand.source === 'nekobt') score += 30;
     else if (/tokyotosho/i.test(String(cand.source || ''))) score -= 20;
     if (mediaType === 'tv' && seasonNumber === 0 && exactOvaMatch) score += 200;
 

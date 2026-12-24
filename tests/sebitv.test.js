@@ -8,11 +8,17 @@ import { runInNewContext } from 'node:vm';
 
 import {
   extractInfoHashFromMagnet,
+  extractInfoHashFromTorrentBuffer,
   mergeMagnetTrackers,
   parseExtSearchHtml,
+  parseMeteorStreams,
+  parseNekoBtResults,
   parseNyaaRssXml,
+  parseSinSitioDetailHtml,
+  parseSinSitioSearchHtml,
   parseTorrentioStreams,
 } from '../src/indexers.js';
+import { QbitClient } from '../src/qbit.js';
 import { matchesTitle, scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
 import { getPreferences, inspectReleaseLanguages, normalizeSebiMejora, savePreferences, SEBIMEJORA_OPTIONS } from '../src/preferences.js';
 import {
@@ -6768,6 +6774,270 @@ test('v1.9.3 (Reporte #4 Bridget Jones): persiste rechazos de timeout de metadat
       'El episodio debe persistir el hash tras timeout de metadatos'
     );
     assert.match(epFail.status_message, /hay 5 en otros idiomas en el Explorador de Versiones/i);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.9.4: 7 proveedores sin configuración (Meteor, TorrentsDB, SinSitio .torrent, NekoBT, Torrents-CSV, YTS, EZTV), bencode infoHash y separación audio/subs', async () => {
+  const crypto = await import('node:crypto');
+  const http = await import('node:http');
+
+  // 1. Extractor BEP 3 de infoHash desde un archivo .torrent bencodeado
+  const infoDict = 'd6:lengthi12345e4:name12:test.mkv.bin12:piece lengthi16384e6:pieces20:01234567890123456789e';
+  const expectedHash = crypto.createHash('sha1').update(Buffer.from(infoDict, 'latin1')).digest('hex');
+  const torrentBuf = Buffer.from(`d8:announce23:http://tracker.test/ann4:info${infoDict}e`, 'latin1');
+  assert.equal(extractInfoHashFromTorrentBuffer(torrentBuf), expectedHash);
+  assert.equal(extractInfoHashFromTorrentBuffer(Buffer.from('not-a-torrent')), null);
+
+  // 2. Parser de Meteor: separa audio verificado (🔊🌐) de subtítulos (💬🌐) sin falsos positivos
+  const meteorStreams = parseMeteorStreams([
+    {
+      name: 'Meteor - No results',
+      description: 'No releases found',
+      externalUrl: 'https://meteor.test/no_results.mp4',
+    },
+    {
+      name: '[P2P] Meteor\n1080p',
+      description:
+        '📄 Real.Steel.2011.BluRay.1080p.REMUX-FraMeSToR.mkv\n📺 1080p | remux | h264\n🌐 🇬🇧\n💬 🇬🇧 🇩🇪 🇪🇸 🇲🇽\n💾 26.84 GiB   👥 27 seeders   ⚙️ FraMeSToR',
+      infoHash: 'ada65ffe5f202fd2a025ea4421c5e9a3df99ba35',
+      fileIdx: 1,
+      behaviorHints: { filename: 'Real.Steel.2011.BluRay.1080p.REMUX-FraMeSToR.mkv', videoSize: 28817813527, seeders: 27 },
+    },
+    {
+      name: '[P2P] Meteor\n2160p',
+      description:
+        '📁 Loki_S02E02_Breaking Brad.mkv\n📺 2160p | webdl | hdr10 | h265\n🌐 🇬🇧 🇩🇪 🇪🇸 🇫🇷 🇮🇹 🇯🇵\n💬 🇬🇧 🇪🇸 🇫🇷\n💾 5.83 GiB / 35.60 GiB   👥 49 seeders   ⚙️ AOC',
+      infoHash: 'b4ea69a837527e8c4b218858b44b987bff40c64f',
+      fileIdx: 1,
+      behaviorHints: { filename: 'Loki_S02E02_Breaking Brad.mkv', videoSize: 6259915325, seeders: 49 },
+    },
+    {
+      name: '[P2P] Meteor\n1080p',
+      description:
+        '📄 Bridget Jones Loca por él (2025)- 1920x800 - Español.mkv\n📺 1080p\n🌐 🇪🇸\n💾 1.46 GiB   👥 2 seeders',
+      infoHash: '24c4f7d53d111111111111111111111111111111',
+      behaviorHints: { filename: 'Bridget Jones Loca por él (2025)- 1920x800 - Español.mkv', videoSize: 1567663063, seeders: 2 },
+    },
+    {
+      name: '[P2P] Meteor\n1080p',
+      description:
+        '📄 Bridget Jones - Mad About the Boy (2025) PROPER (1080p BluRay x265 10bit r00t).mkv\n📺 1080p | bluray | h265\n🌐 🇬🇧 🇪🇸\n💬 🇬🇧 🇫🇷 🇪🇸\n💾 7.68 GiB   👥 12 seeders',
+      infoHash: '58bd22f5c5a2404d90ce42f3319f432324136a15',
+      behaviorHints: { seeders: 12 },
+    },
+    {
+      name: '[P2P] Meteor\n1080p',
+      description:
+        '📄 One.Piece.1999.S23E25.1080p.CR.WEB-DL.AAC2.0.H.264-AnoZu.mkv\n📺 1080p | webdl | h264\n🌐 🇯🇵\n💬 🇬🇧\n💾 1.35 GiB   👥 3058 seeders   ⚙️ AnoZu',
+      infoHash: '8cf49ef107cd1d8f1a097092edf7afef9c4d147c',
+      behaviorHints: { seeders: 3058 },
+    },
+  ]);
+  assert.equal(meteorStreams.length, 5, 'Debe omitir placeholders sin infoHash');
+
+  const framestorLang = inspectReleaseLanguages(meteorStreams[0].title);
+  assert.equal(framestorLang.hasExplicitCastellano, false, '💬🌐 con 🇪🇸 NO debe marcar audio Castellano');
+  assert.equal(framestorLang.hasEnglishAudio, true);
+  assert.equal(framestorLang.hasSpanishSub, true);
+  assert.equal(framestorLang.displayTitle, 'Real.Steel.2011.BluRay.1080p.REMUX-FraMeSToR.mkv');
+
+  const loki4kLang = inspectReleaseLanguages(meteorStreams[1].title);
+  assert.equal(loki4kLang.hasExplicitCastellano, true, 'Audio verificado europeo 🇩🇪🇮🇹🇪🇸 en Meteor es Castellano');
+  assert.equal(loki4kLang.hasEuropeanMultiAudio, true);
+  assert.equal(loki4kLang.resolution, '4K');
+
+  const locaPorElLang = inspectReleaseLanguages(meteorStreams[2].title);
+  assert.equal(locaPorElLang.hasExplicitCastellano, true);
+  assert.equal(locaPorElLang.hasMultiAudio, false, 'La preposición "por" en "Loca por él" no debe activar Multi-Audio');
+
+  const r00tProperLang = inspectReleaseLanguages(meteorStreams[3].title);
+  assert.equal(r00tProperLang.hasExplicitLatino, true, 'r00t PROPER sin idiomas Región B es Español Latino');
+  assert.equal(r00tProperLang.hasExplicitCastellano, false);
+
+  const crEngOnlyLang = inspectReleaseLanguages(meteorStreams[4].title);
+  assert.equal(crEngOnlyLang.hasJapaneseAudio, true);
+  assert.equal(crEngOnlyLang.hasSpanishSub, false, 'CR.WEB-DL con subtítulos verificados solo 🇬🇧 no tiene sub español');
+  assert.equal(crEngOnlyLang.hasMultiSub, false);
+
+  // VFQ / MULTi CA (francés canadiense de TorrentsDB/LimeTorrent) no debe colarse como español
+  const caFrench = inspectReleaseLanguages('Hope.2026.MULTi.CA.VFQ.1080p.WEB-DL.x264-GROUP');
+  assert.equal(caFrench.hasExplicitCastellano, false);
+  assert.equal(caFrench.hasMultiSub, false);
+
+  // 3. Parser de SinSitio (búsqueda y ficha .torrent directa, excluyendo música/navbar CAMRip, penalizando AUDIO MIC real)
+  const ssSearchHtml = `
+    <div class="shortstory-in"><h4 class="short-link"><a href="https://www.sinsitio.site/dvdrip-bdrip/38991-hope-2026-castellano-clyon.html">Hope (2026) CASTELLANO [CLYON]</a></h4></div>
+    <div class="shortstory-in"><h4 class="short-link"><a href="https://www.sinsitio.site/musica/39124-va-hope-mp3.html">Hope MP3</a></h4></div>
+    <div class="shortstory-in"><h4 class="short-link"><a href="https://www.sinsitio.site/estrenos/19619-haz-tu-pedido-aqu.html">Haz tu pedido</a></h4></div>
+  `;
+  const ssCards = parseSinSitioSearchHtml(ssSearchHtml);
+  assert.equal(ssCards.length, 1);
+  assert.equal(ssCards[0].category, 'dvdrip-bdrip');
+
+  const ssDetailClean = `
+    <ul class="dropdown-menu"><li><a href="/estrenos/">CAMRip</a></li></ul>
+    <h1>Hope (2026) CASTELLANO [CLYON]</h1>
+    <div class="full-text">Audio: Castellano AC3 5.1</div>
+    <a href="https://www.sinsitio.site/index.php?do=download&amp;id=76149">🎬 Hope 2026 Castellano Clyon Mkv 4.11 GB</a>
+  `;
+  const ssParsedClean = parseSinSitioDetailHtml(ssDetailClean, ssCards[0]);
+  assert.equal(ssParsedClean.length, 1);
+  assert.equal(ssParsedClean[0].sinsitioId, '76149');
+  assert.equal(ssParsedClean[0].title.includes('AUDIO MIC'), false, 'El enlace CAMRip del menú de navegación no debe marcar AUDIO MIC');
+  assert.equal(inspectReleaseLanguages(ssParsedClean[0].title).hasVerifiedCastellano, true);
+
+  const ssDetailMic = `
+    <h1>Hope (2026) Audio MIC Castellano</h1>
+    <div class="full-text">Versión con AUDIO MIC grabado en sala</div>
+    <a href="https://www.sinsitio.site/index.php?do=download&id=74617">🎬 Hope 2026 1080p Audio Mic Castellano 3.12 GB</a>
+  `;
+  const ssParsedMic = parseSinSitioDetailHtml(ssDetailMic, { detailUrl: 'https://www.sinsitio.site/estrenos/38266-hope.html', category: 'estrenos' });
+  const scoredHope = scoreAndFilterCandidates([...ssParsedClean, ...ssParsedMic], {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: ['Hope'],
+    year: 2026,
+  });
+  assert.equal(scoredHope.length, 2);
+  assert.equal(scoredHope[0].sinsitioId, '76149', 'La copia limpia debe superar claramente a la versión AUDIO MIC');
+  assert.ok(scoredHope[1].codecTags.includes('AUDIO MIC'));
+
+  const ssDetailLatino = parseSinSitioDetailHtml(
+    '<h1>Hope (2026) Latino</h1><a href="https://www.sinsitio.site/index.php?do=download&id=75220">🎬 Hope 2026 Latino 2.1 GB</a>',
+    { detailUrl: 'https://www.sinsitio.site/audiolatino/38504-hope.html', category: 'audiolatino' }
+  );
+  assert.equal(inspectReleaseLanguages(ssDetailLatino[0].title).hasExplicitLatino, true);
+  assert.equal(inspectReleaseLanguages(ssDetailLatino[0].title).hasExplicitCastellano, false);
+
+  // 4. Parser de NekoBT: usa audio_lang y sub_lang reales sin falsos positivos de Castellano en "[Sub. Español]"
+  const nekoParsed = parseNekoBtResults([
+    {
+      id: '1',
+      title: '[Kakumei Subs] Sousou no Frieren - S02 [1080p WEB HEVC] [Sub. Español]',
+      infohash: '1111111111111111111111111111111111111111',
+      filesize: 5000000000,
+      seeders: 12,
+      leechers: 2,
+      audio_lang: 'ja',
+      sub_lang: 'es-es',
+      batch: true,
+    },
+    {
+      id: '2',
+      title: '[Ironclad] Frieren - S02 (WEB 1080p AV1) (Multi-Audio, Multi-Subs)',
+      infohash: '2222222222222222222222222222222222222222',
+      filesize: 6774925994,
+      seeders: 43,
+      leechers: 5,
+      audio_lang: 'ja,en,de,it,es-es,es-419',
+      sub_lang: 'en,es-es,es-419,fr-fr',
+      batch: true,
+    },
+  ]);
+  const kakumeiLang = inspectReleaseLanguages(nekoParsed[0].title);
+  assert.equal(kakumeiLang.hasJapaneseAudio, true);
+  assert.equal(kakumeiLang.hasSpanishSub, true);
+  assert.equal(kakumeiLang.hasExplicitCastellano, false, 'NekoBT audio_lang="ja" con [Sub. Español] NO tiene doblaje Castellano');
+  const ironcladLang = inspectReleaseLanguages(nekoParsed[1].title);
+  assert.equal(ironcladLang.hasExplicitCastellano, true);
+  assert.equal(ironcladLang.hasExplicitLatino, true);
+  assert.equal(ironcladLang.hasJapaneseAudio, true);
+
+  // 5. QbitClient.addTorrent soporta subida directa de torrentBuffer vía multipart/form-data
+  let receivedMultipart = '';
+  const mockQbitSrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      receivedMultipart = Buffer.concat(chunks).toString('latin1');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ added_torrent_ids: [expectedHash] }));
+    });
+  });
+  await new Promise((resolve) => mockQbitSrv.listen(0, '127.0.0.1', resolve));
+  try {
+    const qbit = new QbitClient(() => ({ qbitUrl: `http://127.0.0.1:${mockQbitSrv.address().port}` }));
+    const addRes = await qbit.addTorrent({
+      torrentBuffer: torrentBuf,
+      torrentFilename: 'sinsitio-76149.torrent',
+      savePath: '/data/downloads',
+    });
+    assert.equal(addRes.addedHash, expectedHash);
+    assert.ok(receivedMultipart.includes('name="torrents"; filename="sinsitio-76149.torrent"'));
+    assert.ok(receivedMultipart.includes(infoDict));
+  } finally {
+    await new Promise((resolve) => mockQbitSrv.close(resolve));
+  }
+
+  // 6. Integración en SebiEngine: consulta los 7 nuevos proveedores y persiste rechazos sinsitioId
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-v194-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  try {
+    const called = new Set();
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: {},
+      jellyfin: {},
+      qbit: {},
+      indexers: {
+        searchTorrentioByImdb: async () => [],
+        searchPeerflixByImdb: async () => [],
+        searchTorrentsDbByImdb: async () => { called.add('torrentsdb'); return []; },
+        searchMeteorByImdb: async () => { called.add('meteor'); return []; },
+        searchYtsByImdb: async () => { called.add('yts'); return []; },
+        searchEztvByImdb: async () => { called.add('eztv'); return []; },
+        searchNekoBt: async () => { called.add('nekobt'); return []; },
+        searchTorrentsCsv: async () => { called.add('torrents-csv'); return []; },
+        searchSinSitio: async () => { called.add('sinsitio'); return ssParsedClean; },
+        searchExt: async () => [],
+        searchKnaben: async () => [],
+        searchApibay: async () => [],
+        searchNyaa: async () => [],
+        searchNyaaNonEnglish: async () => [],
+        searchSolidTorrents: async () => [],
+        searchProwlarr: async () => [],
+        scrapeUdpSeeders: async () => new Map(),
+      },
+    });
+    const mov = db.upsertCatalogItem({
+      tmdbId: 1058424,
+      mediaType: 'movie',
+      isAnime: false,
+      imdbId: 'tt27369017',
+      title: 'Hope',
+      originalTitle: 'Hope',
+      year: 2026,
+      folderPath: tmpDir,
+      searchTitles: ['Hope'],
+    });
+    const movCands = await engine.searchMovieCandidates(mov);
+    assert.equal(movCands.length, 1);
+    assert.equal(movCands[0].source, 'sinsitio');
+    assert.ok(called.has('torrentsdb') && called.has('meteor') && called.has('yts') && called.has('torrents-csv') && called.has('sinsitio'));
+
+    // Si sinsitio:76149 está rechazado, no vuelve a ofrecerse
+    db.updateMovieDownloadState(mov.id, { rejectedHashesJson: JSON.stringify(['sinsitio:76149']) });
+    const afterRej = await engine.searchMovieCandidates(db.getCatalogItemById(mov.id));
+    assert.equal(afterRej.length, 0, 'Debe respetar rechazos persistidos por sinsitio:<id>');
+
+    const anime = db.upsertCatalogItem({
+      tmdbId: 209867,
+      mediaType: 'tv',
+      isAnime: true,
+      imdbId: 'tt22248376',
+      title: 'Frieren',
+      originalTitle: 'Sousou no Frieren',
+      year: 2023,
+      folderPath: tmpDir,
+      searchTitles: ['Frieren', 'Sousou no Frieren'],
+    });
+    db.upsertEpisode({ itemId: anime.id, seasonNumber: 1, episodeNumber: 1, title: 'Ep 1' });
+    await engine.searchEpisodeCandidates(anime, db.getEpisodeByCoords(anime.id, 1, 1), { allLanguages: true });
+    assert.ok(called.has('nekobt') && called.has('eztv'));
   } finally {
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
