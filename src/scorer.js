@@ -32,6 +32,7 @@ function normalizeText(s = '') {
     .replace(/\[[^\]]*\]/g, ' ') // Ignorar etiquetas entre corchetes como "[Z-A]" al comparar el título de la obra
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '') // Unificar posesivos/contracciones ("Philosopher's" == "Philosophers", "You're" == "Youre")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
@@ -47,7 +48,77 @@ export function cleanSearchQueryTitle(title = '') {
     .trim();
 }
 
-export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 'tv' } = {}) {
+const TV_META_STOPPER_RE =
+  /^(?:__stop__|s\d{1,2}(?:e\d{1,4})?|\d{1,2}x\d{1,4}|e\d{1,4}|ep\d*|episode|episodio|cap\d*|capitulo|temporada|season|series|serie|tv|miniseries|part|parte|vol|box|special|specials|ova|oad|complete|completa|integrale|batch|pack|repack|proper|extended|uncut|remastered|us|uk|es|(?:19|20)\d{2}|\d{3,4}[pi]|4k|uhd|hdr\w*|dv|sdr|hdtv|web|webdl|webrip|bluray|bdrip|brrip|remux|bdremux|dvdrip|microhd|hdrip|amzn|nf|dsnp|atvp|hmax|x26[45]|h26[45]|hevc|av1|avc|aac|ac3|ddp?5|dts|atmos|10bit|multi|dual|castellano|spanish|espanol|latino|english|french|italian|german|japanese|vose|sub|subs|subtitulado|subtitulada)$/;
+
+const TV_SUBTITLE_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'los',
+  'las',
+  'del',
+  'con',
+  'una',
+  'por',
+  'para',
+  'que',
+  'les',
+  'des',
+  'der',
+  'die',
+  'das',
+]);
+
+function hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords) {
+  const primary = String(releaseTitle || '')
+    .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
+    .split('|')[0]
+    .replace(/\[[^\]]*\]|\([^)]*\)|\//g, ' __STOP__ ');
+
+  const tokens = primary
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const targetToks = normTarget.split(' ').filter(Boolean);
+  if (targetToks.length < 2 || tokens.length < targetToks.length) return false;
+
+  let matchEnd = -1;
+  for (let i = 0; i <= tokens.length - targetToks.length; i++) {
+    let ok = true;
+    for (let j = 0; j < targetToks.length; j++) {
+      if (tokens[i + j] !== targetToks[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matchEnd = i + targetToks.length;
+      break;
+    }
+  }
+  if (matchEnd < 0) return false;
+
+  const extraWords = [];
+  for (let i = matchEnd; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (TV_META_STOPPER_RE.test(tok)) break;
+    if (tok.length >= 3 && !/^\d+$/.test(tok) && !TV_SUBTITLE_STOPWORDS.has(tok) && !allowedTitleWords.has(tok)) {
+      extraWords.push(tok);
+    }
+  }
+  return extraWords.length >= 2;
+}
+
+export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 'tv', isAnime = false, seasonTitle = '' } = {}) {
   const normRelease = normalizeText(releaseTitle);
   const releaseTokens = new Set(normRelease.split(' ').filter(Boolean));
 
@@ -61,9 +132,16 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
 
   const allTargetNorms = acceptedTitles.map((t) => normalizeText(cleanSearchQueryTitle(t))).filter(Boolean);
   const allowedSequelTokens = new Set();
+  const allowedTitleWords = new Set();
   for (const tn of allTargetNorms) {
     for (const tok of tn.split(' ')) {
       if (SEQUEL_TOKENS.includes(tok)) allowedSequelTokens.add(tok);
+      if (tok) allowedTitleWords.add(tok);
+    }
+  }
+  if (seasonTitle) {
+    for (const tok of normalizeText(seasonTitle).split(' ')) {
+      if (tok) allowedTitleWords.add(tok);
     }
   }
 
@@ -110,12 +188,24 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
       return true;
     }
 
-    if (` ${normRelease} `.includes(` ${normTarget} `)) return true;
+    if (` ${normRelease} `.includes(` ${normTarget} `)) {
+      // En series comerciales (no-anime), bloquear spin-offs/concursos que añaden un subtítulo distinto antes de SxxExx/Temporada
+      // (ej. "Harry Potter El Torneo de las Casas de Hogwarts", "Harry Potter Wizards of Baking", "The Walking Dead Daryl Dixon")
+      if (mediaType === 'tv' && !isAnime && hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords)) {
+        continue;
+      }
+      return true;
+    }
 
     const significantWords = words.filter((w) => w.length >= 3 || w === 'z' || /^\d+$/.test(w));
     if (significantWords.length >= 2) {
       const allPresent = significantWords.every((w) => releaseTokens.has(w));
-      if (allPresent) return true;
+      if (allPresent) {
+        if (mediaType === 'tv' && !isAnime && hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords)) {
+          continue;
+        }
+        return true;
+      }
     }
   }
   return false;
@@ -360,6 +450,7 @@ export function classifyEpisodeMatch(
     seasonRelEp = null,
     isAnime,
     totalRegularSeasons = 0,
+    seasonTitle = '',
     episodeTitle = '',
     episodeYear = null,
     acceptedTitles = [],
@@ -618,8 +709,8 @@ function qualityPreferenceScore(resolution = 'SD', seeders = 1, prefQuality = '1
 
   const q = String(prefQuality || '1080p').toLowerCase();
   if (q === 'best') {
-    if (resolution === '4K') return seeders <= 1 ? 185 : 330;
-    if (resolution === '1080p') return seeders <= 1 ? 145 : 225;
+    if (resolution === '4K') return seeders <= 1 ? 185 : 390;
+    if (resolution === '1080p') return seeders <= 1 ? 145 : 270;
     if (resolution === '720p') return 85;
     return 25;
   }
@@ -696,6 +787,7 @@ export function scoreAndFilterCandidates(candidates, context) {
     absNumber = null,
     seasonRelEp = null,
     totalRegularSeasons = 0,
+    seasonTitle = '',
     episodeTitle = '',
     episodeYear = null,
     rejectedHashes = [],
@@ -770,7 +862,11 @@ export function scoreAndFilterCandidates(candidates, context) {
       /\b(mejortorrent|wolfmax|dontorrent|cinecalidad|peerflix|pelispanda|torrenflix)/i.test(String(cand.source || '')) &&
       matchesDistinctiveAnchor;
 
-    if (!isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles, { mediaType })) {
+    if (
+      !isTrustedRegionalImdbTracker &&
+      acceptedTitles.length > 0 &&
+      !matchesTitle(title, acceptedTitles, { mediaType, isAnime, seasonTitle })
+    ) {
       stats.titleMismatch++;
       continue;
     }
@@ -978,6 +1074,7 @@ export function scoreAndFilterCandidates(candidates, context) {
         audioTierScore = 650;
         if (profile.audioPrimary === 'es-ES') {
           if (langInfo.hasVerifiedCastellano) audioTierScore += 180;
+          else if (langInfo.hasProbedAudio && !langInfo.hasExplicitLatino) audioTierScore += 120;
           else if (langInfo.hasEuropeanMultiAudio) audioTierScore += 90;
         }
         matchedAudioCode = profile.audioPrimary;

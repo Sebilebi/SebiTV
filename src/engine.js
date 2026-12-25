@@ -46,6 +46,54 @@ function mergeCandidateDuplicate(kept, dup) {
   }
 }
 
+/**
+ * Propaga metadatos MediaInfo verificados (🔊🌐 audio / 💬🌐 subtítulos de Meteor o NekoBT)
+ * a cualquier otro candidato con el mismo `infoHash` ANTES de puntuar y filtrar, evitando que
+ * banderas de subtítulos ruidosas de Torrentio/EXT se cuelen como doblaje cuando otro proveedor
+ * ya verificó las pistas reales del archivo.
+ */
+function propagateProbedMediaInfo(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return candidates;
+  const byHashIdx = new Map();
+  const byHash = new Map();
+
+  for (const c of candidates) {
+    const h = c?.infoHash ? String(c.infoHash).toLowerCase() : null;
+    if (!h || !c?.title) continue;
+    const mAudio = String(c.title).match(/🔊🌐\s*([^|\n]+)/);
+    if (!mAudio) continue;
+    const mSub = String(c.title).match(/💬🌐\s*([^|\n]+)/);
+    const info = {
+      audio: mAudio[1].trim(),
+      subs: mSub ? mSub[1].trim() : '',
+    };
+    if (Number.isInteger(c.hintFileIndex)) {
+      byHashIdx.set(`${h}:${c.hintFileIndex}`, info);
+    }
+    if (!byHash.has(h)) {
+      byHash.set(h, info);
+    } else if (byHash.get(h)?.audio !== info.audio) {
+      byHash.set(h, null); // Conflicto entre distintos archivos del mismo pack: solo usar coincidencia exacta por fileIdx
+    }
+  }
+
+  if (byHash.size === 0 && byHashIdx.size === 0) return candidates;
+
+  return candidates.map((c) => {
+    const h = c?.infoHash ? String(c.infoHash).toLowerCase() : null;
+    if (!h || !c?.title || String(c.title).includes('🔊🌐')) return c;
+    const probed =
+      (Number.isInteger(c.hintFileIndex) ? byHashIdx.get(`${h}:${c.hintFileIndex}`) : null) || byHash.get(h);
+    if (!probed) return c;
+    // No sobrescribir trackers españoles verificados (ej. AVI/MKV Dual con pista Castellano sin etiqueta ISO `und`)
+    if (!probed.audio.includes('🇪🇸') && inspectReleaseLanguages(c.title).hasVerifiedCastellano) {
+      return c;
+    }
+    const suffix = ` | 🔊🌐 ${probed.audio}${probed.subs ? ` | 💬🌐 ${probed.subs}` : ''}`;
+    return { ...c, title: `${c.title}${suffix}` };
+  });
+}
+
 function pad2(n) {
   return String(n).padStart(2, '0');
 }
@@ -143,7 +191,16 @@ export class SebiEngine {
     this.queueDrainRunning = false;
     this.qbitNoSeedConfigured = false;
     this.lastCompletedCleanupMs = 0;
-    this.hashToExtId = new Map(); // infoHash -> extId
+    this.hashToExtId = new Map(); // infoHash -> extId/sinsitioId
+    this.hashToOriginalHash = new Map(); // active qBit hash (v2 truncado) -> original infoHash v1 de indexadores
+  }
+
+  #rememberAliasHash(activeHash, originalHash) {
+    const active = activeHash ? String(activeHash).toLowerCase() : null;
+    const orig = originalHash ? String(originalHash).toLowerCase() : null;
+    if (active && orig && active !== orig) {
+      this.hashToOriginalHash.set(active, orig);
+    }
   }
 
   #rememberExtCandidateHash(hash, cand) {
@@ -160,11 +217,13 @@ export class SebiEngine {
     const h = hash ? String(hash).toLowerCase() : null;
     if (h) {
       rejectedSet.add(h);
+      const origHash = this.hashToOriginalHash.get(h);
+      if (origHash) rejectedSet.add(origHash);
       const provKey = cand?.extId
         ? `ext:${String(cand.extId).toLowerCase()}`
         : cand?.sinsitioId
           ? `sinsitio:${String(cand.sinsitioId).toLowerCase()}`
-          : this.hashToExtId.get(h);
+          : this.hashToExtId.get(h) || (origHash ? this.hashToExtId.get(origHash) : null);
       if (provKey) rejectedSet.add(provKey);
     } else if (cand?.extId) {
       rejectedSet.add(`ext:${String(cand.extId).toLowerCase()}`);
@@ -176,8 +235,12 @@ export class SebiEngine {
   #extraRejectedForHash(hash) {
     const h = hash ? String(hash).toLowerCase() : null;
     if (!h) return [];
-    const provKey = this.hashToExtId.get(h);
-    return provKey ? [h, provKey] : [h];
+    const out = [h];
+    const origHash = this.hashToOriginalHash.get(h);
+    if (origHash && origHash !== h) out.push(origHash);
+    const provKey = this.hashToExtId.get(h) || (origHash ? this.hashToExtId.get(origHash) : null);
+    if (provKey) out.push(provKey);
+    return out;
   }
 
   start() {
@@ -351,7 +414,8 @@ export class SebiEngine {
 
     for (const tor of torrents) {
       const hash = String(tor.hash || '').toLowerCase();
-      if (!hash || activeHashes.has(hash)) continue;
+      const v1Hash = String(tor.infohash_v1 || '').toLowerCase();
+      if (!hash || activeHashes.has(hash) || (v1Hash && activeHashes.has(v1Hash))) continue;
       if (String(tor.category || '').toLowerCase() !== 'sebitv') continue;
       const isFinished =
         COMPLETED_STATES.has(tor.state) || (Number(tor.progress || 0) >= 1 && !ACTIVE_DL_STATES.has(tor.state));
@@ -999,11 +1063,15 @@ export class SebiEngine {
       const hashes = probePool.map((c) => c.infoHash).filter(Boolean);
       const liveMap = await this.indexers.scrapeUdpSeeders(hashes, isLupa ? 1800 : 2200).catch(() => new Map());
       if (liveMap.size > 0) {
+        const prefQ = String(
+          (scoreCtx?.isAnime ? scoreCtx?.preferences?.anime?.videoQuality : scoreCtx?.preferences?.regular?.videoQuality) || '1080p'
+        ).toLowerCase();
         for (const c of probePool) {
           const live = c.infoHash ? liveMap.get(c.infoHash.toLowerCase()) : null;
           if (live && live.seeders > 0) {
             hasAnyLive = true;
-            c.seeders = Math.max(c.seeders || 0, live.seeders);
+            const prevSeeders = c.seeders || 0;
+            c.seeders = Math.max(prevSeeders, live.seeders);
             if (!c.liveVerifiedSeeds) {
               c.liveVerifiedSeeds = live.seeders;
               // Graduar el impulso según semillas vivas reales: un enjambre sano (>=4) debe
@@ -1019,7 +1087,24 @@ export class SebiEngine {
                   : live.seeders <= 3
                     ? 220
                     : 260 + Math.min(180, Math.round(Math.log2(live.seeders) * 32));
-              c.score = (c.score || 0) + boost;
+              // Compensar el log de semillas y la penalización de `seeders <= 1` cuando el tracker tenía un conteo desactualizado (ej. 1 -> 28 semillas reales)
+              const logDelta =
+                c.seeders > prevSeeders
+                  ? Math.round((Math.log2(c.seeders + 1) - Math.log2(Math.max(prevSeeders, 1) + 1)) * 36)
+                  : 0;
+              const staleSingleSeedRecovery =
+                !isLupa && prevSeeders <= 1 && c.seeders > 1
+                  ? c.resolution === '1080p'
+                    ? prefQ === 'best'
+                      ? 125
+                      : prefQ === '1080p'
+                        ? 85
+                        : 0
+                    : c.resolution === '4K' && prefQ === 'best'
+                      ? 205
+                      : 0
+                  : 0;
+              c.score = (c.score || 0) + boost + logDelta + staleSingleSeedRecovery;
             }
           }
         }
@@ -1079,9 +1164,9 @@ export class SebiEngine {
     const s2 = pad2(ep.season_number);
     const e2 = pad2(ep.episode_number);
     const seasonRelEp = this.#computeSeasonRelEp(item.id, ep);
-    const totalRegularSeasons = this.db
-      .getSeasonsByItem(item.id)
-      .filter((s) => s.season_number > 0).length;
+    const allSeasons = this.db.getSeasonsByItem(item.id);
+    const totalRegularSeasons = allSeasons.filter((s) => s.season_number > 0).length;
+    const seasonTitle = allSeasons.find((s) => s.season_number === ep.season_number)?.title || '';
 
     const tasks = [];
     const imdbTaggedResults = [];
@@ -1352,7 +1437,10 @@ export class SebiEngine {
     }
 
     const batches = await Promise.all(tasks);
-    const allNormal = batches.flat();
+    const allNormalRaw = batches.flat();
+    const enrichedPool = propagateProbedMediaInfo([...allNormalRaw, ...imdbTaggedResults]);
+    const allNormal = enrichedPool.slice(0, allNormalRaw.length);
+    const enrichedImdbResults = enrichedPool.slice(allNormalRaw.length);
 
     const rejectedHashes = allLanguages
       ? []
@@ -1383,6 +1471,7 @@ export class SebiEngine {
       absNumber: ep.abs_number,
       seasonRelEp,
       totalRegularSeasons,
+      seasonTitle,
       episodeTitle: ep.title,
       episodeYear,
       rejectedHashes,
@@ -1393,7 +1482,7 @@ export class SebiEngine {
       statsOut: statsNormal,
     });
 
-    const scoredImdb = scoreAndFilterCandidates(imdbTaggedResults, {
+    const scoredImdb = scoreAndFilterCandidates(enrichedImdbResults, {
       isAnime: Boolean(item.is_anime),
       mediaType: 'tv',
       acceptedTitles: titles,
@@ -1402,6 +1491,7 @@ export class SebiEngine {
       absNumber: ep.abs_number,
       seasonRelEp,
       totalRegularSeasons,
+      seasonTitle,
       episodeTitle: ep.title,
       episodeYear,
       rejectedHashes,
@@ -1431,7 +1521,7 @@ export class SebiEngine {
 
     if (!allLanguages) {
       merged = await this.#enrichLiveUdpSeeders(merged, {
-        zeroSeedImdbPool: imdbTaggedResults,
+        zeroSeedImdbPool: enrichedImdbResults,
         scoreCtx: {
           isAnime: Boolean(item.is_anime),
           mediaType: 'tv',
@@ -1441,6 +1531,7 @@ export class SebiEngine {
           absNumber: ep.abs_number,
           seasonRelEp,
           totalRegularSeasons,
+          seasonTitle,
           episodeTitle: ep.title,
           episodeYear,
           rejectedHashes,
@@ -1659,7 +1750,10 @@ export class SebiEngine {
     }
 
     const batches = await Promise.all(tasks);
-    const allNormal = batches.flat();
+    const allNormalRaw = batches.flat();
+    const enrichedPool = propagateProbedMediaInfo([...allNormalRaw, ...imdbTagged]);
+    const allNormal = enrichedPool.slice(0, allNormalRaw.length);
+    const enrichedImdb = enrichedPool.slice(allNormalRaw.length);
     const rejectedHashes = allLanguages
       ? []
       : [
@@ -1691,7 +1785,7 @@ export class SebiEngine {
       statsOut: statsMovie,
     });
 
-    const scoredImdb = scoreAndFilterCandidates(imdbTagged, {
+    const scoredImdb = scoreAndFilterCandidates(enrichedImdb, {
       isAnime: Boolean(item.is_anime),
       mediaType: 'movie',
       acceptedTitles: titles,
@@ -1722,7 +1816,7 @@ export class SebiEngine {
 
     if (!allLanguages) {
       merged = await this.#enrichLiveUdpSeeders(merged, {
-        zeroSeedImdbPool: imdbTagged,
+        zeroSeedImdbPool: enrichedImdb,
         scoreCtx: {
           isAnime: Boolean(item.is_anime),
           mediaType: 'movie',
@@ -2036,13 +2130,23 @@ export class SebiEngine {
           savePath: '/data/downloads',
         });
 
-        const hash = addRes?.addedHash || resolved.infoHash;
+        const originalHash = resolved.infoHash ? resolved.infoHash.toLowerCase() : null;
+        let hash = addRes?.addedHash || resolved.infoHash;
         if (!hash) throw new Error('No se pudo determinar el infoHash del torrent añadido.');
-        if (addRes?.addedHash && resolved.infoHash && addRes.addedHash !== resolved.infoHash.toLowerCase()) {
+        if (addRes?.addedHash && originalHash && addRes.addedHash !== originalHash) {
           this.#rememberExtCandidateHash(addRes.addedHash, cand);
+          this.#rememberAliasHash(addRes.addedHash, originalHash);
         }
 
         const files = await this.qbit.waitForFilesMetadata(hash, 20000);
+        if (typeof this.qbit?.getCanonicalHash === 'function') {
+          const canonical = this.qbit.getCanonicalHash(hash);
+          if (canonical && canonical !== String(hash).toLowerCase()) {
+            this.#rememberAliasHash(canonical, originalHash || hash);
+            this.#rememberExtCandidateHash(canonical, cand);
+            hash = canonical;
+          }
+        }
         const afterMetaEp = this.db.getEpisodeById(ep.id);
         if (!afterMetaEp || afterMetaEp.status === 'missing' || afterMetaEp.status === 'paused') {
           if (this.db.countOtherActiveDownloadsUsingHash(hash, ep.id) === 0) {
@@ -2476,11 +2580,21 @@ export class SebiEngine {
           savePath: '/data/downloads',
         });
 
-        const hash = addRes?.addedHash || resolved.infoHash;
-        if (addRes?.addedHash && resolved.infoHash && addRes.addedHash !== resolved.infoHash.toLowerCase()) {
+        const originalHash = resolved.infoHash ? resolved.infoHash.toLowerCase() : null;
+        let hash = addRes?.addedHash || resolved.infoHash;
+        if (addRes?.addedHash && originalHash && addRes.addedHash !== originalHash) {
           this.#rememberExtCandidateHash(addRes.addedHash, cand);
+          this.#rememberAliasHash(addRes.addedHash, originalHash);
         }
         const files = await this.qbit.waitForFilesMetadata(hash, 22000);
+        if (typeof this.qbit?.getCanonicalHash === 'function') {
+          const canonical = this.qbit.getCanonicalHash(hash);
+          if (canonical && canonical !== String(hash || '').toLowerCase()) {
+            this.#rememberAliasHash(canonical, originalHash || hash);
+            this.#rememberExtCandidateHash(canonical, cand);
+            hash = canonical;
+          }
+        }
         const afterMetaMov = this.db.getCatalogItemById(item.id);
         if (!afterMetaMov || afterMetaMov.status === 'virtual' || afterMetaMov.status === 'paused') {
           await this.qbit.deleteTorrent(hash, true).catch(() => {});
@@ -2687,13 +2801,26 @@ export class SebiEngine {
     } catch {
       return;
     }
-    const torrentMap = new Map(torrents.map((t) => [t.hash.toLowerCase(), t]));
+    const torrentMap = new Map();
+    for (const t of torrents) {
+      if (t.hash) torrentMap.set(t.hash.toLowerCase(), t);
+      if (t.infohash_v1) {
+        const v1 = t.infohash_v1.toLowerCase();
+        if (!torrentMap.has(v1)) torrentMap.set(v1, t);
+      }
+    }
 
     // 1. Actualizar episodios en descarga
     for (const entry of activeEps) {
       const ep = this.db.getEpisodeById(entry.id);
       if (!ep || ep.status !== entry.status || ep.torrent_hash !== entry.torrent_hash) continue;
       const tor = torrentMap.get(ep.torrent_hash?.toLowerCase());
+      if (tor && ep.torrent_hash && tor.hash.toLowerCase() !== ep.torrent_hash.toLowerCase()) {
+        const newHash = tor.hash.toLowerCase();
+        this.#rememberAliasHash(newHash, ep.torrent_hash);
+        this.db.updateEpisodeState(ep.id, { torrentHash: newHash });
+        ep.torrent_hash = newHash;
+      }
       if (!tor && ep.status === 'processing') {
         this.db.updateEpisodeState(ep.id, {
           status: 'queued', statusMessage: 'En cola', progress: 0, downloadSpeed: 0,
@@ -2827,6 +2954,12 @@ export class SebiEngine {
       const movie = this.db.getCatalogItemById(entry.id);
       if (!movie || movie.status !== entry.status || movie.torrent_hash !== entry.torrent_hash) continue;
       const tor = torrentMap.get(movie.torrent_hash?.toLowerCase());
+      if (tor && movie.torrent_hash && tor.hash.toLowerCase() !== movie.torrent_hash.toLowerCase()) {
+        const newHash = tor.hash.toLowerCase();
+        this.#rememberAliasHash(newHash, movie.torrent_hash);
+        this.db.updateMovieDownloadState(movie.id, { torrentHash: newHash });
+        movie.torrent_hash = newHash;
+      }
       if (!tor && movie.status === 'processing') {
         this.db.updateMovieDownloadState(movie.id, {
           status: 'error', statusMessage: 'El archivo pendiente de verificar ya no está en qBittorrent. Vuelve a descargarlo.',

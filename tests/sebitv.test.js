@@ -7043,3 +7043,371 @@ test('v1.9.4: 7 proveedores sin configuración (Meteor, TorrentsDB, SinSitio .to
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.9.5 (Reporte #5 Harry Potter T01E01): mutación de hash híbrido v1->v2 en qBittorrent v5, propagación de MediaInfo entre proveedores, filtro Dual PT-BR y bloqueo de spin-offs de TV', async () => {
+  const http = await import('node:http');
+
+  // 1. Defensa en profundidad en inspectReleaseLanguages (sin Meteor):
+  //    Torrentio "DUAL 5.1 | Dual Audio / 🇬🇧 / 🇵🇹 / 🇪🇸" (PT-BR + EN con subtítulos ES) NO debe marcarse como audio Castellano
+  const brDual = inspectReleaseLanguages(
+    'Torrentio 4k DV | HDR10+ — Harry Potter S01E01-02 WEB-DL 2160p x265 DV HDR10+ DUAL 5.1 | Harry Potter S01E01 WEB-DL 2160p x265 DV HDR10+ DUAL 5.1.mkv | 👤 22 💾 6.98 GB ⚙️ EXT | Dual Audio / 🇬🇧 / 🇵🇹 / 🇪🇸'
+  );
+  assert.equal(brDual.hasExplicitCastellano, false, 'Dual Audio 🇬🇧/🇵🇹/🇪🇸 sin ESP/SPA en nombre no es Castellano');
+  assert.equal(brDual.hasEnglishAudio, true);
+  assert.equal(brDual.hasSpanishSub, true);
+
+  // Pero Dual real EN+ES (2 banderas), DUAL.ESP.ENG y Multi-Audio europeo siguen siendo Castellano
+  const realDual = inspectReleaseLanguages('Torrentio 1080p — Avatar (2009) 1080p BluRay DUAL | 👤 15 💾 4.2 GB ⚙️ 1337x | Dual Audio / 🇬🇧 / 🇪🇸');
+  assert.equal(realDual.hasExplicitCastellano, true);
+  const albonDual = inspectReleaseLanguages(
+    'Meteor — Harry.Potter.and.the.Philosophers.Stone.S01E01.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv | 📺 1080p webdl h264 | 🔊🌐 🇬🇧 🇪🇸'
+  );
+  assert.equal(albonDual.hasExplicitCastellano, true);
+  assert.equal(albonDual.hasProbedAudio, true);
+
+  // Si se propaga MediaInfo verificado (🔊🌐 🇧🇷 🇬🇧) sobre una cadena Torrentio con 🇪🇸, manda 🔊🌐
+  const propagatedBr = inspectReleaseLanguages(
+    'Torrentio 4k DV | HDR10+ — Harry Potter S01E01 WEB-DL DUAL 5.1 | Dual Audio / 🇬🇧 / 🇵🇹 / 🇪🇸 | 🔊🌐 🇧🇷 🇬🇧 | 💬🌐 🇧🇷 🇬🇧 🇪🇸'
+  );
+  assert.equal(propagatedBr.hasProbedAudio, true);
+  assert.equal(propagatedBr.hasExplicitCastellano, false);
+  assert.equal(propagatedBr.hasSpanishSub, true);
+
+  // 2. matchesTitle: normaliza apóstrofos ("Philosopher's" == "Philosophers") y bloquea spin-offs/concursos en series TV
+  const hpTitles = ['Harry Potter', 'Harry Potter y la Piedra Filosofal', "Harry Potter and the Philosopher's Stone"];
+  assert.equal(
+    matchesTitle('Harry.Potter.and.the.Philosophers.Stone.S01E01.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv', hpTitles, {
+      mediaType: 'tv',
+      isAnime: false,
+    }),
+    true
+  );
+  assert.equal(
+    matchesTitle('Peerflix 720p — Harry Potter [HDTV 720p][Cap.101]', hpTitles, { mediaType: 'tv', isAnime: false }),
+    true
+  );
+  assert.equal(
+    matchesTitle('Harry Potter (2026) WEB-DL 2160p S01E01-E02', hpTitles, { mediaType: 'tv', isAnime: false }),
+    true
+  );
+  assert.equal(
+    matchesTitle('Harry Potter / Season: 1 / Episodes: 1-2 of 8', hpTitles, { mediaType: 'tv', isAnime: false }),
+    true
+  );
+  assert.equal(
+    matchesTitle(
+      'Harry Potter El Torneo de las Casas de Hogwarts - Temporada 1 [HDTV 720p][S01E01][[Cap.101]][AC3 5.1 Castellano]',
+      hpTitles,
+      { mediaType: 'tv', isAnime: false }
+    ),
+    false,
+    'El concurso "El Torneo de las Casas de Hogwarts" no debe coincidir con la serie Harry Potter'
+  );
+  assert.equal(
+    matchesTitle('Harry Potter Wizards of Baking S01E01 1080p HEVC x265-MeGusta', hpTitles, {
+      mediaType: 'tv',
+      isAnime: false,
+    }),
+    false,
+    'El programa "Wizards of Baking" no debe coincidir con la serie Harry Potter'
+  );
+  assert.equal(
+    matchesTitle('The Walking Dead Daryl Dixon S01E01 1080p WEB-DL', ['The Walking Dead'], {
+      mediaType: 'tv',
+      isAnime: false,
+    }),
+    false
+  );
+  assert.equal(
+    matchesTitle('True Detective Night Country S04E01 1080p WEB-DL', ['True Detective'], {
+      mediaType: 'tv',
+      isAnime: false,
+      seasonTitle: 'Night Country',
+    }),
+    true,
+    'Una temporada con subtítulo oficial en TMDB (seasonTitle) debe seguir aceptándose'
+  );
+
+  // 3. QbitClient + SebiEngine: mutación de hash híbrido BitTorrent v1 -> v2 tras llegar metadatos en qBittorrent v5
+  const hV1 = '4e604c2f40d97b9941ef2ef893f1f36a86b0fa82';
+  const hV2 = '1bd0c8b14e694e5072ee0671a1d29354b3049f7e';
+  const hV2Full = '1bd0c8b14e694e5072ee0671a1d29354b3049f7eb28f82d3f9967c7ab439fc9f';
+  const hBr = 'dd69e0363ad221ed3ef72c7be79919aef489a352';
+  const hWolf = '6b58525e622b6578cbac268cafffee048707cf6a';
+
+  let metadataReady = false;
+  let filesCallsForV1 = 0;
+  let prioHashUsed = null;
+  let deletedHashesParam = null;
+  const torrentsState = new Map();
+
+  const mockQbitSrv = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const params = new URLSearchParams(bodyStr);
+
+      if (u.pathname === '/api/v2/torrents/add') {
+        // Al añadir magnet btih:<hV1>, qBittorrent v5 empieza con hash=hV1 y al llegar metadatos muta hash -> hV2
+        torrentsState.set(hV1, {
+          hash: hV1,
+          infohash_v1: hV1,
+          infohash_v2: '',
+          name: hV1,
+          state: 'metaDL',
+          progress: 0,
+          dlspeed: 0,
+          category: 'sebitv',
+        });
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('Ok.');
+        return;
+      }
+
+      if (u.pathname === '/api/v2/torrents/files') {
+        const reqHash = (u.searchParams.get('hash') || '').toLowerCase();
+        if (reqHash === hV1) {
+          filesCallsForV1++;
+          if (!metadataReady) {
+            // Simular que tras la 1ª comprobación llegan metadatos y qBittorrent v5 re-indexa el torrent bajo hV2
+            metadataReady = true;
+            torrentsState.delete(hV1);
+            torrentsState.set(hV2, {
+              hash: hV2,
+              infohash_v1: hV1,
+              infohash_v2: hV2Full,
+              name: 'Harry.Potter.and.the.Philosophers.Stone.S01E01.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv',
+              state: 'downloading',
+              progress: 0.25,
+              dlspeed: 2_600_000,
+              category: 'sebitv',
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify([]));
+            return;
+          }
+          // Una vez mutado a v2, qBittorrent devuelve HTTP 404 para el hash v1 antiguo
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+        if (reqHash === hV2 && torrentsState.has(hV2)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify([
+              {
+                index: 0,
+                name: 'Harry.Potter.and.the.Philosophers.Stone.S01E01.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv',
+                size: 4_455_399_309,
+                progress: 0.25,
+              },
+            ])
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+
+      if (u.pathname === '/api/v2/torrents/info') {
+        const hashesParam = u.searchParams.get('hashes');
+        const all = [...torrentsState.values()];
+        const out = hashesParam
+          ? all.filter((t) => hashesParam.toLowerCase().split('|').includes(t.hash.toLowerCase()))
+          : all;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+        return;
+      }
+
+      if (u.pathname === '/api/v2/torrents/filePrio') {
+        prioHashUsed = params.get('hash');
+        if (!torrentsState.has(prioHashUsed)) {
+          res.writeHead(404);
+          res.end('Not Found');
+          return;
+        }
+        res.writeHead(200);
+        res.end('Ok.');
+        return;
+      }
+
+      if (u.pathname === '/api/v2/torrents/delete') {
+        deletedHashesParam = params.get('hashes');
+        for (const h of String(deletedHashesParam || '').split('|')) {
+          torrentsState.delete(h.toLowerCase());
+        }
+        res.writeHead(200);
+        res.end('Ok.');
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({}));
+    });
+  });
+
+  await new Promise((resolve) => mockQbitSrv.listen(0, '127.0.0.1', resolve));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-report5-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.db'));
+  try {
+    const qbit = new QbitClient(() => ({ qbitUrl: `http://127.0.0.1:${mockQbitSrv.address().port}` }));
+    const uid = '86bcf66fbd704701b49ba8457d5287b7';
+    savePreferences(db, { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', subPrimary: 'off', videoQuality: 'best' } }, uid);
+
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: {},
+      jellyfin: { refreshLibraries: async () => {} },
+      qbit,
+      indexers: {
+        searchTorrentioByImdb: async () => [
+          {
+            source: 'imdb:EXT',
+            title:
+              'Torrentio 4k DV | HDR10+ — Harry Potter S01E01-02 WEB-DL 2160p x265 DV HDR10+ DUAL 5.1 | Harry Potter S01E01 WEB-DL 2160p x265 DV HDR10+ DUAL 5.1.mkv | 👤 22 💾 6.98 GB ⚙️ EXT | Dual Audio / 🇬🇧 / 🇵🇹 / 🇪🇸',
+            infoHash: hBr,
+            hintFileIndex: 3,
+            magnet: `magnet:?xt=urn:btih:${hBr}`,
+            seeders: 22,
+            sizeBytes: 6_980_000_000,
+            matchedExactImdbEpisode: true,
+          },
+        ],
+        searchMeteorByImdb: async () => [
+          {
+            source: 'meteor:p2p',
+            title:
+              'Meteor — Harry Potter S01E01 WEB-DL 2160p x265 DV HDR10+ DUAL 5.1.mkv | 📺 2160p webdl hdr10 dovi h265 | 🔊🌐 🇧🇷 🇬🇧 | 💬🌐 🇧🇷 🇬🇧 🇲🇽 🇪🇸',
+            infoHash: hBr,
+            hintFileIndex: 3,
+            magnet: `magnet:?xt=urn:btih:${hBr}`,
+            seeders: 22,
+            sizeBytes: 6_980_000_000,
+            matchedExactImdbEpisode: true,
+          },
+          {
+            source: 'meteor:ALBON',
+            title:
+              'Meteor — Harry.Potter.and.the.Philosophers.Stone.S01E01.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv | 📺 1080p webdl h264 | 🔊🌐 🇬🇧 🇪🇸',
+            infoHash: hV1,
+            hintFileIndex: 0,
+            magnet: `magnet:?xt=urn:btih:${hV1}`,
+            seeders: 1, // Conteo desactualizado en Meteor; UDP confirmará 28 semillas reales
+            sizeBytes: 4_455_399_309,
+            matchedExactImdbEpisode: true,
+          },
+        ],
+        searchPeerflixByImdb: async () => [
+          {
+            source: 'peerflix:Wolfmax4k',
+            title: 'Peerflix 720p — Harry Potter [HDTV 720p][Cap.101] | Harry Potter [HDTV 720p][Cap.101].mkv | 🇪🇸 | 👤 103 💾 1.74 GB 🌐 Wolfmax4k',
+            infoHash: hWolf,
+            hintFileIndex: 0,
+            magnet: `magnet:?xt=urn:btih:${hWolf}`,
+            seeders: 103,
+            sizeBytes: 1_740_000_000,
+            matchedExactImdbEpisode: true,
+          },
+        ],
+        searchTorrentsDbByImdb: async () => [],
+        searchEztvByImdb: async () => [],
+        searchExt: async () => [
+          {
+            source: 'ext.to',
+            extId: '18349357',
+            title: 'Harry Potter El Torneo de las Casas de Hogwarts - Temporada 1 [HDTV 720p][S01E01][[Cap.101]][AC3 5.1 Castellano]',
+            seeders: 1,
+            sizeBytes: 1_290_000_000,
+            infoHash: null,
+            magnet: null,
+          },
+        ],
+        searchKnaben: async () => [
+          {
+            source: 'knaben:thepiratebay',
+            title: 'Harry Potter Wizards of Baking S01E01 1080p HEVC x265-MeGusta',
+            seeders: 42,
+            sizeBytes: 1_100_000_000,
+            infoHash: '555bf71d430d0a19b3987d2d43abe04b9488e5c6',
+            magnet: 'magnet:?xt=urn:btih:555bf71d430d0a19b3987d2d43abe04b9488e5c6',
+          },
+        ],
+        searchApibay: async () => [],
+        searchSolidTorrents: async () => [],
+        searchTorrentsCsv: async () => [],
+        searchSinSitio: async () => [],
+        searchProwlarr: async () => [],
+        scrapeUdpSeeders: async (hashes) => {
+          const m = new Map();
+          if (hashes.includes(hV1)) m.set(hV1, { seeders: 28, leechers: 40 });
+          if (hashes.includes(hWolf)) m.set(hWolf, { seeders: 153, leechers: 20 });
+          if (hashes.includes(hBr)) m.set(hBr, { seeders: 262, leechers: 10 });
+          return m;
+        },
+        resolvePlayablePayload: async (cand) => ({
+          magnet: cand.magnet,
+          torrentUrl: cand.torrentUrl || null,
+          infoHash: cand.infoHash,
+        }),
+      },
+    });
+
+    const show = db.upsertCatalogItem({
+      tmdbId: 224377,
+      mediaType: 'tv',
+      isAnime: false,
+      imdbId: 'tt13918446',
+      title: 'Harry Potter',
+      originalTitle: 'Harry Potter',
+      year: 2026,
+      folderPath: tmpDir,
+      searchTitles: hpTitles,
+    });
+    db.upsertSeason({ itemId: show.id, seasonNumber: 1, title: 'Harry Potter y la Piedra Filosofal', episodeCount: 8 });
+    db.upsertEpisode({ itemId: show.id, seasonNumber: 1, episodeNumber: 1, absNumber: 1, title: 'Episodio 1', airDate: '2026-12-25' });
+    const ep1 = db.getEpisodeByCoords(show.id, 1, 1);
+
+    // 3a. Búsqueda automática para Sergio (es-ES · best):
+    //     Descarta Torrentio PT-BR (dd69e0...) y "Torneo de las Casas", y posiciona ALBON 1080p (#1) por delante de Wolfmax4k 720p (#2)
+    const ranked = await engine.searchEpisodeCandidates(show, ep1, { userId: uid });
+    assert.equal(ranked.length, 2, 'Solo deben pasar ALBON 1080p y Wolfmax4k 720p');
+    assert.equal(ranked[0].infoHash, hV1, 'ALBON 1080p WEB-DL (28 semillas vivas) debe ganar a Wolfmax4k 720p en perfil best');
+    assert.equal(ranked[1].infoHash, hWolf);
+
+    // 3b. En la Lupa (allLanguages=true), dd69e0... hereda MediaInfo de Meteor y NO miente diciendo Castellano, y los spin-offs se excluyen
+    const lupa = await engine.searchEpisodeCandidates(show, ep1, { allLanguages: true, userId: uid });
+    assert.equal(lupa.some((c) => /Torneo|Wizards of Baking/i.test(c.title)), false, 'La Lupa tampoco debe mezclar concursos/spin-offs');
+    const brInLupa = lupa.find((c) => c.infoHash === hBr);
+    assert.ok(brInLupa, 'dd69e0... debe seguir apareciendo en la Lupa bajo sus idiomas reales');
+    assert.equal(brInLupa.languageBadges.includes('🇪🇸 Castellano'), false, 'dd69e0... no debe llevar insignia Castellano en la Lupa');
+    assert.ok(brInLupa.languageBadges.includes('🇧🇷 Portugués'));
+
+    // 3c. Descarga real sobre ALBON híbrido v1->v2: qBittorrent v5 muta hV1 -> hV2 tras llegar metadatos;
+    //     SebiTV debe detectarlo sin timeout, guardar hV2 en SQLite, aplicar prioridades sobre hV2 y seguir progreso en syncActiveDownloads
+    const started = await engine.requestEpisodeDownload(ep1.id, { userId: uid });
+    assert.equal(started.status, 'downloading', 'El magnet híbrido v1->v2 NO debe agotar timeout de metadatos');
+    assert.equal(started.torrent_hash, hV2, 'Debe persistir el hash v2 canónico de qBittorrent v5');
+    assert.equal(prioHashUsed, hV2, 'selectOnlyNeededFiles debe usar el hash v2');
+    assert.ok(filesCallsForV1 >= 2, 'Debe haber recibido 404 en hV1 y resuelto el alias hacia hV2');
+
+    await engine.syncActiveDownloads();
+    const synced = db.getEpisodeById(ep1.id);
+    assert.equal(synced.progress, 25);
+    assert.equal(synced.download_speed, 2_600_000);
+
+    // 3d. Borrar usando el hash v1 antiguo debe resolver y eliminar también el hash v2 activo en qBittorrent sin dejar huérfanos
+    const qbitFresh = new QbitClient(() => ({ qbitUrl: `http://127.0.0.1:${mockQbitSrv.address().port}` }));
+    await qbitFresh.deleteTorrent(hV1, true);
+    assert.equal(torrentsState.size, 0, 'deleteTorrent(hV1) debe borrar el torrent mutado bajo hV2 sin dejar huérfanos');
+    assert.ok(String(deletedHashesParam || '').includes(hV2));
+  } finally {
+    await new Promise((resolve) => mockQbitSrv.close(resolve));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

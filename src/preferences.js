@@ -230,16 +230,17 @@ export function inspectReleaseLanguages(rawTitle = '') {
   const probedSubText = probedSubMatch ? probedSubMatch[1] : '';
   const tAudio = hasProbedSubs ? t.replace(/\s*\|\s*💬🌐[^|\n]+|💬🌐[^|\n]+/g, '') : t;
 
-  const flagCount = (tAudio.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length;
-  const hasEsFlag = tAudio.includes('🇪🇸');
-  const hasMxFlag = tAudio.includes('🇲🇽');
-  const hasJpFlag = tAudio.includes('🇯🇵');
-  const hasGbFlag = tAudio.includes('🇬🇧') || tAudio.includes('🇺🇸');
-  const hasFrFlag = tAudio.includes('🇫🇷');
-  const hasItFlag = tAudio.includes('🇮🇹');
-  const hasDeFlag = tAudio.includes('🇩🇪');
-  const hasPtFlag = tAudio.includes('🇵🇹') || tAudio.includes('🇧🇷');
-  const hasRuFlag = tAudio.includes('🇷🇺');
+  const flagSource = hasProbedAudio ? probedAudioText : tAudio;
+  const flagCount = (flagSource.match(/[\u{1F1E6}-\u{1F1FF}]{2}/gu) || []).length;
+  const hasEsFlag = flagSource.includes('🇪🇸');
+  const hasMxFlag = flagSource.includes('🇲🇽');
+  const hasJpFlag = flagSource.includes('🇯🇵');
+  const hasGbFlag = flagSource.includes('🇬🇧') || flagSource.includes('🇺🇸');
+  const hasFrFlag = flagSource.includes('🇫🇷');
+  const hasItFlag = flagSource.includes('🇮🇹');
+  const hasDeFlag = flagSource.includes('🇩🇪');
+  const hasPtFlag = flagSource.includes('🇵🇹') || flagSource.includes('🇧🇷');
+  const hasRuFlag = flagSource.includes('🇷🇺');
 
   const strippedTitle = tAudio.replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '');
   const filenamePart = strippedTitle.split('|')[0] || strippedTitle;
@@ -255,10 +256,10 @@ export function inspectReleaseLanguages(rawTitle = '') {
     hasItFlag ||
     hasDeFlag ||
     hasRuFlag ||
-    tAudio.includes('🇵🇹') ||
-    tAudio.includes('🇳🇱') ||
-    tAudio.includes('🇵🇱') ||
-    tAudio.includes('🇨🇿');
+    flagSource.includes('🇵🇹') ||
+    flagSource.includes('🇳🇱') ||
+    flagSource.includes('🇵🇱') ||
+    flagSource.includes('🇨🇿');
   const hasEuropeanRegionBLang =
     hasProbedEuropeanFlag ||
     /\b(italian|italiano|\bita\b|german|deutsch|\bger\b|\bdeu\b|dutch|\bdut\b|\bnld\b|polish|\bpol\b|czech|\bcze\b|russian|\brus\b|portuguese|\bpal\b)\b/i.test(
@@ -362,16 +363,33 @@ export function inspectReleaseLanguages(rawTitle = '') {
       (hasProbedAudio && hasEsFlag && hasMxFlag) ||
       (/\bspa-la\b/i.test(tAudio) && /\[spa\]/i.test(tAudio)));
 
+  // En Torrentio, releases extranjeros "DUAL 5.1" (ej. brasileño PT-BR + EN) aparecen como "Dual Audio / 🇬🇧 / 🇵🇹 / 🇪🇸"
+  // con 3+ banderas porque 🇪🇸 proviene de las pistas de subtítulos; si es Dual (no Multi Audio) sin marca española en el nombre
+  // y ya combina inglés + otro idioma extranjero (PT/FR/IT/DE/RU), 🇪🇸 es subtítulo, no doblaje Castellano.
+  const hasExplicitSpaWordInFilename =
+    !isSpaSubTagInFilename && /\b(spa|esp|spanish|espa[ñn]ol|castellano)\b/i.test(filenamePart);
+  const isNonSpanishDualWithExtraSubFlags =
+    !hasProbedAudio &&
+    !hasVerifiedCastellano &&
+    !hasEuropeanMultiAudio &&
+    !hasExplicitSpaWordInFilename &&
+    /\bdual[\s._-]*audio\b|\bdual\b/i.test(tAudio) &&
+    !/\bmulti[\s._-]*audio\b/i.test(tAudio) &&
+    hasGbFlag &&
+    hasEsFlag &&
+    (hasPtFlag || hasFrFlag || hasItFlag || hasDeFlag || hasRuFlag);
+
   const hasExplicitCastellano = hasProbedAudio
     ? hasBothSpaVariants || (hasEsFlag && !hasExplicitLatino)
-    : hasBothSpaVariants ||
-      (hasVerifiedCastellano && !hasExplicitLatino) ||
-      (!hasExplicitLatino && /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(tAudio)) ||
-      (hasEsFlag && !flagsAreSubtitlesOnly && !hasExplicitLatino) ||
-      (!isVoseOnly &&
-        !hasExplicitLatino &&
-        !flagsAreSubtitlesOnly &&
-        /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(tAudio));
+    : !isNonSpanishDualWithExtraSubFlags &&
+      (hasBothSpaVariants ||
+        (hasVerifiedCastellano && !hasExplicitLatino) ||
+        (!hasExplicitLatino && /\baudio\s*:\s*[^\]|]*\b(?:es|esp|spa)\b/i.test(tAudio)) ||
+        (hasEsFlag && !flagsAreSubtitlesOnly && !hasExplicitLatino) ||
+        (!isVoseOnly &&
+          !hasExplicitLatino &&
+          !flagsAreSubtitlesOnly &&
+          /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(tAudio)));
 
   const isFrenchOnlyMulti =
     (/\b(truefrench|subfrench|vff|vfi|vfq|vf2|vostfr|multi[\s._-]*ca|tsundere[\s._-]*raws)\b/i.test(tAudio) ||
@@ -423,6 +441,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
     ? probedHasSpaSub
     : hasMultiSub ||
       isVoseOnly ||
+      isNonSpanishDualWithExtraSubFlags ||
       /\b(sub[\s._-]*(?:esp|spa|castellano|latino|espa[ñn]ol)|subs?[\s._-]*(?:es\b|es-en|spa\b)|\[sub\.?\s*espa[ñn]ol\])\b/i.test(
         t
       );
@@ -531,6 +550,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
   const { displayTitle, subFileTitle } = parseCleanCandidateNames(t);
 
   return {
+    hasProbedAudio,
     hasExplicitCastellano,
     hasVerifiedCastellano,
     hasEuropeanMultiAudio,

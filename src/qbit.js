@@ -4,6 +4,55 @@ export class QbitClient {
   constructor(getConfig) {
     this.getConfig = getConfig;
     this.cookie = null;
+    this.hashAliases = new Map(); // infohash_v1 (o solicitado) -> hash activo en qBittorrent v5 (p.ej. truncado v2)
+  }
+
+  getCanonicalHash(hash) {
+    if (!hash) return null;
+    const h = String(hash).toLowerCase();
+    return this.hashAliases.get(h) || h;
+  }
+
+  #matchesTorrentHash(tor, targetHash) {
+    if (!tor || !targetHash) return false;
+    const h = String(targetHash).toLowerCase();
+    const active = String(tor.hash || '').toLowerCase();
+    const v1 = String(tor.infohash_v1 || '').toLowerCase();
+    const v2 = String(tor.infohash_v2 || '').toLowerCase();
+    return active === h || (v1 && v1 === h) || (v2 && v2.startsWith(h));
+  }
+
+  #recordTorrents(list = []) {
+    for (const t of list || []) {
+      const active = String(t?.hash || '').toLowerCase();
+      if (!active) continue;
+      const v1 = String(t?.infohash_v1 || '').toLowerCase();
+      const v2 = String(t?.infohash_v2 || '').toLowerCase();
+      if (v1 && v1 !== active) this.hashAliases.set(v1, active);
+      if (v2 && v2.length >= 40) {
+        const v2Short = v2.slice(0, 40);
+        if (v2Short !== active) this.hashAliases.set(v2Short, active);
+      }
+    }
+  }
+
+  async resolveActiveHash(hash) {
+    if (!hash) return null;
+    const h = String(hash).toLowerCase();
+    const cached = this.hashAliases.get(h);
+    if (cached) return cached;
+    try {
+      const all = await this.getTorrents();
+      const match = (all || []).find((t) => this.#matchesTorrentHash(t, h));
+      if (match?.hash) {
+        const active = String(match.hash).toLowerCase();
+        if (active !== h) this.hashAliases.set(h, active);
+        return active;
+      }
+    } catch {
+      // Ignorar fallo puntual al consultar lista completa
+    }
+    return h;
   }
 
   async #login() {
@@ -158,9 +207,32 @@ export class QbitClient {
   }
 
   async getTorrents(hashes = null) {
-    const query = hashes?.length ? `?hashes=${hashes.map((h) => h.toLowerCase()).join('|')}` : '';
-    const res = await this.#request(`/api/v2/torrents/info${query}`);
-    return res.json();
+    if (!hashes?.length) {
+      const res = await this.#request('/api/v2/torrents/info');
+      const list = await res.json();
+      this.#recordTorrents(list);
+      return list;
+    }
+
+    const clean = [...new Set(hashes.filter(Boolean).map((h) => String(h).toLowerCase()))];
+    const mapped = [...new Set(clean.map((h) => this.getCanonicalHash(h)))];
+    const res = await this.#request(`/api/v2/torrents/info?hashes=${mapped.join('|')}`);
+    const list = await res.json();
+    this.#recordTorrents(list);
+
+    // En qBittorrent v5, un magnet v1 que resulta híbrido v1+v2 cambia su `hash` principal al v2 truncado al llegar los metadatos.
+    // Si algún hash solicitado no apareció en la consulta directa, comprobar la lista completa por `infohash_v1` / `infohash_v2`.
+    const allMatched = clean.every((h) => list.some((t) => this.#matchesTorrentHash(t, h)));
+    if (allMatched) return list;
+
+    try {
+      const allRes = await this.#request('/api/v2/torrents/info');
+      const all = await allRes.json();
+      this.#recordTorrents(all);
+      return (all || []).filter((t) => clean.some((h) => this.#matchesTorrentHash(t, h) || this.#matchesTorrentHash(t, this.getCanonicalHash(h))));
+    } catch {
+      return list;
+    }
   }
 
   async getTorrentByHash(hash) {
@@ -170,12 +242,28 @@ export class QbitClient {
   }
 
   async getTorrentFiles(hash) {
-    const res = await this.#request(`/api/v2/torrents/files?hash=${encodeURIComponent(hash.toLowerCase())}`);
-    const files = await res.json();
-    return (files || []).map((f, idx) => ({
-      ...f,
-      index: f.index !== undefined ? f.index : idx,
-    }));
+    const h = String(hash || '').toLowerCase();
+    const target = this.getCanonicalHash(h);
+    const fetchFiles = async (targetHash) => {
+      const res = await this.#request(`/api/v2/torrents/files?hash=${encodeURIComponent(targetHash)}`);
+      const files = await res.json();
+      return (files || []).map((f, idx) => ({
+        ...f,
+        index: f.index !== undefined ? f.index : idx,
+      }));
+    };
+
+    try {
+      return await fetchFiles(target);
+    } catch (err) {
+      if (!String(err.message).includes('HTTP 404')) throw err;
+      if (target !== h) this.hashAliases.delete(h);
+      const resolved = await this.resolveActiveHash(h);
+      if (resolved && resolved !== target) {
+        return await fetchFiles(resolved);
+      }
+      throw err;
+    }
   }
 
   async waitForFilesMetadata(hash, timeoutMs = 45000) {
@@ -197,14 +285,30 @@ export class QbitClient {
 
   async setFilePriorities(hash, indices, priority) {
     if (!indices || indices.length === 0) return;
-    await this.#request('/api/v2/torrents/filePrio', {
-      method: 'POST',
-      form: {
-        hash: hash.toLowerCase(),
-        id: indices.join('|'),
-        priority: String(priority),
-      },
-    });
+    const h = String(hash || '').toLowerCase();
+    const target = this.getCanonicalHash(h);
+    const sendPrio = (targetHash) =>
+      this.#request('/api/v2/torrents/filePrio', {
+        method: 'POST',
+        form: {
+          hash: targetHash,
+          id: indices.join('|'),
+          priority: String(priority),
+        },
+      });
+
+    try {
+      await sendPrio(target);
+    } catch (err) {
+      if (!String(err.message).includes('HTTP 404')) throw err;
+      if (target !== h) this.hashAliases.delete(h);
+      const resolved = await this.resolveActiveHash(h);
+      if (resolved && resolved !== target) {
+        await sendPrio(resolved);
+        return;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -227,7 +331,7 @@ export class QbitClient {
   async pauseTorrents(hashes) {
     const list = (Array.isArray(hashes) ? hashes : [hashes])
       .filter(Boolean)
-      .map((h) => String(h).toLowerCase());
+      .map((h) => this.getCanonicalHash(h));
     if (list.length === 0) return;
     const joined = [...new Set(list)].join('|');
     try {
@@ -251,7 +355,7 @@ export class QbitClient {
   async resumeTorrents(hashes) {
     const list = (Array.isArray(hashes) ? hashes : [hashes])
       .filter(Boolean)
-      .map((h) => String(h).toLowerCase());
+      .map((h) => this.getCanonicalHash(h));
     if (list.length === 0) return;
     const joined = [...new Set(list)].join('|');
     try {
@@ -283,10 +387,14 @@ export class QbitClient {
 
   async deleteTorrent(hash, deleteFiles = true) {
     if (!hash) return;
+    const h = String(hash).toLowerCase();
+    const resolved = await this.resolveActiveHash(h);
+    const targets = [...new Set([h, resolved].filter(Boolean))].join('|');
+    this.hashAliases.delete(h);
     await this.#request('/api/v2/torrents/delete', {
       method: 'POST',
       form: {
-        hashes: hash.toLowerCase(),
+        hashes: targets,
         deleteFiles: deleteFiles ? 'true' : 'false',
       },
     });
