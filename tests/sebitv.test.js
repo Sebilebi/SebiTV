@@ -7411,3 +7411,199 @@ test('v1.9.5 (Reporte #5 Harry Potter T01E01): mutación de hash híbrido v1->v2
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.9.6 (Reporte #6 Harry Potter T01E02): bloquea packs de películas SERIES 1-7/1-8, spin-offs con guiones bajos y series de 1 palabra >=6 letras, Dual con 3ª bandera no-ES, años pre-estreno y resetea rechazados al reintentar temporada/serie', async () => {
+  const hpTitles = ['Harry Potter', 'Harry Potter y la Piedra Filosofal', "Harry Potter and the Philosopher's Stone"];
+
+  // 1. Spin-offs con guiones bajos (_) y series de 1 palabra >= 6 letras ("Dexter" vs "Dexter New Blood")
+  assert.equal(
+    matchesTitle('Harry_Potter_Wizards_of_Baking_S01E02_1080p_WEB_H264-GROUP', hpTitles, {
+      mediaType: 'tv',
+      isAnime: false,
+      seasonTitle: 'Harry Potter y la Piedra Filosofal',
+    }),
+    false,
+    'Guiones bajos no deben burlar la guarda de spin-offs de TV'
+  );
+  assert.equal(
+    matchesTitle('Harry_Potter_El_Torneo_De_Las_Casas_De_Hogwarts_S01E02_Castellano', hpTitles, {
+      mediaType: 'tv',
+      isAnime: false,
+      seasonTitle: 'Harry Potter y la Piedra Filosofal',
+    }),
+    false
+  );
+  assert.equal(
+    matchesTitle('Dexter New Blood S01E01 1080p WEB-DL Castellano', ['Dexter'], { mediaType: 'tv', isAnime: false }),
+    false,
+    'Series comerciales de 1 palabra >= 6 letras deben rechazar spin-offs (Dexter New Blood)'
+  );
+  assert.equal(
+    matchesTitle('Dexter S01E01 1080p BluRay Castellano', ['Dexter'], { mediaType: 'tv', isAnime: false }),
+    true
+  );
+
+  // 2. Dual Audio con cualquier 3ª bandera extranjera (ej. Hebreo 🇮🇱 + 🇬🇧 + 🇪🇸) sin marca española en el nombre
+  const hebrewDual = inspectReleaseLanguages(
+    'Torrentio 4k — Harry.Potter.and.the.Philosophers.Stone.S01E02.2160p.HMAX.WEB-DL.HebDub.Also.English.DUAL-HBRW | 👤 16 💾 3.88 GB ⚙️ EXT | Dual Audio / 🇮🇱 / 🇬🇧 / 🇪🇸'
+  );
+  assert.equal(hebrewDual.hasExplicitCastellano, false, 'Dual Audio 🇮🇱/🇬🇧/🇪🇸 sin marca española no es audio Castellano');
+  assert.equal(hebrewDual.hasSpanishSub, true);
+
+  // 3. Packs de películas "HARRY POTTER SERIES 1-7 / 1-8" mal enlazados bajo IMDb y años previos al estreno (< 2025)
+  const s2Polluted = [
+    {
+      source: 'imdb:ThePirateBay',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 720p — HARRY POTTER SERIES 1-7 720p BluRay QEBS AAC WDTV MP4-FASM | 👤 112 💾 9.1 GB ⚙️ ThePirateBay',
+      seeders: 112,
+      sizeBytes: 9.1e9,
+      infoHash: '1111111111111111111111111111111111111111',
+    },
+    {
+      source: 'imdb:ThePirateBay',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 1080p — HARRY_POTTER_SERIES_1-8_1080p_BluRay_QEBS_AAC_PS3_MP4-FASM | 👤 51 💾 18.2 GB ⚙️ ThePirateBay',
+      seeders: 51,
+      sizeBytes: 18.2e9,
+      infoHash: '2222222222222222222222222222222222222222',
+    },
+    {
+      source: 'ext.to',
+      title: 'Harry Potter (2021) S01E02 1080p Castellano',
+      seeders: 10,
+      sizeBytes: 1.5e9,
+      infoHash: '3333333333333333333333333333333333333333',
+    },
+    {
+      source: 'meteor:ALBON',
+      matchedExactImdbEpisode: true,
+      title:
+        'Meteor — Harry.Potter.and.the.Philosophers.Stone.S01E02.1080p.WEB-DL.DUAL.ESP.ENG.DDP5.1.H264-ALBON.mkv | 📺 1080p webdl h264 | 🔊🌐 🇬🇧 🇪🇸',
+      seeders: 17,
+      sizeBytes: 4.32e9,
+      infoHash: '051bda402ee6bd24b05248c762ec61cf376fa96e',
+    },
+  ];
+  const s2Lupa = scoreAndFilterCandidates(s2Polluted, {
+    isAnime: false,
+    mediaType: 'tv',
+    acceptedTitles: hpTitles,
+    year: 2026,
+    seasonNumber: 1,
+    episodeNumber: 2,
+    absNumber: 2,
+    totalRegularSeasons: 1,
+    seasonTitle: 'Harry Potter y la Piedra Filosofal',
+    allLanguages: true,
+  });
+  assert.equal(s2Lupa.length, 1, 'Packs de películas SERIES 1-7/1-8 y años pre-estreno deben quedar excluidos incluso en la Lupa');
+  assert.equal(s2Lupa[0].infoHash, '051bda402ee6bd24b05248c762ec61cf376fa96e');
+
+  // Asegurar que una serie real de >= 7 temporadas (Doctor Who Series 1-7) y títulos con año propio ("1899") siguen funcionando
+  const drWhoValid = scoreAndFilterCandidates(
+    [
+      {
+        source: 'imdb:ThePirateBay',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — Doctor Who Series 1-7 Complete 1080p BluRay | 👤 20 💾 120 GB ⚙️ ThePirateBay',
+        seeders: 20,
+        sizeBytes: 120e9,
+        infoHash: '4444444444444444444444444444444444444444',
+      },
+    ],
+    {
+      isAnime: false,
+      mediaType: 'tv',
+      acceptedTitles: ['Doctor Who'],
+      year: 2005,
+      seasonNumber: 1,
+      episodeNumber: 2,
+      totalRegularSeasons: 13,
+      allLanguages: true,
+    }
+  );
+  assert.equal(drWhoValid.length, 1);
+
+  const series1899 = scoreAndFilterCandidates(
+    [
+      {
+        source: 'imdb:MejorTorrent',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — 1899 S01E02 1080p Castellano | 👤 15 💾 2.1 GB ⚙️ MejorTorrent | 🇪🇸',
+        seeders: 15,
+        sizeBytes: 2.1e9,
+        infoHash: '5555555555555555555555555555555555555555',
+      },
+    ],
+    {
+      isAnime: false,
+      mediaType: 'tv',
+      acceptedTitles: ['1899'],
+      year: 2022,
+      seasonNumber: 1,
+      episodeNumber: 2,
+      totalRegularSeasons: 1,
+      allLanguages: false,
+    }
+  );
+  assert.equal(series1899.length, 1, 'El año propio del título ("1899") no debe activar el bloqueo de año pre-estreno');
+
+  // 4. requestSeasonDownload y requestSeriesDownload deben limpiar rejected_hashes_json de episodios en error
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-report6-season-reset-'));
+  const db = new SebiDatabase(path.join(tmpDir, 'sebitv.sqlite'));
+  try {
+    const engine = new SebiEngine({
+      getConfig: () => ({ mediaRoot: path.join(tmpDir, 'media'), downloadsRoot: path.join(tmpDir, 'dl'), dataDir: tmpDir }),
+      db,
+      catalog: {},
+      indexers: {},
+      qbit: {},
+      jellyfin: { refreshLibraries: async () => {} },
+    });
+    // Evitar que el drenado en segundo plano corra tras db.close() para inspeccionar el estado recién encolado
+    engine.queueDrainRunning = true;
+
+    const show = db.upsertCatalogItem({
+      tmdbId: 224377,
+      mediaType: 'tv',
+      isAnime: false,
+      imdbId: 'tt13918446',
+      title: 'Harry Potter',
+      year: 2026,
+      folderPath: tmpDir,
+      searchTitles: hpTitles,
+    });
+    db.upsertSeason({ itemId: show.id, seasonNumber: 1, title: 'Harry Potter y la Piedra Filosofal', episodeCount: 2 });
+    db.upsertEpisode({ itemId: show.id, seasonNumber: 1, episodeNumber: 1, absNumber: 1, title: 'Episodio 1', airDate: '2026-12-25' });
+    db.upsertEpisode({ itemId: show.id, seasonNumber: 1, episodeNumber: 2, absNumber: 2, title: 'Episodio 2', airDate: '2026-12-25' });
+    const ep1 = db.getEpisodeByCoords(show.id, 1, 1);
+    const ep2 = db.getEpisodeByCoords(show.id, 1, 2);
+
+    db.updateEpisodeState(ep1.id, {
+      status: 'error',
+      downloadSpeed: 49801,
+      rejectedHashesJson: JSON.stringify(['4e604c2f40d97b9941ef2ef893f1f36a86b0fa82']),
+    });
+    db.updateEpisodeState(ep2.id, {
+      status: 'error',
+      rejectedHashesJson: JSON.stringify(['051bda402ee6bd24b05248c762ec61cf376fa96e']),
+    });
+
+    await engine.requestSeasonDownload(show.id, 1, { userId: 'sergio123' });
+    assert.equal(db.getEpisodeById(ep1.id).rejected_hashes_json, '[]', 'requestSeasonDownload debe limpiar hashes rechazados previos en error');
+    assert.equal(db.getEpisodeById(ep2.id).rejected_hashes_json, '[]');
+    assert.equal(db.getEpisodeById(ep1.id).download_speed, 0);
+
+    // Mismo chequeo en requestSeriesDownload
+    db.updateEpisodeState(ep2.id, {
+      status: 'error',
+      rejectedHashesJson: JSON.stringify(['051bda402ee6bd24b05248c762ec61cf376fa96e']),
+    });
+    await engine.requestSeriesDownload(show.id, { userId: 'sergio123' });
+    assert.equal(db.getEpisodeById(ep2.id).rejected_hashes_json, '[]', 'requestSeriesDownload debe limpiar hashes rechazados previos en error');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

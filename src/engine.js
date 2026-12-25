@@ -1466,6 +1466,7 @@ export class SebiEngine {
       isAnime: Boolean(item.is_anime),
       mediaType: 'tv',
       acceptedTitles: titles,
+      year: item.year,
       seasonNumber: ep.season_number,
       episodeNumber: ep.episode_number,
       absNumber: ep.abs_number,
@@ -1486,6 +1487,7 @@ export class SebiEngine {
       isAnime: Boolean(item.is_anime),
       mediaType: 'tv',
       acceptedTitles: titles,
+      year: item.year,
       seasonNumber: ep.season_number,
       episodeNumber: ep.episode_number,
       absNumber: ep.abs_number,
@@ -1526,6 +1528,7 @@ export class SebiEngine {
           isAnime: Boolean(item.is_anime),
           mediaType: 'tv',
           acceptedTitles: titles,
+          year: item.year,
           seasonNumber: ep.season_number,
           episodeNumber: ep.episode_number,
           absNumber: ep.abs_number,
@@ -2073,7 +2076,7 @@ export class SebiEngine {
         episode: ep.episode_number,
         filterStats: searchStats,
       });
-      this.db.updateEpisodeState(ep.id, { status: 'error', statusMessage: msg });
+      this.db.updateEpisodeState(ep.id, { status: 'error', statusMessage: msg, downloadSpeed: 0 });
       this.#drainQueuedEpisodes();
       return this.db.getEpisodeById(ep.id);
     }
@@ -2170,7 +2173,7 @@ export class SebiEngine {
             this.db.updateEpisodeState(ep.id, { statusMessage: 'La fuente seleccionada no responde. Buscando otra compatible…' });
             const alternatives = await this.searchEpisodeCandidates(item, ep, {
               userId: uid,
-              extraRejectedHashes: [hash.toLowerCase()],
+              extraRejectedHashes: this.#extraRejectedForHash(hash),
             });
             const current = this.db.getEpisodeById(ep.id);
             if (current?.status !== 'searching') return current;
@@ -2303,6 +2306,7 @@ export class SebiEngine {
     this.db.updateEpisodeState(ep.id, {
       status: 'error',
       statusMessage: finalMsg,
+      downloadSpeed: 0,
     });
     this.#drainQueuedEpisodes();
     return this.db.getEpisodeById(ep.id);
@@ -2367,6 +2371,7 @@ export class SebiEngine {
           statusMessage: 'En cola',
           progress: 0,
           downloadSpeed: 0,
+          ...(ep.status === 'error' ? { rejectedHashesJson: '[]' } : {}),
           ...(uid === 'default' ? { pinned: true } : {}),
         });
       }
@@ -2433,6 +2438,7 @@ export class SebiEngine {
           statusMessage: 'En cola',
           progress: 0,
           downloadSpeed: 0,
+          ...(ep.status === 'error' ? { rejectedHashesJson: '[]' } : {}),
           ...(uid === 'default' ? { pinned: true } : {}),
         });
       }
@@ -2525,7 +2531,7 @@ export class SebiEngine {
         tmdbId: item.tmdb_id,
         filterStats: searchStats,
       });
-      this.db.updateMovieDownloadState(item.id, { status: 'error', statusMessage: msg });
+      this.db.updateMovieDownloadState(item.id, { status: 'error', statusMessage: msg, downloadSpeed: 0 });
       return this.getRichCatalogItem(item.id, { userId: uid });
     }
 
@@ -2622,7 +2628,7 @@ export class SebiEngine {
             const alternatives = await this.searchMovieCandidates(item, {
               statsOut: searchStats,
               userId: uid,
-              extraRejectedHashes: [hash ? hash.toLowerCase() : null].filter(Boolean),
+              extraRejectedHashes: this.#extraRejectedForHash(hash),
             });
             const currentMov = this.db.getCatalogItemById(item.id);
             if (!currentMov || currentMov.status !== 'searching') {
@@ -2772,6 +2778,7 @@ export class SebiEngine {
     const allMovTimedOut = !manualNoAlternative && triedCount > 0 && metadataTimeouts === triedCount;
     this.db.updateMovieDownloadState(item.id, {
       status: 'error',
+      downloadSpeed: 0,
       statusMessage: allMovTimedOut
         ? this.#buildNoCandidatesMessage(item, searchStats, uid, { timedOutCount: metadataTimeouts })
         : lastErr?.message ||

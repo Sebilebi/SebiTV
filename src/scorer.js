@@ -76,20 +76,20 @@ function hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWo
   const primary = String(releaseTitle || '')
     .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
     .split('|')[0]
-    .replace(/\[[^\]]*\]|\([^)]*\)|\//g, ' __STOP__ ');
+    .replace(/\[[^\]]*\]|\([^)]*\)|\//g, ' \x00 ');
 
   const tokens = primary
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/['’]/g, '')
     .toLowerCase()
-    .replace(/[^a-z0-9_]+/g, ' ')
+    .replace(/[^a-z0-9\x00]+/g, ' ')
     .trim()
     .split(/\s+/)
     .filter(Boolean);
 
   const targetToks = normTarget.split(' ').filter(Boolean);
-  if (targetToks.length < 2 || tokens.length < targetToks.length) return false;
+  if (targetToks.length < 1 || tokens.length < targetToks.length) return false;
 
   let matchEnd = -1;
   for (let i = 0; i <= tokens.length - targetToks.length; i++) {
@@ -110,7 +110,7 @@ function hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWo
   const extraWords = [];
   for (let i = matchEnd; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (TV_META_STOPPER_RE.test(tok)) break;
+    if (tok === '\x00' || TV_META_STOPPER_RE.test(tok)) break;
     if (tok.length >= 3 && !/^\d+$/.test(tok) && !TV_SUBTITLE_STOPWORDS.has(tok) && !allowedTitleWords.has(tok)) {
       extraWords.push(tok);
     }
@@ -184,6 +184,8 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
             'i'
           ).test(rest);
         if (!validSingleWordFollow) continue;
+      } else if (mediaType === 'tv' && !isAnime && hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords)) {
+        continue;
       }
       return true;
     }
@@ -874,6 +876,37 @@ export function scoreAndFilterCandidates(candidates, context) {
     let isPack = false;
     let exactOvaMatch = false;
     if (mediaType === 'tv') {
+      // Bloquear packs de sagas de películas mal enlazados bajo IMDb de serie (ej. "HARRY POTTER SERIES 1-7/1-8 BluRay" en serie de 1 temporada)
+      // y releases con año estrictamente anterior al estreno de la serie (ej. "(2021)" o "(2002)" en serie estrenada en 2026)
+      const movieSagaRangeMatch = title.match(
+        /(?<![a-z0-9])(?:series|movies?|films?)[\s._-]*1\s*[-~]\s*([2-9]\d?)(?![a-z0-9])/i
+      );
+      const hasExplicitTvEpMarker =
+        /(?<![a-z0-9])(?:s\d{1,2}[\s._-]*e\d{1,4}|\d{1,2}x\d{1,4}|cap(?:itulo)?\.?\s*\d{2,4}|temporada\s*\d+|season\s*\d+)(?![a-z0-9])/i.test(
+          title
+        );
+      if (
+        movieSagaRangeMatch &&
+        !hasExplicitTvEpMarker &&
+        totalRegularSeasons > 0 &&
+        Number(movieSagaRangeMatch[1]) > totalRegularSeasons
+      ) {
+        stats.episodeOrYearMismatch++;
+        continue;
+      }
+      if (!isAnime && year) {
+        const tvTitleOwnYears = new Set(
+          acceptedTitles.flatMap((t) => (String(t || '').match(/(?<![a-z0-9])(?:19|20)\d{2}(?![a-z0-9])/g) || []).map(Number))
+        );
+        const tvYears = [...title.matchAll(/(?<![a-z0-9])(19\d{2}|20\d{2})(?![a-z0-9])/g)]
+          .map((m) => Number(m[1]))
+          .filter((y) => !tvTitleOwnYears.has(y));
+        if (tvYears.length > 0 && tvYears.every((y) => y < year - 1)) {
+          stats.episodeOrYearMismatch++;
+          continue;
+        }
+      }
+
       if (
         isMismatchedSpanishTvSeasonSplit(title, cand.source, {
           isAnime,

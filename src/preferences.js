@@ -377,7 +377,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
     !/\bmulti[\s._-]*audio\b/i.test(tAudio) &&
     hasGbFlag &&
     hasEsFlag &&
-    (hasPtFlag || hasFrFlag || hasItFlag || hasDeFlag || hasRuFlag);
+    (hasPtFlag || hasFrFlag || hasItFlag || hasDeFlag || hasRuFlag || (flagCount >= 3 && !hasMxFlag));
 
   const hasExplicitCastellano = hasProbedAudio
     ? hasBothSpaVariants || (hasEsFlag && !hasExplicitLatino)
