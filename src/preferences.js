@@ -379,6 +379,12 @@ export function inspectReleaseLanguages(rawTitle = '') {
     hasEsFlag &&
     (hasPtFlag || hasFrFlag || hasItFlag || hasDeFlag || hasRuFlag || (flagCount >= 3 && !hasMxFlag));
 
+  const isUnverifiedMegaMulti =
+    !hasVerifiedCastellano &&
+    !flagsAreSubtitlesOnly &&
+    flagCount >= 5 &&
+    !/\b(?:spa|esp|spanish|espa[ñn]ol|castellano|es-es)\b/i.test(filenamePart);
+
   const hasExplicitCastellano = hasProbedAudio
     ? hasBothSpaVariants || (hasEsFlag && !hasExplicitLatino)
     : !isNonSpanishDualWithExtraSubFlags &&
@@ -551,6 +557,7 @@ export function inspectReleaseLanguages(rawTitle = '') {
 
   return {
     hasProbedAudio,
+    isUnverifiedMegaMulti,
     hasExplicitCastellano,
     hasVerifiedCastellano,
     hasEuropeanMultiAudio,

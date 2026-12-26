@@ -1201,6 +1201,7 @@ export function scoreAndFilterCandidates(candidates, context) {
         audioTierScore = 650;
         if (profile.audioPrimary === 'es-ES') {
           if (langInfo.hasVerifiedCastellano) audioTierScore += 180;
+          else if (langInfo.isUnverifiedMegaMulti) audioTierScore -= 280;
           else if (langInfo.hasProbedAudio && !langInfo.hasExplicitLatino) audioTierScore += 120;
           else if (langInfo.hasEuropeanMultiAudio) audioTierScore += 90;
         }

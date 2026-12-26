@@ -7815,6 +7815,15 @@ test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIET
       infoHash: 'f181b355bd1fe2cbf8f01e7583e51f5083265af2',
     },
     {
+      source: 'torrentsdb:1337x',
+      matchedExactImdbEpisode: true,
+      title:
+        'TorrentsDB 2160p — War.of.the.Worlds.2025.2160p.MULTI.WEB-DL.SDR.H265-AOC | 👤 67 💾 14.90 GB ⚙️ 1337x | 🔊🌐 🇬🇧 🇩🇪 🇪🇸 🇫🇷 🇮🇹 🇵🇱 🇵🇹 🇹🇷 | 💬🌐 🇰🇷 🇯🇵 🇨🇳 🇪🇸 🇬🇧',
+      seeders: 67,
+      sizeBytes: 14.9e9,
+      infoHash: 'da78b14b1df21883eda2569df0b091a51358c8b0',
+    },
+    {
       source: 'peerflix:Zonapelis',
       matchedExactImdbEpisode: true,
       title: 'Peerflix 1080p — War of the Worlds (2025) WEB-DL 1080p Castellano 5.1 | 🇪🇸 🇬🇧 | 👤 7 💾 4.34 GB 🌐 Zonapelis | 🔊🌐 🇪🇸 🇬🇧 | 💬🌐 🇪🇸 🇬🇧',
@@ -7835,5 +7844,9 @@ test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIET
   assert.equal(hashes.includes('75c87235d35153caa8c0b2965e75da2fbe3ebe38'), false, 'La Guerra De Los Mundos 3X7X8 (serie TV) debe quedar bloqueada');
   assert.equal(hashes.includes('a9b4350d27a7f12fd1a94842b4944648e8d7fe0b'), false, 'Arthur y La Guerra de los Mundos debe quedar bloqueada');
   assert.equal(hashes.includes('eefe891b198d4783a25b9fbcb3a9eca56c4d6cd5'), false, 'Arthur III debe quedar bloqueada');
-  assert.equal(wotwRanked[0].infoHash, 'f181b355bd1fe2cbf8f01e7583e51f5083265af2', 'Wolfmax4k 4K (2025) debe superar al remake sin año de solidtorrents');
+  assert.equal(wotwRanked[0].infoHash, 'f181b355bd1fe2cbf8f01e7583e51f5083265af2', 'Wolfmax4k 4K (2025) debe superar al mega-MULTI sin verificar y al remake sin año');
+  assert.ok(
+    hashes.indexOf('5e201286feb2c58b792a61cfd950b8359d4efdef') < hashes.indexOf('da78b14b1df21883eda2569df0b091a51358c8b0'),
+    'Zonapelis Castellano (2025) debe priorizarse sobre un mega-MULTI internacional (AOC) sin etiqueta Castellano'
+  );
 });
