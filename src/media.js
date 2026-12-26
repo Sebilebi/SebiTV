@@ -29,27 +29,87 @@ function langTag(stream) {
   return (stream?.tags?.language || stream?.tags?.LANGUAGE || '').toLowerCase().trim();
 }
 
+function ietfLangTag(stream) {
+  return (stream?.tags?.language_ietf || stream?.tags?.LANGUAGE_IETF || '').toLowerCase().trim();
+}
+
 function titleTag(stream) {
   return (stream?.tags?.title || stream?.tags?.TITLE || '').toLowerCase().trim();
 }
 
-const isSpanishLang = (l) => ['spa', 'es', 'es-es', 'es-419', 'es-la', 'es-mx', 'castilian'].includes(l);
-const isJapaneseLang = (l) => ['jpn', 'ja', 'jp'].includes(l);
-const isEnglishLang = (l) => ['eng', 'en', 'en-us', 'en-gb'].includes(l);
-const isLatinoLabel = (t, l) =>
-  ['es-419', 'es-la', 'es-mx'].includes(l) || /\b(latin|latino|latam|419|la\b|mex)/i.test(t);
-const isCastellanoLabel = (t, l) =>
-  l === 'es-es' || /\b(castellano|castilian|espa[ñn]a|spain|european|es-es|esp\b)/i.test(t);
+const LATINO_LANG_CODES = new Set([
+  'es-419',
+  'es-la',
+  'es-mx',
+  'es-us',
+  'es-latam',
+  'spa-la',
+  'spa-419',
+  'es-ar',
+  'es-bo',
+  'es-cl',
+  'es-co',
+  'es-cr',
+  'es-cu',
+  'es-do',
+  'es-ec',
+  'es-gt',
+  'es-hn',
+  'es-ni',
+  'es-pa',
+  'es-pe',
+  'es-pr',
+  'es-py',
+  'es-sv',
+  'es-uy',
+  'es-ve',
+]);
+const CASTELLANO_LANG_CODES = new Set(['es-es', 'es-eu', 'castilian', 'spa-es']);
+
+const isSpanishLang = (l, ietf = '') =>
+  ['spa', 'es', 'castilian'].includes(l) ||
+  LATINO_LANG_CODES.has(l) ||
+  CASTELLANO_LANG_CODES.has(l) ||
+  ietf === 'es' ||
+  ietf === 'spa' ||
+  ietf.startsWith('es-');
+const isJapaneseLang = (l, ietf = '') => ['jpn', 'ja', 'jp'].includes(l) || ietf === 'ja' || ietf.startsWith('ja-');
+const isEnglishLang = (l, ietf = '') =>
+  ['eng', 'en', 'en-us', 'en-gb'].includes(l) || ietf === 'en' || ietf.startsWith('en-');
+
+const isLatinoLabel = (t, l, ietf = '') =>
+  LATINO_LANG_CODES.has(l) ||
+  LATINO_LANG_CODES.has(ietf) ||
+  /\b(latin[oa]?|latam|419|mex(?:ic[oa])?|hispan\w*|suram[eé]rica|sudam[eé]rica|es-419|es-mx|es-la|spa-la)\b|\((?:la|lat)\)|\[(?:la|lat)\]|\b(?:spanish|espa[ñn]ol|spa)\s*[-–/]?\s*la\b|^la$/i.test(
+    t
+  );
+
+const isCastellanoLabel = (t, l, ietf = '') =>
+  !isLatinoLabel(t, l, ietf) &&
+  (CASTELLANO_LANG_CODES.has(l) ||
+    CASTELLANO_LANG_CODES.has(ietf) ||
+    /\b(castellano|castilian|espa[ñn]a|spain|european|iberian|ib[eé]ric[oa]|peninsular|es-es|esp\b)\b/i.test(t));
+
+const isDescriptiveOrCommentaryAudio = (stream) => {
+  if (stream?.disposition?.visual_impaired || stream?.disposition?.comment || stream?.disposition?.descriptions) {
+    return true;
+  }
+  const t = titleTag(stream);
+  return /\b(audio\s*desc(?:ription)?|descripci[oó]n|descriptive|visual(?:ly)?\s*impaired|commentary|comentarios?|\bad\b)\b/i.test(
+    t
+  );
+};
 
 function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubTracks = 0, fileName = '' } = {}) {
-  if (!code || code === 'none') return -1;
-  if (code === 'any') return audioStreams.length > 0 ? 0 : -1;
+  if (!code || code === 'none') return { index: -1, ambiguousReason: null };
+  if (code === 'any') return { index: audioStreams.length > 0 ? 0 : -1, ambiguousReason: null };
   const fileLang = fileName ? inspectReleaseLanguages(fileName) : null;
   if (code === 'ja') {
     const explicitJa = audioStreams.findIndex(
-      (s) => isJapaneseLang(langTag(s)) || /\b(japanese|japon[eé]s|jpn)\b/i.test(titleTag(s))
+      (s) =>
+        isJapaneseLang(langTag(s), ietfLangTag(s)) || /\b(japanese|japon[eé]s|jpn)\b/i.test(titleTag(s))
     );
-    if (explicitJa >= 0) return explicitJa;
+    if (explicitJa >= 0) return { index: explicitJa, ambiguousReason: null };
     // En releases de anime (ej. Erai-raws MKV o WEBRip/YTS MP4 con .srt externo) con 1 sola pista de audio sin código ISO ('und'/''), el audio es Japonés original salvo anuncio explícito de otro doblaje
     const allowUntaggedAnimeJa =
       isAnime &&
@@ -58,39 +118,96 @@ function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubT
         (!fileLang?.hasExplicitCastellano && !fileLang?.hasExplicitLatino && !fileLang?.hasEngDubOnly));
     if (allowUntaggedAnimeJa) {
       const l = langTag(audioStreams[0]);
+      const ietf = ietfLangTag(audioStreams[0]);
       const t = titleTag(audioStreams[0]);
       if (
         (!l || l === 'und' || l === 'unk') &&
-        !isSpanishLang(l) &&
-        !isCastellanoLabel(t, l) &&
-        !isLatinoLabel(t, l) &&
+        !isSpanishLang(l, ietf) &&
+        !isCastellanoLabel(t, l, ietf) &&
+        !isLatinoLabel(t, l, ietf) &&
         !/\b(english|ingl[eé]s|french|german|italian|spanish|espa[ñn]ol|castellano|latino)\b/i.test(t)
       ) {
-        return 0;
+        return { index: 0, ambiguousReason: null };
       }
     }
-    return -1;
+    return { index: -1, ambiguousReason: null };
   }
+
+  const entries = audioStreams.map((s, idx) => ({
+    s,
+    idx,
+    l: langTag(s),
+    ietf: ietfLangTag(s),
+    t: titleTag(s),
+    nonDialogue: isDescriptiveOrCommentaryAudio(s),
+  }));
+
   if (code === 'es-ES') {
-    const idx = audioStreams.findIndex((s) => {
-      const l = langTag(s);
-      const t = titleTag(s);
-      if (isLatinoLabel(t, l)) return false;
-      return isSpanishLang(l) || isCastellanoLabel(t, l);
-    });
-    if (idx >= 0) return idx;
+    const spanishEntries = entries.filter(
+      (e) => isSpanishLang(e.l, e.ietf) || isCastellanoLabel(e.t, e.l, e.ietf) || isLatinoLabel(e.t, e.l, e.ietf)
+    );
+    const dialogueSpanish = spanishEntries.filter((e) => !e.nonDialogue);
+    const pool = dialogueSpanish.length > 0 ? dialogueSpanish : spanishEntries;
+
+    // 1. Prioridad absoluta: pista explícitamente etiquetada Castellano / es-ES (vía LanguageIETF o título)
+    const explicitCast = pool.find((e) => isCastellanoLabel(e.t, e.l, e.ietf));
+    if (explicitCast) return { index: explicitCast.idx, ambiguousReason: null };
+
+    // 2. Pistas españolas genéricas (sin etiqueta Latino)
+    const hasExplicitLatino = pool.some((e) => isLatinoLabel(e.t, e.l, e.ietf));
+    const genericSpa = pool.filter((e) => !isLatinoLabel(e.t, e.l, e.ietf));
+
+    if (genericSpa.length === 1) {
+      if (!hasExplicitLatino && fileLang?.hasExplicitLatino && !fileLang?.hasExplicitCastellano) {
+        return { index: -1, ambiguousReason: null };
+      }
+      return { index: genericSpa[0].idx, ambiguousReason: null };
+    }
+
+    if (genericSpa.length >= 2) {
+      // Distinguir rips Blu-ray españoles con dos códecs Castellano (AC3 5.1 + DTS-HD 7.1) frente a
+      // releases MULTI internacionales con dos pistas `spa` sin etiquetar (es-419 Latino + es-ES sin metadatos)
+      const otherForeignLangs = new Set(
+        entries
+          .map((e) => e.l || e.ietf.split('-')[0])
+          .filter((codeVal) => codeVal && codeVal !== 'und' && codeVal !== 'unk' && !isSpanishLang(codeVal) && !isEnglishLang(codeVal))
+      );
+      const codecKeys = new Set(
+        genericSpa.map((e) => `${String(e.s?.codec_name || '').toLowerCase()}:${Number(e.s?.channels || 0)}`)
+      );
+      const sameCodecAndChannels = codecKeys.size === 1;
+      const isAmbiguousMultiSpa =
+        !fileLang?.hasVerifiedCastellano && (otherForeignLangs.size >= 2 || sameCodecAndChannels);
+
+      if (isAmbiguousMultiSpa) {
+        return {
+          index: -1,
+          ambiguousReason:
+            'El vídeo contiene varias pistas de audio "spa" sin diferenciar Castellano/Latino (sin etiqueta es-ES/es-419 ni título), por lo que no se puede garantizar audio Castellano.',
+        };
+      }
+      return { index: genericSpa[0].idx, ambiguousReason: null };
+    }
+
+    // Si ya había pistas españolas y todas eran explícitamente Latino, NUNCA caer al fallback 'und'
+    if (spanishEntries.length > 0) return { index: -1, ambiguousReason: null };
+
     // Rips españoles (simples o Dual Castellano+Inglés en MejorTorrent/Wolfmax/AVI sin metadatos ISO) donde la pista Castellano viene como 'und'/vacía.
     // En anime con subtítulos embebidos o sin etiqueta Castellano en el archivo, NUNCA asumir que una pista 'und' es Castellano (es Japonés original).
-    if (isAnime && (totalSubTracks > 0 || !fileLang?.hasExplicitCastellano)) return -1;
+    if (isAnime && (totalSubTracks > 0 || !fileLang?.hasExplicitCastellano)) {
+      return { index: -1, ambiguousReason: null };
+    }
     const isUntaggedLang = (s) => {
       const l = langTag(s);
-      return !l || l === 'und' || l === 'unk';
+      const ietf = ietfLangTag(s);
+      return (!l || l === 'und' || l === 'unk') && (!ietf || ietf === 'und');
     };
     const untaggedIdx = audioStreams.findIndex((s) => {
       const l = langTag(s);
+      const ietf = ietfLangTag(s);
       const t = titleTag(s);
       if (!isUntaggedLang(s)) return false;
-      if (isLatinoLabel(t, l)) return false;
+      if (isLatinoLabel(t, l, ietf)) return false;
       if (/\b(english|ingl[eé]s|japanese|japon[eé]s|french|german|italian|russian|commentary)\b/i.test(t)) {
         return false;
       }
@@ -101,30 +218,43 @@ function findAudioStreamForCode(audioStreams, code, { isAnime = false, totalSubT
       untaggedIdx >= 0 &&
       (audioStreams.length === 1 ||
         allAudioUntagged ||
-        audioStreams.some((s, i) => i !== untaggedIdx && isEnglishLang(langTag(s))))
+        audioStreams.some((s, i) => i !== untaggedIdx && isEnglishLang(langTag(s), ietfLangTag(s))))
     ) {
-      return untaggedIdx;
+      return { index: untaggedIdx, ambiguousReason: null };
     }
-    return -1;
+    return { index: -1, ambiguousReason: null };
   }
+
   if (code === 'es-419') {
-    const idx = audioStreams.findIndex((s) => isLatinoLabel(titleTag(s), langTag(s)));
-    if (idx >= 0) return idx;
-    return audioStreams.findIndex((s) => isSpanishLang(langTag(s)));
-  }
-  if (code === 'en') {
-    return audioStreams.findIndex(
-      (s) => isEnglishLang(langTag(s)) || /\b(english|ingl[eé]s)\b/i.test(titleTag(s))
+    const spanishEntries = entries.filter(
+      (e) => isSpanishLang(e.l, e.ietf) || isLatinoLabel(e.t, e.l, e.ietf) || isCastellanoLabel(e.t, e.l, e.ietf)
     );
+    const dialogueSpanish = spanishEntries.filter((e) => !e.nonDialogue);
+    const pool = dialogueSpanish.length > 0 ? dialogueSpanish : spanishEntries;
+
+    const explicitLat = pool.find((e) => isLatinoLabel(e.t, e.l, e.ietf));
+    if (explicitLat) return { index: explicitLat.idx, ambiguousReason: null };
+
+    const nonCast = pool.filter((e) => !isCastellanoLabel(e.t, e.l, e.ietf));
+    if (nonCast.length >= 1) return { index: nonCast[0].idx, ambiguousReason: null };
+    return { index: -1, ambiguousReason: null };
   }
-  return -1;
+
+  if (code === 'en') {
+    const engEntries = entries.filter(
+      (e) => isEnglishLang(e.l, e.ietf) || /\b(english|ingl[eé]s)\b/i.test(e.t)
+    );
+    const mainEng = engEntries.find((e) => !e.nonDialogue) || engEntries[0];
+    return { index: mainEng ? mainEng.idx : -1, ambiguousReason: null };
+  }
+  return { index: -1, ambiguousReason: null };
 }
 
 function findSubtitleStreamForCode(subStreams, code) {
   if (!code || code === 'none' || code === 'off') return null;
 
   const fullSubs = subStreams
-    .map((s, pos) => ({ s, pos, lang: langTag(s), title: titleTag(s) }))
+    .map((s, pos) => ({ s, pos, lang: langTag(s), ietf: ietfLangTag(s), title: titleTag(s) }))
     .filter(({ s, title }) => !s.disposition?.forced && !PARTIAL_SUBTITLE_TITLE_RE.test(title));
 
   if (code === 'any') {
@@ -132,15 +262,15 @@ function findSubtitleStreamForCode(subStreams, code) {
   }
 
   const spanishSubs = fullSubs.filter(
-    ({ lang, title }) =>
-      isSpanishLang(lang) || /\b(spanish|espa[ñn]ol|castellano|castilian|latino)\b/i.test(title)
+    ({ lang, ietf, title }) =>
+      isSpanishLang(lang, ietf) || /\b(spanish|espa[ñn]ol|castellano|castilian|latino)\b/i.test(title)
   );
-  const hasExplicitLatino = spanishSubs.some(({ title, lang }) => isLatinoLabel(title, lang));
+  const hasExplicitLatino = spanishSubs.some(({ title, lang, ietf }) => isLatinoLabel(title, lang, ietf));
 
   if (code === 'es-ES') {
-    let chosen = spanishSubs.find(({ title, lang }) => isCastellanoLabel(title, lang));
+    let chosen = spanishSubs.find(({ title, lang, ietf }) => isCastellanoLabel(title, lang, ietf));
     if (!chosen && hasExplicitLatino) {
-      chosen = spanishSubs.find(({ title, lang }) => !isLatinoLabel(title, lang));
+      chosen = spanishSubs.find(({ title, lang, ietf }) => !isLatinoLabel(title, lang, ietf));
     }
     if (!chosen && spanishSubs.length === 1 && !hasExplicitLatino) {
       chosen = spanishSubs[0];
@@ -150,18 +280,50 @@ function findSubtitleStreamForCode(subStreams, code) {
 
   if (code === 'es-419') {
     const chosen =
-      spanishSubs.find(({ title, lang }) => isLatinoLabel(title, lang)) || spanishSubs[0] || null;
+      spanishSubs.find(({ title, lang, ietf }) => isLatinoLabel(title, lang, ietf)) ||
+      spanishSubs.find(({ title, lang, ietf }) => !isCastellanoLabel(title, lang, ietf)) ||
+      spanishSubs[0] ||
+      null;
     return chosen ? { ...chosen, subKind: 'es-419' } : null;
   }
 
   if (code === 'en') {
     const chosen = fullSubs.find(
-      ({ lang, title }) => isEnglishLang(lang) || /\b(english|ingl[eé]s)\b/i.test(title)
+      ({ lang, ietf, title }) => isEnglishLang(lang, ietf) || /\b(english|ingl[eé]s)\b/i.test(title)
     );
     return chosen ? { ...chosen, subKind: 'en' } : null;
   }
 
   return null;
+}
+
+function buildSpanishTrackNameUpdates(audioStreams = [], subStreams = []) {
+  const updates = {};
+  const labelGroup = (list, prefix) => {
+    const spaTracks = list
+      .map((s, idx) => ({ s, num: idx + 1, l: langTag(s), ietf: ietfLangTag(s), t: titleTag(s) }))
+      .filter((e) => isSpanishLang(e.l, e.ietf) || isCastellanoLabel(e.t, e.l, e.ietf) || isLatinoLabel(e.t, e.l, e.ietf));
+    if (spaTracks.length < 2) return;
+    const hasExplicitLat = spaTracks.some((e) => isLatinoLabel(e.t, e.l, e.ietf));
+    const hasExplicitCast = spaTracks.some((e) => isCastellanoLabel(e.t, e.l, e.ietf));
+    if (!hasExplicitLat && !hasExplicitCast) return;
+    const genericCount = spaTracks.filter((e) => !isLatinoLabel(e.t, e.l, e.ietf) && !isCastellanoLabel(e.t, e.l, e.ietf)).length;
+    for (const e of spaTracks) {
+      if (e.t) continue;
+      if (isCastellanoLabel('', e.l, e.ietf)) {
+        updates[`${prefix}${e.num}`] = 'Español (España)';
+      } else if (isLatinoLabel('', e.l, e.ietf)) {
+        updates[`${prefix}${e.num}`] = 'Español (Latino)';
+      } else if (hasExplicitLat && !hasExplicitCast && genericCount === 1) {
+        updates[`${prefix}${e.num}`] = 'Español (España)';
+      } else if (hasExplicitCast && !hasExplicitLat && genericCount === 1) {
+        updates[`${prefix}${e.num}`] = 'Español (Latino)';
+      }
+    }
+  };
+  labelGroup(audioStreams, 'a');
+  labelGroup(subStreams, 's');
+  return Object.keys(updates).length > 0 ? updates : null;
 }
 
 /**
@@ -196,17 +358,21 @@ export function evaluateMediaStreams(
   const audioTiers = [profile.audioPrimary, profile.audioSecondary, profile.audioOther];
   let chosenAudioPos = -1;
   let matchedAudioCode = null;
+  let ambiguousAudioReason = null;
 
   for (const code of audioTiers) {
-    const idx = findAudioStreamForCode(audioStreams, code, {
+    const found = findAudioStreamForCode(audioStreams, code, {
       isAnime,
       totalSubTracks: subStreams.length,
       fileName,
     });
-    if (idx >= 0) {
-      chosenAudioPos = idx;
+    if (found.index >= 0) {
+      chosenAudioPos = found.index;
       matchedAudioCode = code;
       break;
+    }
+    if (found.ambiguousReason && !ambiguousAudioReason) {
+      ambiguousAudioReason = found.ambiguousReason;
     }
   }
 
@@ -214,15 +380,18 @@ export function evaluateMediaStreams(
     return {
       valid: false,
       needsExternalSub: false,
-      reason: `El vídeo no contiene ninguna pista de audio compatible con tus preferencias (${audioTiers
-        .filter((x) => x && x !== 'none')
-        .join(' > ')}).`,
+      reason:
+        ambiguousAudioReason ||
+        `El vídeo no contiene ninguna pista de audio compatible con tus preferencias (${audioTiers
+          .filter((x) => x && x !== 'none')
+          .join(' > ')}).`,
     };
   }
 
   const isoForCode = { ja: 'jpn', 'es-ES': 'spa', 'es-419': 'spa', en: 'eng' };
   const rawAudLang = String(audioStreams[chosenAudioPos]?.tags?.language || '').trim().toLowerCase();
   const repairAudioLang = !rawAudLang || rawAudLang === 'und' ? isoForCode[matchedAudioCode] || null : null;
+  const trackNameUpdates = buildSpanishTrackNameUpdates(audioStreams, subStreams);
 
   // 2. Si los subtítulos están en 'off' -> desactivar todos los subtítulos completos
   if (profile.subPrimary === 'off') {
@@ -232,6 +401,7 @@ export function evaluateMediaStreams(
       preferredSubTrackNumber: null,
       repairAudioLang,
       repairSubLang: null,
+      trackNameUpdates,
       disableAllFullSubs: true,
       totalAudioTracks: audioStreams.length,
       totalSubTracks: subStreams.length,
@@ -249,6 +419,7 @@ export function evaluateMediaStreams(
         preferredSubTrackNumber: null,
         repairAudioLang,
         repairSubLang: null,
+        trackNameUpdates,
         disableAllFullSubs: true,
         totalAudioTracks: audioStreams.length,
         totalSubTracks: subStreams.length,
@@ -267,6 +438,7 @@ export function evaluateMediaStreams(
         preferredSubTrackNumber: null,
         repairAudioLang,
         repairSubLang: null,
+        trackNameUpdates,
         disableAllFullSubs: false,
         totalAudioTracks: audioStreams.length,
         totalSubTracks: subStreams.length,
@@ -284,6 +456,7 @@ export function evaluateMediaStreams(
       preferredSubTrackNumber: chosenSub.pos + 1,
       repairAudioLang,
       repairSubLang,
+      trackNameUpdates,
       disableAllFullSubs: false,
       totalAudioTracks: audioStreams.length,
       totalSubTracks: subStreams.length,
@@ -295,13 +468,14 @@ export function evaluateMediaStreams(
     isAnime,
     totalSubTracks: subStreams.length,
     fileName,
-  });
+  }).index;
   if (profile.allowSpanishAudioWithoutSubs && (matchedAudioCode === 'es-ES' || castAudioPos >= 0)) {
     return {
       valid: true,
       subKind: 'dubbed-es-ES',
       preferredAudioTrackNumber: (castAudioPos >= 0 ? castAudioPos : chosenAudioPos) + 1,
       preferredSubTrackNumber: null,
+      trackNameUpdates,
       disableAllFullSubs: true,
       totalAudioTracks: audioStreams.length,
       totalSubTracks: subStreams.length,
@@ -354,6 +528,48 @@ export function validateMovieDuration(durationSeconds, expectedRuntimeMinutes = 
   return { valid: true };
 }
 
+/**
+ * Enriquecer los streams devueltos por `ffprobe` con metadatos Matroska de `mkvmerge -J`,
+ * ya que FFmpeg/ffprobe descarta el elemento `LanguageIETF` (BCP-47 `es-419` vs `es-ES`)
+ * y banderas modernas de accesibilidad (`flag_visual_impaired`, `flag_commentary`).
+ */
+export function mergeMkvTrackMetadata(streams = [], mkvJson = null) {
+  if (!Array.isArray(streams) || !Array.isArray(mkvJson?.tracks) || mkvJson.tracks.length === 0) {
+    return streams;
+  }
+  const typeMap = { video: 'video', audio: 'audio', subtitles: 'subtitle' };
+  const buckets = { video: [], audio: [], subtitle: [] };
+  for (const track of mkvJson.tracks) {
+    const mapped = typeMap[track?.type];
+    if (mapped) buckets[mapped].push(track);
+  }
+  const counters = { video: 0, audio: 0, subtitle: 0 };
+  for (const stream of streams) {
+    const bucket = buckets[stream?.codec_type];
+    if (!bucket) continue;
+    const mkvTrack = bucket[counters[stream.codec_type]++];
+    const props = mkvTrack?.properties;
+    if (!props) continue;
+
+    if (!stream.tags) stream.tags = {};
+    if (props.language_ietf && !stream.tags.language_ietf) {
+      stream.tags.language_ietf = String(props.language_ietf).trim();
+    }
+    if (props.language && !stream.tags.language) {
+      stream.tags.language = String(props.language).trim();
+    }
+    if (props.track_name && !stream.tags.title && !stream.tags.TITLE) {
+      stream.tags.title = String(props.track_name).trim();
+    }
+    if (!stream.disposition) stream.disposition = {};
+    if (props.flag_visual_impaired) stream.disposition.visual_impaired = 1;
+    if (props.flag_commentary) stream.disposition.comment = 1;
+    if (props.flag_hearing_impaired) stream.disposition.hearing_impaired = 1;
+    if (props.flag_original) stream.disposition.original = 1;
+  }
+  return streams;
+}
+
 export async function probeMediaStreams(filePath) {
   const { stdout } = await execFileAsync('ffprobe', [
     '-v',
@@ -369,6 +585,20 @@ export async function probeMediaStreams(filePath) {
   streams.durationSeconds = Number(parsed?.format?.duration || 0);
   streams.formatName = String(parsed?.format?.format_name || '').toLowerCase();
   streams.probeScore = Number(parsed?.format?.probe_score || 0);
+
+  const lowPath = String(filePath || '').toLowerCase();
+  const isMatroska = lowPath.endsWith('.mkv') || lowPath.endsWith('.mka') || streams.formatName.includes('matroska');
+  if (isMatroska && streams.length > 0) {
+    try {
+      const { stdout: mkvOut } = await execFileAsync('mkvmerge', ['-J', filePath], {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 15000,
+      });
+      mergeMkvTrackMetadata(streams, JSON.parse(mkvOut || '{}'));
+    } catch {
+      // Continuar con los metadatos de ffprobe si mkvmerge no está disponible
+    }
+  }
   return streams;
 }
 
@@ -741,12 +971,16 @@ export async function preparePlayableVideoFile(
 export async function applyMkvTrackDefaults(filePath, evalResult) {
   if (!filePath.toLowerCase().endsWith('.mkv') || evalResult?.manualOverride) return;
   const args = [filePath];
+  const nameUpdates = evalResult?.trackNameUpdates || {};
 
   for (let i = 1; i <= (evalResult.totalAudioTracks || 0); i++) {
     const isDef = i === evalResult.preferredAudioTrackNumber ? '1' : '0';
     args.push('--edit', `track:a${i}`, '--set', `flag-default=${isDef}`);
     if (isDef === '1' && evalResult.repairAudioLang) {
       args.push('--set', `language=${evalResult.repairAudioLang}`);
+    }
+    if (nameUpdates[`a${i}`]) {
+      args.push('--set', `name=${nameUpdates[`a${i}`]}`);
     }
   }
 
@@ -762,6 +996,9 @@ export async function applyMkvTrackDefaults(filePath, evalResult) {
           args.push('--set', `language=${evalResult.repairSubLang}`);
         }
       }
+    }
+    if (nameUpdates[`s${i}`]) {
+      args.push('--set', `name=${nameUpdates[`s${i}`]}`);
     }
   }
 

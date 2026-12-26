@@ -295,6 +295,7 @@ export class SebiEngine {
     await this.enforceSlidingWindowFromSessions();
     await this.cleanupExpiredMovies();
     await this.#backfillUniformAnimeSubtitles();
+    await this.#backfillMkvIetfSpanishAudio();
   }
 
   async #ensureQbitNoSeedPreferences() {
@@ -564,6 +565,98 @@ export class SebiEngine {
     if (updated) await this.jellyfin.refreshLibraries();
     this.db.setSetting('uniformAnimeSubtitlesV1', '1');
     logger.info('MEDIA', 'anime.uniform_subtitle_backfill', `Pistas de estilo uniforme verificadas en la biblioteca de anime: ${updated}`);
+  }
+
+  async #backfillMkvIetfSpanishAudio() {
+    if (this.db.getSetting('mkvIetfAudioFixedV1')) return;
+    let repaired = 0;
+    const movies = this.db.listAvailableMovies().map((item) => ({ item, ep: null }));
+    const episodes = this.db.listAvailableEpisodes().map((ep) => ({
+      ep,
+      item: this.db.getCatalogItemById(ep.item_id),
+    }));
+
+    for (const { item, ep } of [...movies, ...episodes]) {
+      const videoPath = ep ? ep.file_path : item?.file_path;
+      if (!item || !videoPath || !videoPath.toLowerCase().endsWith('.mkv') || !fs.existsSync(videoPath)) continue;
+      let streams;
+      try {
+        streams = await probeMediaStreams(videoPath);
+      } catch {
+        continue;
+      }
+      const audioStreams = streams.filter((s) => s.codec_type === 'audio');
+      const spaAudioCount = audioStreams.filter((s) => {
+        const l = String(s.tags?.language || '').toLowerCase().trim();
+        const ietf = String(s.tags?.language_ietf || '').toLowerCase().trim();
+        return l === 'spa' || l === 'es' || l.startsWith('es-') || ietf === 'es' || ietf.startsWith('es-');
+      }).length;
+      if (spaAudioCount < 2) continue;
+
+      const linkedUsers = ep
+        ? this.db.listAllLinkedUserEpisodes().filter((e) => e.episode_id === ep.id).map((e) => e.user_id)
+        : this.db.listUserLinkedMovies(item.id).map((e) => e.user_id);
+      const profKey = item.is_anime ? 'anime' : 'regular';
+      const userPrefs = linkedUsers.map((uid) => getPreferences(this.db, uid)?.[profKey]).filter(Boolean);
+      if (userPrefs.some((p) => p.audioPrimary === 'es-419')) continue;
+      if (userPrefs.length > 0 && !userPrefs.some((p) => p.audioPrimary === 'es-ES')) continue;
+
+      const samplePrefs = linkedUsers[0] ? getPreferences(this.db, linkedUsers[0]) : getPreferences(this.db);
+      const evalResult = evaluateMediaStreams(streams, {
+        isAnime: Boolean(item.is_anime),
+        preferences: samplePrefs,
+        manualOverride: false,
+        fileName: path.basename(videoPath),
+      });
+      const detectedAudioTracks = audioStreams.map((s, idx) => ({
+        num: idx + 1,
+        lang: s.tags?.language || '',
+        langIetf: s.tags?.language_ietf || '',
+        title: s.tags?.title || '',
+        default: Boolean(s.disposition?.default),
+      }));
+
+      if (!evalResult.valid) {
+        logger.warn(
+          'MEDIA',
+          'media.ietf_audio_ambiguous',
+          `MKV existente con múltiples pistas "spa" sin diferenciar Castellano/Latino: ${path.basename(videoPath)}`,
+          { itemId: item.id, episodeId: ep?.id || null, videoPath, reason: evalResult.reason, detectedAudioTracks }
+        );
+        continue;
+      }
+
+      const curDefaultIdx = audioStreams.findIndex((s) => s.disposition?.default);
+      const needsDefaultFix = curDefaultIdx + 1 !== evalResult.preferredAudioTrackNumber;
+      const needsNameFix = Boolean(evalResult.trackNameUpdates && Object.keys(evalResult.trackNameUpdates).length > 0);
+      if (!needsDefaultFix && !needsNameFix) continue;
+
+      await applyMkvTrackDefaults(videoPath, evalResult);
+      for (const uid of linkedUsers) {
+        const dest = ep ? this.getUserEpisodeFilePath(uid, item, ep) : this.getUserMovieFilePath(uid, item);
+        if (dest && fs.existsSync(dest)) {
+          await this.jellyfin.notifyMediaUpdated(dest, 'Modified').catch(() => {});
+        }
+      }
+      repaired++;
+      logger.success(
+        'MEDIA',
+        'media.ietf_audio_repaired',
+        `Pista Castellano corregida mediante LanguageIETF en "${item.title}": pista audio #${evalResult.preferredAudioTrackNumber}`,
+        {
+          itemId: item.id,
+          episodeId: ep?.id || null,
+          videoPath,
+          preferredAudioTrackNumber: evalResult.preferredAudioTrackNumber,
+          trackNameUpdates: evalResult.trackNameUpdates || null,
+          detectedAudioTracks,
+        }
+      );
+    }
+
+    if (repaired > 0) await this.jellyfin.refreshLibraries();
+    this.db.setSetting('mkvIetfAudioFixedV1', '1');
+    logger.info('MEDIA', 'media.ietf_audio_backfill', `Revisión LanguageIETF completada (archivos reparados: ${repaired})`);
   }
 
   async linkMovieForUser(userId, item, { notify = true } = {}) {
@@ -3228,6 +3321,7 @@ export class SebiEngine {
           .map((s) => ({
             type: s.codec_type,
             lang: s.tags?.language || '',
+            langIetf: s.tags?.language_ietf || '',
             title: s.tags?.title || '',
           }));
 
@@ -3523,6 +3617,7 @@ export class SebiEngine {
           .map((s) => ({
             type: s.codec_type,
             lang: s.tags?.language || '',
+            langIetf: s.tags?.language_ietf || '',
             title: s.tags?.title || '',
           }));
         logger.info('MEDIA', 'movie.ffprobe', `Resultado ffprobe para película "${movie.title}": valid=${evalResult.valid}`, {

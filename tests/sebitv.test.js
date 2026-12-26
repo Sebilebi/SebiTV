@@ -31,6 +31,7 @@ import {
   extractRar4StoredFiles,
   fetchExternalSpanishSubtitle,
   inspectArchiveMagic,
+  mergeMkvTrackMetadata,
   preparePlayableVideoFile,
   translateSrtToSpanish,
 } from '../src/media.js';
@@ -7606,4 +7607,233 @@ test('v1.9.6 (Reporte #6 Harry Potter T01E02): bloquea packs de películas SERIE
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIETF (es-419 vs es-ES), etiqueta pistas para Jellyfin, rechaza MULTI con spa ambiguo y filtra falsos títulos de cine', () => {
+  // 1. Réplica exacta de War.of.the.Worlds.2025.2160p.MULTI.WEB-DL.SDR.H265-AOC.mkv:
+  //    ffprobe oculta LanguageIETF y reporta pistas #7 y #8 ambas como { language: "spa", title: "" }
+  const makeAocFfprobeStreams = () => [
+    { codec_type: 'video', codec_name: 'hevc' },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' }, disposition: { original: 1 } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'ger', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'spa', title: '' } }, // #7 -> es-419 (Latino)
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'spa', title: '' } }, // #8 -> es-ES (Castellano)
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'fre', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'fre', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'ita', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'pol', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'por', title: '' } },
+    { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'tur', title: '' } },
+    { codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'spa', title: '' } }, // #1 sub -> es-419
+    { codec_type: 'subtitle', codec_name: 'subrip', tags: { language: 'spa', title: '' } }, // #2 sub -> es-ES
+  ];
+
+  const mkvJsonWithIetf = {
+    tracks: [
+      { type: 'video', properties: { language: 'und' } },
+      { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US', flag_original: true } },
+      { type: 'audio', properties: { language: 'ger', language_ietf: 'de-DE' } },
+      { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US', flag_visual_impaired: true } },
+      { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US' } },
+      { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US' } },
+      { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US' } },
+      { type: 'audio', properties: { language: 'spa', language_ietf: 'es-419' } },
+      { type: 'audio', properties: { language: 'spa', language_ietf: 'es-ES' } },
+      { type: 'audio', properties: { language: 'fre', language_ietf: 'fr-CA' } },
+      { type: 'audio', properties: { language: 'fre', language_ietf: 'fr-FR' } },
+      { type: 'audio', properties: { language: 'ita', language_ietf: 'it-IT' } },
+      { type: 'audio', properties: { language: 'pol', language_ietf: 'pl-PL' } },
+      { type: 'audio', properties: { language: 'por', language_ietf: 'pt-BR' } },
+      { type: 'audio', properties: { language: 'tur', language_ietf: 'tr-TR' } },
+      { type: 'subtitles', properties: { language: 'spa', language_ietf: 'es-419' } },
+      { type: 'subtitles', properties: { language: 'spa', language_ietf: 'es-ES' } },
+    ],
+  };
+
+  const enrichedStreams = mergeMkvTrackMetadata(makeAocFfprobeStreams(), mkvJsonWithIetf);
+  const castEval = evaluateMediaStreams(enrichedStreams, {
+    isAnime: false,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', audioOther: 'none', subPrimary: 'off' } },
+    fileName: 'War.of.the.Worlds.2025.2160p.MULTI.WEB-DL.SDR.H265-AOC.mkv',
+  });
+  assert.equal(castEval.valid, true);
+  assert.equal(castEval.preferredAudioTrackNumber, 8, 'Debe elegir la pista #8 (es-ES) y NUNCA la #7 (es-419)');
+  assert.deepEqual(castEval.trackNameUpdates, {
+    a7: 'Español (Latino)',
+    a8: 'Español (España)',
+    s1: 'Español (Latino)',
+    s2: 'Español (España)',
+  });
+
+  // Si un usuario SÍ pide Latino (es-419), elige exactamente la pista #7
+  const latEval = evaluateMediaStreams(enrichedStreams, {
+    isAnime: false,
+    preferences: { regular: { audioPrimary: 'es-419', audioSecondary: 'none', audioOther: 'none', subPrimary: 'off' } },
+    fileName: 'War.of.the.Worlds.2025.2160p.MULTI.WEB-DL.SDR.H265-AOC.mkv',
+  });
+  assert.equal(latEval.valid, true);
+  assert.equal(latEval.preferredAudioTrackNumber, 7);
+
+  // 2. MKV con UNA sola pista spa etiquetada LanguageIETF=es-419 (sin título) -> RECHAZADO cuando se exige es-ES
+  const latinoOnlyIetf = mergeMkvTrackMetadata(
+    [
+      { codec_type: 'video' },
+      { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'eng', title: '' } },
+      { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'spa', title: '' } },
+    ],
+    {
+      tracks: [
+        { type: 'video', properties: { language: 'und' } },
+        { type: 'audio', properties: { language: 'eng', language_ietf: 'en-US' } },
+        { type: 'audio', properties: { language: 'spa', language_ietf: 'es-419' } },
+      ],
+    }
+  );
+  assert.equal(
+    evaluateMediaStreams(latinoOnlyIetf, {
+      isAnime: false,
+      preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', audioOther: 'none', subPrimary: 'off' } },
+    }).valid,
+    false,
+    'Un MKV con LanguageIETF=es-419 y título vacío debe rechazarse si el usuario pide Castellano'
+  );
+
+  // 3. MKV MULTI con dos pistas `spa` idénticas SIN LanguageIETF ni título (ambigüedad Castellano/Latino) -> RECHAZADO
+  const ambiguousMulti = makeAocFfprobeStreams();
+  const ambiguousEval = evaluateMediaStreams(ambiguousMulti, {
+    isAnime: false,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', audioOther: 'none', subPrimary: 'off' } },
+    fileName: 'War.of.the.Worlds.2025.2160p.MULTI.WEB-DL.SDR.H265-AOC.mkv',
+  });
+  assert.equal(ambiguousEval.valid, false, 'Un MULTI con 2 pistas spa idénticas sin es-ES/es-419 ni título debe rechazarse');
+  assert.match(ambiguousEval.reason, /Castellano\/Latino/i);
+
+  // 4. Rip Blu-ray español verificado con 2 pistas Castellano (AC3 5.1 + DTS-MA 7.1) -> SÍ se acepta
+  const spanishDualCodec = [
+    { codec_type: 'video' },
+    { codec_type: 'audio', codec_name: 'ac3', channels: 6, tags: { language: 'spa', title: '' } },
+    { codec_type: 'audio', codec_name: 'dts', channels: 8, tags: { language: 'spa', title: '' } },
+    { codec_type: 'audio', codec_name: 'truehd', channels: 8, tags: { language: 'eng', title: '' } },
+  ];
+  const dualCodecEval = evaluateMediaStreams(spanishDualCodec, {
+    isAnime: false,
+    fileName: 'Pelicula [4K UHDrip][AC3 5.1-DTS-MA 7.1 Castellano-TrueHD 7.1-Ingles].mkv',
+  });
+  assert.equal(dualCodecEval.valid, true);
+  assert.equal(dualCodecEval.preferredAudioTrackNumber, 1);
+
+  // 5. Pista de Audiodescripción (flag_visual_impaired) nunca gana sobre el doblaje normal
+  const adStreams = mergeMkvTrackMetadata(
+    [
+      { codec_type: 'video' },
+      { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'spa', title: '' } },
+      { codec_type: 'audio', codec_name: 'eac3', channels: 6, tags: { language: 'spa', title: '' } },
+    ],
+    {
+      tracks: [
+        { type: 'video', properties: {} },
+        { type: 'audio', properties: { language: 'spa', flag_visual_impaired: true } },
+        { type: 'audio', properties: { language: 'spa' } },
+      ],
+    }
+  );
+  const adEval = evaluateMediaStreams(adStreams, { isAnime: false });
+  assert.equal(adEval.valid, true);
+  assert.equal(adEval.preferredAudioTrackNumber, 2);
+
+  // 6. Subtítulos Anime con LanguageIETF es-419 vs es-ES (sin título) -> elige es-ES
+  const animeIetfSubs = mergeMkvTrackMetadata(
+    [
+      { codec_type: 'video' },
+      { codec_type: 'audio', tags: { language: 'jpn', title: '' } },
+      { codec_type: 'subtitle', tags: { language: 'spa', title: '' } },
+      { codec_type: 'subtitle', tags: { language: 'spa', title: '' } },
+    ],
+    {
+      tracks: [
+        { type: 'video', properties: {} },
+        { type: 'audio', properties: { language: 'jpn', language_ietf: 'ja' } },
+        { type: 'subtitles', properties: { language: 'spa', language_ietf: 'es-419' } },
+        { type: 'subtitles', properties: { language: 'spa', language_ietf: 'es-ES' } },
+      ],
+    }
+  );
+  const animeSubEval = evaluateMediaStreams(animeIetfSubs, { isAnime: true });
+  assert.equal(animeSubEval.valid, true);
+  assert.equal(animeSubEval.subKind, 'es-ES');
+  assert.equal(animeSubEval.preferredSubTrackNumber, 2);
+
+  // 7. Scorer de películas (La guerra de los mundos 2025): bloquea Revival, Arthur III y episodios 3X7X8, y prioriza copias confirmadas (2025) frente a remakes sin año
+  const wotwTitles = ['La guerra de los mundos', 'War of the Worlds'];
+  const wotwCandidates = [
+    {
+      source: 'peerflix:PeerflixBot',
+      matchedExactImdbEpisode: true,
+      title: 'Peerflix 1080p — War Of The Worlds Revival (2025) [1080p][Castellano][Ver-Peliculas-Online.org].mp4 | 🇪🇸 | 👤 5 💾 1.43 GB 🌐 PeerflixBot',
+      seeders: 5,
+      sizeBytes: 1.43e9,
+      infoHash: '2bce90fe952f06c5e020a42257dc9a5e9b7396e8',
+    },
+    {
+      source: 'solidtorrents',
+      title: 'La Guerra De Los Mundos 3X7X8 HDTV XviD Castellano',
+      seeders: 18,
+      sizeBytes: 0.88e9,
+      infoHash: '75c87235d35153caa8c0b2965e75da2fbe3ebe38',
+    },
+    {
+      source: 'apibay',
+      title: 'Arthur y La Guerra de los Mundos[DVDrip][Castellano]',
+      seeders: 10,
+      sizeBytes: 1.06e9,
+      infoHash: 'a9b4350d27a7f12fd1a94842b4944648e8d7fe0b',
+    },
+    {
+      source: 'ext.to',
+      title: 'Arthur III - Y la guerra de los mundos [dvdrip][spanish]',
+      seeders: 10,
+      sizeBytes: 1.05e9,
+      infoHash: 'eefe891b198d4783a25b9fbcb3a9eca56c4d6cd5',
+    },
+    {
+      source: 'solidtorrents',
+      title: 'La guerra de los mundos [4K UHDrip][2160p][HDR10][AC3 5.1-DTS-MA 7.1 Castellano-TrueHD 7.1-Ingles+Subs][ES-EN]',
+      seeders: 28,
+      sizeBytes: 27.53e9,
+      infoHash: '709b4299b35a6e56ebe956ece365d29fef0a21b5',
+    },
+    {
+      source: 'imdb:Wolfmax4k',
+      matchedExactImdbEpisode: true,
+      title: 'Torrentio 4k — War of the Worlds (La guerra de los mundos) (2025) [4k 2160p][Esp] | 👤 3 💾 13.35 GB ⚙️ Wolfmax4k | 🇪🇸 | 🔊🌐 🇪🇸 🇬🇧 | 💬🌐 🇪🇸 🇬🇧',
+      seeders: 3,
+      sizeBytes: 13.35e9,
+      infoHash: 'f181b355bd1fe2cbf8f01e7583e51f5083265af2',
+    },
+    {
+      source: 'peerflix:Zonapelis',
+      matchedExactImdbEpisode: true,
+      title: 'Peerflix 1080p — War of the Worlds (2025) WEB-DL 1080p Castellano 5.1 | 🇪🇸 🇬🇧 | 👤 7 💾 4.34 GB 🌐 Zonapelis | 🔊🌐 🇪🇸 🇬🇧 | 💬🌐 🇪🇸 🇬🇧',
+      seeders: 7,
+      sizeBytes: 4.34e9,
+      infoHash: '5e201286feb2c58b792a61cfd950b8359d4efdef',
+    },
+  ];
+  const wotwRanked = scoreAndFilterCandidates(wotwCandidates, {
+    isAnime: false,
+    mediaType: 'movie',
+    acceptedTitles: wotwTitles,
+    year: 2025,
+    preferences: { regular: { audioPrimary: 'es-ES', audioSecondary: 'none', videoQuality: 'best' } },
+  });
+  const hashes = wotwRanked.map((c) => c.infoHash);
+  assert.equal(hashes.includes('2bce90fe952f06c5e020a42257dc9a5e9b7396e8'), false, 'War Of The Worlds Revival debe quedar bloqueada');
+  assert.equal(hashes.includes('75c87235d35153caa8c0b2965e75da2fbe3ebe38'), false, 'La Guerra De Los Mundos 3X7X8 (serie TV) debe quedar bloqueada');
+  assert.equal(hashes.includes('a9b4350d27a7f12fd1a94842b4944648e8d7fe0b'), false, 'Arthur y La Guerra de los Mundos debe quedar bloqueada');
+  assert.equal(hashes.includes('eefe891b198d4783a25b9fbcb3a9eca56c4d6cd5'), false, 'Arthur III debe quedar bloqueada');
+  assert.equal(wotwRanked[0].infoHash, 'f181b355bd1fe2cbf8f01e7583e51f5083265af2', 'Wolfmax4k 4K (2025) debe superar al remake sin año de solidtorrents');
 });

@@ -72,6 +72,78 @@ const TV_SUBTITLE_STOPWORDS = new Set([
   'das',
 ]);
 
+const MOVIE_META_STOPPER_RE =
+  /^(?:__stop__|(?:19|20)\d{2}|\d{3,4}[pi]|4k|uhd|fhd|hd|sd|hdr\w*|sdr|dv|dovi|dolby|vision|imax|open|matte|3d|sbs|hsbs|ou|hou|10bit|8bit|web|webdl|webrip|bluray|blu|ray|bd|bdrip|brrip|bdremux|uhdremux|uhdrip|remux|dvdrip|dvd|hdrip|microhd|hdtv|cam|camrip|hdcam|hdts|ts|telesync|screener|line|mic|rip|x26[45]|h26[45]|hevc|av1|avc|xvid|divx|aac|ac3|eac3|ddp?\d*|dd\d*|dts|dtshd|truehd|atmos|flac|mp3|opus|amzn|nf|netflix|dsnp|disney|atvp|apple|hmax|max|sky|movistar|prime|multi|dual|castellano|cast|spanish|espanol|esp|spa|latino|latam|lat|english|eng|ing|ingles|french|fre|fra|italian|ita|german|ger|deu|japanese|jpn|jap|korean|kor|russian|rus|portuguese|por|polish|pol|turkish|tur|vose|sub|subs|subt|subtitulado|subtitulada|audio|extended|extendida|unrated|uncut|remastered|remasterizada|directors?|montaje|cut|special|especial|edition|edicion|version|theatrical|movie|film|pelicula|gekijouban|proper|repack|hybrid|internal|real|sync|fixed|restored|complete|completa|full|anniversary|collectors?|ultimate|definitive|criterion|part|parte|vol|tmdbid|imdb|www|com|org|net|es|en|mkv|mp4|avi)$/;
+
+function hasUnexpectedMovieTitleWords(releaseTitle, normTarget, allowedTitleWords) {
+  const primary = String(releaseTitle || '')
+    .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
+    .split('|')[0]
+    .replace(/\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|es|tv|to|site|me|info)\b/gi, ' \x00 ')
+    .replace(/\[[^\]]*\]|\([^)]*\)|\//g, ' \x00 ');
+
+  const tokens = primary
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\x00]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const targetToks = normTarget.split(' ').filter(Boolean);
+  if (targetToks.length < 2 || tokens.length < targetToks.length) return false;
+
+  let matchStart = -1;
+  let matchEnd = -1;
+  for (let i = 0; i <= tokens.length - targetToks.length; i++) {
+    let ok = true;
+    for (let j = 0; j < targetToks.length; j++) {
+      if (tokens[i + j] !== targetToks[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matchStart = i;
+      matchEnd = i + targetToks.length;
+      break;
+    }
+  }
+  if (matchStart < 0) return false;
+
+  // Palabras ajenas justo ANTES del título (ej. "Arthur y La Guerra de los Mundos", "Arthur III - Y la guerra de los mundos")
+  for (let i = matchStart - 1; i >= 0; i--) {
+    const tok = tokens[i];
+    if (tok === '\x00' || MOVIE_META_STOPPER_RE.test(tok)) break;
+    if (
+      (tok.length >= 3 || /^(?:ii|iii|iv|v)$/.test(tok)) &&
+      !/^\d+$/.test(tok) &&
+      !TV_SUBTITLE_STOPWORDS.has(tok) &&
+      !allowedTitleWords.has(tok)
+    ) {
+      return true;
+    }
+  }
+
+  // Palabras ajenas justo DESPUÉS del título antes del año/resolución/corchetes (ej. "War Of The Worlds Revival (2025)")
+  for (let i = matchEnd; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '\x00' || MOVIE_META_STOPPER_RE.test(tok)) break;
+    if (
+      (tok.length >= 3 || /^(?:ii|iii|iv|v)$/.test(tok)) &&
+      !/^\d+$/.test(tok) &&
+      !TV_SUBTITLE_STOPWORDS.has(tok) &&
+      !allowedTitleWords.has(tok)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords) {
   const primary = String(releaseTitle || '')
     .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
@@ -196,6 +268,11 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
       if (mediaType === 'tv' && !isAnime && hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords)) {
         continue;
       }
+      // En películas, bloquear títulos ajenos que contienen la frase buscada con prefijo o subtítulo distinto
+      // (ej. "Arthur y La Guerra de los Mundos", "War Of The Worlds Revival (2025)")
+      if (mediaType === 'movie' && hasUnexpectedMovieTitleWords(releaseTitle, normTarget, allowedTitleWords)) {
+        continue;
+      }
       return true;
     }
 
@@ -204,6 +281,9 @@ export function matchesTitle(releaseTitle, acceptedTitles = [], { mediaType = 't
       const allPresent = significantWords.every((w) => releaseTokens.has(w));
       if (allPresent) {
         if (mediaType === 'tv' && !isAnime && hasUnexpectedTvSpinoffSubtitle(releaseTitle, normTarget, allowedTitleWords)) {
+          continue;
+        }
+        if (mediaType === 'movie' && hasUnexpectedMovieTitleWords(releaseTitle, normTarget, allowedTitleWords)) {
           continue;
         }
         return true;
@@ -1039,7 +1119,7 @@ export function scoreAndFilterCandidates(candidates, context) {
           )
       );
       if (
-        /\b(s0*[1-9]\d?(?:[\s._-]*e\d{1,3}|\b)|\d{1,2}x\d{1,3}|temporada\s*\d+|cap(?:itulo)?\.?\s*\d{2,4}|\bova\b|\boad\b|season\s*\d+|(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|final)\s+season|\bbatch\b|\bcompleta\b|\bmugen\s+train\s+arc\b)\b/i.test(
+        /\b(s0*[1-9]\d?(?:[\s._-]*e\d{1,3}|\b)|\d{1,2}x\d{1,3}(?:x\d{1,3})*|temporada\s*\d+|cap(?:itulo)?\.?\s*\d{2,4}|\bova\b|\boad\b|season\s*\d+|(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|final)\s+season|\bbatch\b|\bcompleta\b|\bmugen\s+train\s+arc\b)\b/i.test(
           title
         ) ||
         hasStandaloneAnimeEpisodeDash ||
@@ -1048,6 +1128,20 @@ export function scoreAndFilterCandidates(candidates, context) {
       ) {
         stats.episodeOrYearMismatch++;
         continue;
+      }
+
+      // Incluso en trackers regionales por IMDb (ej. PeerflixBot "War Of The Worlds Revival (2025)"), bloquear películas con subtítulo/prefijo ajeno
+      if (isTrustedRegionalImdbTracker && acceptedTitles.length > 0 && !matchesTitle(title, acceptedTitles, { mediaType: 'movie', isAnime })) {
+        const movieAllowedWords = new Set(
+          acceptedTitles.flatMap((at) => normalizeText(cleanSearchQueryTitle(at)).split(' ').filter(Boolean))
+        );
+        const hasAlienMovieWord = acceptedTitles.some((at) =>
+          hasUnexpectedMovieTitleWords(title, normalizeText(cleanSearchQueryTitle(at)), movieAllowedWords)
+        );
+        if (hasAlienMovieWord) {
+          stats.titleMismatch++;
+          continue;
+        }
       }
 
       if (year) {
@@ -1199,6 +1293,16 @@ export function scoreAndFilterCandidates(candidates, context) {
     }
     if (mediaType === 'movie') {
       const isRemux = /\b(bdremux|uhdremux|remux|fullbluray|bd50|bd25)\b/i.test(title);
+      if (year && !allLanguages) {
+        const movieYearMatch = title.match(/\b(19\d{2}|20\d{2})\b/);
+        const confirmsExactMovieYear = Boolean(movieYearMatch && Number(movieYearMatch[1]) === year);
+        if (confirmsExactMovieYear || /\btmdbid-\d+\b/i.test(title)) {
+          score += 65;
+        } else if (!movieYearMatch && !isExactImdbStream) {
+          // Evitar que remakes antiguos sin año en búsquedas por texto (ej. "La guerra de los mundos [4K UHDrip]" de 2005/1953) superen a copias confirmadas del año exacto
+          score -= 90;
+        }
+      }
       if (wants4k) {
         if (cand.sizeBytes > 42 * 1024 ** 3 || (/\b(fullbluray|bd50)\b/i.test(title) && cand.sizeBytes > 32 * 1024 ** 3)) {
           score -= 140;
