@@ -1201,7 +1201,7 @@ export function scoreAndFilterCandidates(candidates, context) {
         audioTierScore = 650;
         if (profile.audioPrimary === 'es-ES') {
           if (langInfo.hasVerifiedCastellano) audioTierScore += 180;
-          else if (langInfo.isUnverifiedMegaMulti) audioTierScore -= 280;
+          else if (langInfo.isUnverifiedMegaMulti) audioTierScore -= 520;
           else if (langInfo.hasProbedAudio && !langInfo.hasExplicitLatino) audioTierScore += 120;
           else if (langInfo.hasEuropeanMultiAudio) audioTierScore += 90;
         }
@@ -1298,7 +1298,7 @@ export function scoreAndFilterCandidates(candidates, context) {
         const movieYearMatch = title.match(/\b(19\d{2}|20\d{2})\b/);
         const confirmsExactMovieYear = Boolean(movieYearMatch && Number(movieYearMatch[1]) === year);
         if (confirmsExactMovieYear || /\btmdbid-\d+\b/i.test(title)) {
-          score += 65;
+          score += 120;
         } else if (!movieYearMatch && !isExactImdbStream) {
           // Evitar que remakes antiguos sin año en búsquedas por texto (ej. "La guerra de los mundos [4K UHDrip]" de 2005/1953) superen a copias confirmadas del año exacto
           score -= 90;

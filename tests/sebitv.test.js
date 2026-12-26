@@ -7815,6 +7815,15 @@ test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIET
       infoHash: 'f181b355bd1fe2cbf8f01e7583e51f5083265af2',
     },
     {
+      source: 'peerflix:Wolfmax4k',
+      matchedExactImdbEpisode: true,
+      title:
+        'Peerflix 1080p — War of the Worlds (La guerra de los mundos) (2025) [Bluray]][Esp] | War of the Worlds (La guerra de los mundos) (2025) [Bluray]][Esp].avi | 🇪🇸 | 👤 22 💾 1.10 GB 🌐 Wolfmax4k | 🔊🌐 🇪🇸',
+      seeders: 22,
+      sizeBytes: 1.1e9,
+      infoHash: 'ae4fd2db160e474575143a805ab767c1d8da0721',
+    },
+    {
       source: 'torrentsdb:1337x',
       matchedExactImdbEpisode: true,
       title:
@@ -7848,5 +7857,9 @@ test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIET
   assert.ok(
     hashes.indexOf('5e201286feb2c58b792a61cfd950b8359d4efdef') < hashes.indexOf('da78b14b1df21883eda2569df0b091a51358c8b0'),
     'Zonapelis Castellano (2025) debe priorizarse sobre un mega-MULTI internacional (AOC) sin etiqueta Castellano'
+  );
+  assert.ok(
+    hashes.indexOf('ae4fd2db160e474575143a805ab767c1d8da0721') < hashes.indexOf('da78b14b1df21883eda2569df0b091a51358c8b0'),
+    'Wolfmax4k (2025) verificado Castellano debe priorizarse sobre un mega-MULTI internacional (AOC) sin etiqueta Castellano'
   );
 });
