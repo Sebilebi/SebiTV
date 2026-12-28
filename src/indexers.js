@@ -771,6 +771,45 @@ export class IndexerHub {
     this.lastExtStatus = { ok: null, message: 'Sin probar' };
     this.extChallengeUntil = 0;
     this.extChallengeCookieSnap = '';
+    this.cinemetaCache = new Map();
+  }
+
+  /**
+   * Consulta el mapa de temporadas/episodios de Cinemeta (IMDb/TVDB, usado por Stremio/Torrentio/Meteor)
+   * para traducir animes aplanados en 1 temporada en TMDB (ej. Jujutsu Kaisen, Demon Slayer, Frieren)
+   * y evitar colisiones de numeración en Temporada 0 (OVAs/Especiales).
+   */
+  async getCinemetaSeriesVideos(imdbId) {
+    if (!imdbId || !String(imdbId).startsWith('tt')) return [];
+    const key = String(imdbId).toLowerCase();
+    const cached = this.cinemetaCache.get(key);
+    if (cached && Date.now() < cached.expiresAt) return cached.videos;
+    try {
+      const url = `https://v3-cinemeta.strem.io/meta/series/${encodeURIComponent(imdbId)}.json`;
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': this.getConfig().extUserAgent },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        this.cinemetaCache.set(key, { expiresAt: Date.now() + 2 * 60_000, videos: [] });
+        return [];
+      }
+      const data = await res.json();
+      const raw = Array.isArray(data?.meta?.videos) ? data.meta.videos : [];
+      const videos = raw
+        .map((v) => ({
+          season: Number.parseInt(String(v?.season ?? -1), 10),
+          episode: Number.parseInt(String(v?.episode ?? -1), 10),
+          released: String(v?.released || '').slice(0, 10),
+          name: String(v?.name || v?.title || '').trim(),
+        }))
+        .filter((v) => Number.isFinite(v.season) && v.season >= 0 && Number.isFinite(v.episode) && v.episode > 0);
+      this.cinemetaCache.set(key, { expiresAt: Date.now() + 6 * 3600_000, videos });
+      return videos;
+    } catch {
+      this.cinemetaCache.set(key, { expiresAt: Date.now() + 2 * 60_000, videos: [] });
+      return [];
+    }
   }
 
   #extHeaders(extra = {}) {

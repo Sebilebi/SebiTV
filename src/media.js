@@ -1520,6 +1520,8 @@ export async function fetchExternalSpanishSubtitle({
   tmdbId,
   seasonNumber,
   episodeNumber,
+  imdbSeasonNumber = null,
+  imdbEpisodeNumber = null,
   destVideoPath,
   releaseName = '',
   localSubtitleCandidates = [],
@@ -1529,6 +1531,8 @@ export async function fetchExternalSpanishSubtitle({
 }) {
   const baseNoExt = destVideoPath.slice(0, destVideoPath.length - path.extname(destVideoPath).length);
   const signal = AbortSignal.timeout(60000);
+  const remoteSeason = imdbSeasonNumber ?? seasonNumber;
+  const remoteEpisode = imdbEpisodeNumber ?? episodeNumber;
 
   const local = findLocalEpisodeSpanishSubtitle(dataDir, tmdbId, seasonNumber, episodeNumber);
   if (local) {
@@ -1544,9 +1548,9 @@ export async function fetchExternalSpanishSubtitle({
     url.searchParams.set('api_key', subdlApiKey);
     if (imdbId) url.searchParams.set('imdb_id', imdbId);
     else if (tmdbId) url.searchParams.set('tmdb_id', String(tmdbId));
-    if (seasonNumber !== undefined && seasonNumber !== null) {
-      url.searchParams.set('season_number', String(seasonNumber));
-      url.searchParams.set('episode_number', String(episodeNumber));
+    if (remoteSeason !== undefined && remoteSeason !== null) {
+      url.searchParams.set('season_number', String(remoteSeason));
+      url.searchParams.set('episode_number', String(remoteEpisode));
       url.searchParams.set('type', 'tv');
     } else {
       url.searchParams.set('type', 'movie');
@@ -1607,8 +1611,8 @@ export async function fetchExternalSpanishSubtitle({
   // 2. OpenSubtitles v3 público (sin API Key, por IMDb ID exacto)
   const osv3 = await fetchOpenSubtitlesV3Spanish({
     imdbId,
-    seasonNumber,
-    episodeNumber,
+    seasonNumber: remoteSeason,
+    episodeNumber: remoteEpisode,
     releaseName,
     fetchImpl,
     signal,

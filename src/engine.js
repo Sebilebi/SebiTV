@@ -23,6 +23,7 @@ import {
   selectEpisodeFileFromTorrent,
   selectMovieFileFromTorrent,
   cleanSearchQueryTitle,
+  resolveBroadcastEpisodeCoords,
 } from './scorer.js';
 import { getPreferences, summarizeProfileRule, inspectReleaseLanguages } from './preferences.js';
 import { mergeMagnetTrackers } from './indexers.js';
@@ -189,6 +190,9 @@ export class SebiEngine {
     this.autoRetryCounts = new Map(); // 'ep:id' | 'mov:id' -> number
     this.stateSanitizedOnce = false;
     this.queueDrainRunning = false;
+    this.syncActiveRunning = false;
+    this.finalizingEpisodeIds = new Set();
+    this.finalizingMovieIds = new Set();
     this.qbitNoSeedConfigured = false;
     this.lastCompletedCleanupMs = 0;
     this.hashToExtId = new Map(); // infoHash -> extId/sinsitioId
@@ -1124,6 +1128,19 @@ export class SebiEngine {
     return idx >= 0 ? idx + 1 : null;
   }
 
+  async #resolveEpisodeBroadcastCoords(item, ep) {
+    const allEps = this.db.getEpisodesByItem(item.id);
+    const shouldQueryCinemeta = Boolean(
+      item?.imdb_id &&
+        typeof this.indexers?.getCinemetaSeriesVideos === 'function' &&
+        (item.is_anime || ep.season_number === 0)
+    );
+    const cmVideos = shouldQueryCinemeta
+      ? await this.indexers.getCinemetaSeriesVideos(item.imdb_id).catch(() => [])
+      : [];
+    return resolveBroadcastEpisodeCoords(ep, allEps, cmVideos, { isAnime: Boolean(item.is_anime) });
+  }
+
   async #enrichLiveUdpSeeders(merged, { zeroSeedImdbPool = [], scoreCtx = null, isLupa = false } = {}) {
     if (typeof this.indexers?.scrapeUdpSeeders !== 'function') return merged;
 
@@ -1258,21 +1275,30 @@ export class SebiEngine {
     const e2 = pad2(ep.episode_number);
     const seasonRelEp = this.#computeSeasonRelEp(item.id, ep);
     const allSeasons = this.db.getSeasonsByItem(item.id);
-    const totalRegularSeasons = allSeasons.filter((s) => s.season_number > 0).length;
+    const coords = await this.#resolveEpisodeBroadcastCoords(item, ep);
+    const effSeason = coords.imdbSeason;
+    const effEp = coords.imdbEpisode;
+    const effS2 = pad2(effSeason);
+    const effE2 = pad2(effEp);
+    const totalRegularSeasons = Math.max(
+      allSeasons.filter((s) => s.season_number > 0).length,
+      coords.effectiveTotalSeasons || 0
+    );
     const seasonTitle = allSeasons.find((s) => s.season_number === ep.season_number)?.title || '';
+    const episodeYear = ep.air_date ? Number.parseInt(String(ep.air_date).slice(0, 4), 10) || null : null;
 
     const tasks = [];
     const imdbTaggedResults = [];
 
-    // 1. Indexador directo por IMDb ID + capítulo exacto (soportando numeración continua tipo One Piece S23E1180 -> 23:25 y 1:1180)
-    if (item.imdb_id) {
+    // 1. Indexador directo por IMDb ID + capítulo exacto (usando coordenadas de emisión reales de Cinemeta si TMDB aplanó temporadas)
+    if (item.imdb_id && coords.allowImdbLookup !== false) {
       tasks.push(
         this.indexers
           .searchTorrentioByImdb({
             imdbId: item.imdb_id,
             mediaType: 'tv',
-            seasonNumber: ep.season_number,
-            episodeNumber: ep.episode_number,
+            seasonNumber: effSeason,
+            episodeNumber: effEp,
           })
           .then((r) => {
             imdbTaggedResults.push(...r);
@@ -1285,8 +1311,8 @@ export class SebiEngine {
             .searchPeerflixByImdb({
               imdbId: item.imdb_id,
               mediaType: 'tv',
-              seasonNumber: ep.season_number,
-              episodeNumber: ep.episode_number,
+              seasonNumber: effSeason,
+              episodeNumber: effEp,
             })
             .then((r) => {
               imdbTaggedResults.push(...r);
@@ -1300,8 +1326,8 @@ export class SebiEngine {
             .searchTorrentsDbByImdb({
               imdbId: item.imdb_id,
               mediaType: 'tv',
-              seasonNumber: ep.season_number,
-              episodeNumber: ep.episode_number,
+              seasonNumber: effSeason,
+              episodeNumber: effEp,
             })
             .then((r) => {
               imdbTaggedResults.push(...r);
@@ -1315,8 +1341,8 @@ export class SebiEngine {
             .searchMeteorByImdb({
               imdbId: item.imdb_id,
               mediaType: 'tv',
-              seasonNumber: ep.season_number,
-              episodeNumber: ep.episode_number,
+              seasonNumber: effSeason,
+              episodeNumber: effEp,
             })
             .then((r) => {
               imdbTaggedResults.push(...r);
@@ -1329,8 +1355,8 @@ export class SebiEngine {
           this.indexers
             .searchEztvByImdb({
               imdbId: item.imdb_id,
-              seasonNumber: ep.season_number,
-              episodeNumber: ep.episode_number,
+              seasonNumber: effSeason,
+              episodeNumber: effEp,
             })
             .then((r) => {
               imdbTaggedResults.push(...r);
@@ -1338,7 +1364,7 @@ export class SebiEngine {
             })
         );
       }
-      if (seasonRelEp && seasonRelEp !== ep.episode_number) {
+      if (seasonRelEp && seasonRelEp !== ep.episode_number && !coords.remapped) {
         tasks.push(
           this.indexers
             .searchTorrentioByImdb({
@@ -1417,7 +1443,7 @@ export class SebiEngine {
         tasks.push(this.indexers.searchNyaa(`${primary} OVA`));
         tasks.push(this.indexers.searchNyaa(`${primary} OAD`));
         tasks.push(this.indexers.searchNyaa(`${primary} Special`));
-        tasks.push(this.indexers.searchNyaa(`${primary} S00E${e2}`));
+        tasks.push(this.indexers.searchNyaa(`${primary} S00E${effE2}`));
         tasks.push(this.indexers.searchNyaaNonEnglish(`${primary} OVA`));
         tasks.push(this.indexers.searchKnaben(`${primary} OVA`));
         if (typeof this.indexers.searchNekoBt === 'function') {
@@ -1431,20 +1457,27 @@ export class SebiEngine {
         tasks.push(this.indexers.searchNyaa(`Erai-raws ${primary} ${epNumPad}`));
         tasks.push(this.indexers.searchNyaa(`${primary} ${epNumPad} Multi`));
         tasks.push(this.indexers.searchNyaa(`${primary} EP${epNumPad}`));
-        tasks.push(this.indexers.searchNyaa(`${primary} S${s2}E${e2}`));
+        tasks.push(this.indexers.searchNyaa(`${primary} S${effS2}E${effE2}`));
         if (epNum3 !== epNumPad) {
           tasks.push(this.indexers.searchNyaa(`${primary} ${epNum3}`));
         }
         tasks.push(this.indexers.searchNyaaNonEnglish(`${primary} ${epNumPad}`));
-        if (seasonRelEp && seasonRelEp !== ep.episode_number) {
+        if (seasonRelEp && seasonRelEp !== ep.episode_number && !coords.remapped) {
           tasks.push(this.indexers.searchNyaa(`${primary} S${s2}E${pad2(seasonRelEp)}`));
-        } else if (ep.season_number > 1 && ep.season_number <= 8) {
-          const ord = englishOrdinal(ep.season_number);
-          tasks.push(this.indexers.searchNyaa(`${primary} ${ord} Season ${e2}`));
+        } else if (effSeason > 1 && effSeason <= 8) {
+          const ord = englishOrdinal(effSeason);
+          tasks.push(this.indexers.searchNyaa(`${primary} ${ord} Season ${effE2}`));
+          tasks.push(this.indexers.searchNyaa(`${primary} Season ${effSeason} Batch`));
+          if (episodeYear && item.year && episodeYear > item.year) {
+            tasks.push(this.indexers.searchNyaa(`${primary} ${episodeYear} ${effE2}`));
+          }
         }
         tasks.push(this.indexers.searchNyaa(`${primary} Batch`));
         if (typeof this.indexers.searchNekoBt === 'function') {
           tasks.push(this.indexers.searchNekoBt(`${primary} ${epNumPad}`));
+          if (effSeason > 1) {
+            tasks.push(this.indexers.searchNekoBt(`${primary} S${effS2}E${effE2}`));
+          }
           tasks.push(this.indexers.searchNekoBt(primary));
         }
         if (typeof this.indexers.searchTorrentsCsv === 'function') {
@@ -1454,7 +1487,7 @@ export class SebiEngine {
         tasks.push(this.indexers.searchKnaben(`${esTitle} Castellano`));
         tasks.push(this.indexers.searchApibay(`${esTitle} Castellano`));
         tasks.push(this.indexers.searchExt({ query: `${primary} ${epNumPad}`, category: 7 }));
-        tasks.push(this.indexers.searchExt({ query: `${primary} S${s2}E${e2}`, category: 7 }));
+        tasks.push(this.indexers.searchExt({ query: `${primary} S${effS2}E${effE2}`, category: 7 }));
         tasks.push(this.indexers.searchExt({ query: `${esTitle} Castellano`, category: 2 }));
         tasks.push(this.indexers.searchProwlarr(`${primary} ${epNumPad}`, [5070, 5000]));
       }
@@ -1553,17 +1586,15 @@ export class SebiEngine {
       accepted: 0,
     };
 
-    const episodeYear = ep.air_date ? Number.parseInt(String(ep.air_date).slice(0, 4), 10) || null : null;
-
     const scoredNormal = scoreAndFilterCandidates(allNormal, {
       isAnime: Boolean(item.is_anime),
       mediaType: 'tv',
       acceptedTitles: titles,
       year: item.year,
-      seasonNumber: ep.season_number,
-      episodeNumber: ep.episode_number,
+      seasonNumber: effSeason,
+      episodeNumber: effEp,
       absNumber: ep.abs_number,
-      seasonRelEp,
+      seasonRelEp: coords.remapped ? null : seasonRelEp,
       totalRegularSeasons,
       seasonTitle,
       episodeTitle: ep.title,
@@ -1581,10 +1612,10 @@ export class SebiEngine {
       mediaType: 'tv',
       acceptedTitles: titles,
       year: item.year,
-      seasonNumber: ep.season_number,
-      episodeNumber: ep.episode_number,
+      seasonNumber: effSeason,
+      episodeNumber: effEp,
       absNumber: ep.abs_number,
-      seasonRelEp,
+      seasonRelEp: coords.remapped ? null : seasonRelEp,
       totalRegularSeasons,
       seasonTitle,
       episodeTitle: ep.title,
@@ -1622,10 +1653,10 @@ export class SebiEngine {
           mediaType: 'tv',
           acceptedTitles: titles,
           year: item.year,
-          seasonNumber: ep.season_number,
-          episodeNumber: ep.episode_number,
+          seasonNumber: effSeason,
+          episodeNumber: effEp,
           absNumber: ep.abs_number,
-          seasonRelEp,
+          seasonRelEp: coords.remapped ? null : seasonRelEp,
           totalRegularSeasons,
           seasonTitle,
           episodeTitle: ep.title,
@@ -2096,6 +2127,10 @@ export class SebiEngine {
     });
 
     const seasonRelEp = this.#computeSeasonRelEp(item.id, ep);
+    const coords = await this.#resolveEpisodeBroadcastCoords(item, ep);
+    const effSeason = coords.imdbSeason;
+    const effEp = coords.imdbEpisode;
+    const episodeYear = ep.air_date ? Number.parseInt(String(ep.air_date).slice(0, 4), 10) || null : null;
 
     // 1. ¿Existe ya un Pack de esta misma serie/temporada cargado en otro capítulo que contenga este episodio?
     if (!manualCandidate) {
@@ -2114,11 +2149,12 @@ export class SebiEngine {
         try {
           const files = await this.qbit.getTorrentFiles(row.torrent_hash);
           const matchedFile = selectEpisodeFileFromTorrent(files, {
-            seasonNumber: ep.season_number,
-            episodeNumber: ep.episode_number,
+            seasonNumber: effSeason,
+            episodeNumber: effEp,
             absNumber: ep.abs_number,
-            seasonRelEp,
+            seasonRelEp: coords.remapped ? null : seasonRelEp,
             isAnime: Boolean(item.is_anime),
+            episodeYear,
           });
           if (matchedFile) {
             this.db.updateEpisodeState(ep.id, {
@@ -2284,11 +2320,12 @@ export class SebiEngine {
         }
 
         const targetFile = selectEpisodeFileFromTorrent(files, {
-          seasonNumber: ep.season_number,
-          episodeNumber: ep.episode_number,
+          seasonNumber: effSeason,
+          episodeNumber: effEp,
           absNumber: ep.abs_number,
-          seasonRelEp,
+          seasonRelEp: coords.remapped ? null : seasonRelEp,
           isAnime: Boolean(item.is_anime),
+          episodeYear,
           hintFileIndex: cand.hintFileIndex ?? null,
         });
 
@@ -2883,6 +2920,16 @@ export class SebiEngine {
   }
 
   async syncActiveDownloads() {
+    if (this.syncActiveRunning) return;
+    this.syncActiveRunning = true;
+    try {
+      await this.#syncActiveDownloadsUnlocked();
+    } finally {
+      this.syncActiveRunning = false;
+    }
+  }
+
+  async #syncActiveDownloadsUnlocked() {
     const cfg = this.getConfig();
     const activeEps = this.db.getActiveEpisodeDownloads()
       .filter((e) => e.status === 'processing' || (e.status === 'downloading' && e.torrent_hash));
@@ -2953,12 +3000,20 @@ export class SebiEngine {
       ].includes(tor.state);
       const stallKey = `ep:${ep.id}:${ep.torrent_hash.toLowerCase()}`;
       const dlSpeed = tor.dlspeed || 0;
-      const isStuckAtZero = !isSeedingState && rawProg < 0.005 && dlSpeed < 240 * 1024;
+      const packPeersActive =
+        Boolean(ep.torrent_is_pack) &&
+        dlSpeed >= 100 * 1024 &&
+        this.db.countOtherActiveDownloadsUsingHash(ep.torrent_hash, ep.id) > 0;
+      const isStuckAtZero = !isSeedingState && !packPeersActive && rawProg < 0.001 && dlSpeed < 25 * 1024;
       const isDeadStalled =
-        !isSeedingState && rawProg < 0.998 && (isStuckAtZero || tor.state === 'stalledDL' || dlSpeed < 15 * 1024);
+        !isSeedingState &&
+        !packPeersActive &&
+        rawProg < 0.998 &&
+        (isStuckAtZero || tor.state === 'stalledDL' || dlSpeed < 15 * 1024);
       const isSlowCrawl =
         !isSeedingState &&
         !isDeadStalled &&
+        !packPeersActive &&
         !ep.manual_override &&
         !this.noAltSlowKeys.has(stallKey) &&
         rawProg < 0.45 &&
@@ -3021,6 +3076,30 @@ export class SebiEngine {
         const rejectedSet = new Set(JSON.parse(ep.rejected_hashes_json || '[]').map((h) => String(h).toLowerCase()));
         this.#addRejectedKey(rejectedSet, ep.torrent_hash);
         const oldHash = ep.torrent_hash;
+        const otherActiveEps =
+          this.db.db
+            .prepare(
+              "SELECT COUNT(*) AS cnt FROM episodes WHERE id != ? AND status IN ('searching', 'downloading', 'processing')"
+            )
+            .get(ep.id)?.cnt || 0;
+        if (otherActiveEps >= 3) {
+          this.db.updateEpisodeState(ep.id, {
+            status: 'queued',
+            statusMessage: 'En cola (probando alternativa)',
+            downloadSpeed: 0,
+            torrentHash: null,
+            torrentFileIndex: null,
+            rejectedHashesJson: JSON.stringify([...rejectedSet]),
+          });
+          if (
+            this.db.countOtherActiveDownloadsUsingHash(oldHash, ep.id) === 0 &&
+            this.db.countOtherActiveMovieDownloadsUsingHash(oldHash, -1) === 0
+          ) {
+            await this.qbit.deleteTorrent(oldHash, true).catch(() => {});
+          }
+          this.#drainQueuedEpisodes();
+          continue;
+        }
         this.db.updateEpisodeState(ep.id, {
           status: 'missing',
           torrentHash: null,
@@ -3092,7 +3171,7 @@ export class SebiEngine {
       ].includes(tor.state);
       const stallKey = `mov:${movie.id}:${movie.torrent_hash.toLowerCase()}`;
       const dlSpeed = tor.dlspeed || 0;
-      const isStuckAtZero = !isSeedingState && rawProg < 0.005 && dlSpeed < 240 * 1024;
+      const isStuckAtZero = !isSeedingState && rawProg < 0.001 && dlSpeed < 25 * 1024;
       const isDeadStalled =
         !isSeedingState && rawProg < 0.998 && (isStuckAtZero || tor.state === 'stalledDL' || dlSpeed < 15 * 1024);
       const isSlowCrawl =
@@ -3180,6 +3259,8 @@ export class SebiEngine {
   }
 
   async #finalizeEpisodeDownload(ep, targetFile, cfg, torrentFiles = []) {
+    if (this.finalizingEpisodeIds.has(ep.id)) return;
+    this.finalizingEpisodeIds.add(ep.id);
     const item = this.db.getCatalogItemById(ep.item_id);
     logger.info(
       'MEDIA',
@@ -3202,6 +3283,7 @@ export class SebiEngine {
 
     const srcPath = path.join(cfg.downloadsRoot, targetFile.name);
     if (!fs.existsSync(srcPath)) {
+      this.finalizingEpisodeIds.delete(ep.id);
       logger.error('MEDIA', 'episode.file_missing', `Archivo descargado no encontrado en ${srcPath}`, {
         episodeId: ep.id,
         srcPath,
@@ -3349,6 +3431,7 @@ export class SebiEngine {
               })
               .map((f) => path.join(cfg.downloadsRoot, f.name)),
           ].filter((p) => fs.existsSync(p));
+          const subCoords = await this.#resolveEpisodeBroadcastCoords(item, ep);
           const extSub = await fetchExternalSpanishSubtitle({
             dataDir: cfg.dataDir,
             subdlApiKey: cfg.subdlApiKey,
@@ -3356,6 +3439,8 @@ export class SebiEngine {
             tmdbId: item.tmdb_id,
             seasonNumber: ep.season_number,
             episodeNumber: ep.episode_number,
+            imdbSeasonNumber: subCoords.allowImdbLookup !== false ? subCoords.imdbSeason : ep.season_number,
+            imdbEpisodeNumber: subCoords.allowImdbLookup !== false ? subCoords.imdbEpisode : ep.episode_number,
             destVideoPath: destPath,
             releaseName: targetFile.name,
             localSubtitleCandidates,
@@ -3479,11 +3564,14 @@ export class SebiEngine {
       await this.jellyfin.refreshLibraries();
       this.#drainQueuedEpisodes();
     } finally {
+      this.finalizingEpisodeIds.delete(ep.id);
       prepared?.cleanup?.();
     }
   }
 
   async #finalizeMovieDownload(movie, movieFile, cfg, torrentFiles = []) {
+    if (this.finalizingMovieIds.has(movie.id)) return;
+    this.finalizingMovieIds.add(movie.id);
     this.db.updateMovieDownloadState(movie.id, {
       status: 'processing',
       progress: Math.floor((movieFile.progress || 0) * 100),
@@ -3494,6 +3582,7 @@ export class SebiEngine {
 
     const srcPath = path.join(cfg.downloadsRoot, movieFile.name);
     if (!fs.existsSync(srcPath)) {
+      this.finalizingMovieIds.delete(movie.id);
       this.db.updateMovieDownloadState(movie.id, {
         status: 'error',
         statusMessage: `Archivo no encontrado en ${srcPath}`,
@@ -3771,6 +3860,7 @@ export class SebiEngine {
 
       await this.jellyfin.refreshLibraries();
     } finally {
+      this.finalizingMovieIds.delete(movie.id);
       prepared?.cleanup?.();
     }
   }
@@ -4211,7 +4301,15 @@ export class SebiEngine {
                  WHERE status IN ('searching', 'downloading', 'processing')`
               )
               .get()?.cnt || 0;
-          if (activeTorrentsCount >= 3) break;
+          const activeEpisodesCount =
+            this.db.db
+              .prepare(
+                `SELECT COUNT(*) AS cnt
+                 FROM episodes
+                 WHERE status IN ('searching', 'downloading', 'processing')`
+              )
+              .get()?.cnt || 0;
+          if (activeTorrentsCount >= 3 || activeEpisodesCount >= 4) break;
 
           const nextEp = this.db.db
             .prepare(

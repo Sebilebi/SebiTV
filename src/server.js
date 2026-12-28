@@ -1144,7 +1144,10 @@ export function createSebiApp() {
       // 11. Cola activa de descargas en tiempo real (filtrada por el usuario que la solicitó)
       if (req.method === 'GET' && pathname === '/api/downloads/active') {
         const callerUid = await resolveCallerUserId(req, url);
-        await engine.syncActiveDownloads();
+        await Promise.race([
+          engine.syncActiveDownloads().catch(() => {}),
+          new Promise((r) => setTimeout(r, 800)),
+        ]);
         const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : null;
         const eps = db
           .getActiveEpisodeDownloads()

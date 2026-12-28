@@ -19,7 +19,13 @@ import {
   parseTorrentioStreams,
 } from '../src/indexers.js';
 import { QbitClient } from '../src/qbit.js';
-import { matchesTitle, scoreAndFilterCandidates, selectEpisodeFileFromTorrent, selectMovieFileFromTorrent } from '../src/scorer.js';
+import {
+  matchesTitle,
+  resolveBroadcastEpisodeCoords,
+  scoreAndFilterCandidates,
+  selectEpisodeFileFromTorrent,
+  selectMovieFileFromTorrent,
+} from '../src/scorer.js';
 import { getPreferences, inspectReleaseLanguages, normalizeSebiMejora, savePreferences, SEBIMEJORA_OPTIONS } from '../src/preferences.js';
 import {
   assertValidProbedVideo,
@@ -7862,4 +7868,276 @@ test('v1.9.7 (Reporte #7 La guerra de los mundos 2025): lee Matroska LanguageIET
     hashes.indexOf('ae4fd2db160e474575143a805ab767c1d8da0721') < hashes.indexOf('da78b14b1df21883eda2569df0b091a51358c8b0'),
     'Wolfmax4k (2025) verificado Castellano debe priorizarse sobre un mega-MULTI internacional (AOC) sin etiqueta Castellano'
   );
+});
+
+test('v1.9.10 (Jujutsu Kaisen completo): mapeo TMDB 1 temporada -> Cinemeta T1/T2/T3 y S00, bloqueo de arco S3 en T1 y películas en S00, y límite de concurrencia en packs', async () => {
+  // 1. Mapa Cinemeta real de Jujutsu Kaisen (S0 + S1:24 + S2:23 + S3:12 + S4:1 placeholder sin emitir)
+  const cmVideos = [
+    { season: 0, episode: 1, released: '2021-01-08', name: "New Year's Special" },
+    { season: 0, episode: 2, released: '2021-12-23', name: 'Jujutsu Kaisen 0' },
+    { season: 0, episode: 3, released: '2023-08-10', name: 'Pillow Talk (1)' },
+    { season: 0, episode: 4, released: '2023-08-17', name: 'Pillow Talk (2)' },
+    { season: 0, episode: 6, released: '2025-11-06', name: 'JUJUTSU KAISEN: Execution' },
+    { season: 0, episode: 7, released: '2025-05-29', name: 'Jujutsu Kaisen: Hidden Inventory / Premature Death - The Movie' },
+    { season: 0, episode: 8, released: '2026-02-19', name: 'The Culling Game Special Episode' },
+  ];
+  const allTmdbEps = [];
+  for (let i = 1; i <= 24; i++) {
+    const d = new Date(Date.UTC(2020, 9, 3) + (i - 1) * 7 * 86400_000).toISOString().slice(0, 10);
+    cmVideos.push({ season: 1, episode: i, released: d, name: `S1 Ep ${i}` });
+    allTmdbEps.push({ season_number: 1, episode_number: i, abs_number: i, air_date: d, title: `Ep ${i}` });
+  }
+  for (let i = 1; i <= 23; i++) {
+    const d = new Date(Date.UTC(2023, 6, 6) + (i - 1) * 7 * 86400_000).toISOString().slice(0, 10);
+    cmVideos.push({ season: 2, episode: i, released: d, name: `S2 Ep ${i}` });
+    allTmdbEps.push({ season_number: 1, episode_number: 24 + i, abs_number: 24 + i, air_date: d, title: `Ep ${24 + i}` });
+  }
+  for (let i = 1; i <= 12; i++) {
+    const d = new Date(Date.UTC(2026, 0, 9) + (i - 1) * 7 * 86400_000).toISOString().slice(0, 10);
+    cmVideos.push({ season: 3, episode: i, released: d, name: `S3 Ep ${i}` });
+    allTmdbEps.push({ season_number: 1, episode_number: 47 + i, abs_number: 47 + i, air_date: d, title: `Ep ${47 + i}` });
+  }
+  cmVideos.push({ season: 4, episode: 1, released: '', name: 'Episode 1' });
+
+  // 1a. Mapeo con Cinemeta: T1 (1..24), T2 (25..47 -> 2:1..23), T3 (48..59 -> 3:1..12)
+  const c1 = resolveBroadcastEpisodeCoords(allTmdbEps[3], allTmdbEps, cmVideos, { isAnime: true });
+  assert.deepEqual({ s: c1.imdbSeason, e: c1.imdbEpisode, tot: c1.effectiveTotalSeasons, rem: c1.remapped }, { s: 1, e: 4, tot: 3, rem: false });
+
+  const c25 = resolveBroadcastEpisodeCoords(allTmdbEps[24], allTmdbEps, cmVideos, { isAnime: true });
+  assert.deepEqual({ s: c25.imdbSeason, e: c25.imdbEpisode, tot: c25.effectiveTotalSeasons, rem: c25.remapped }, { s: 2, e: 1, tot: 3, rem: true });
+
+  const c47 = resolveBroadcastEpisodeCoords(allTmdbEps[46], allTmdbEps, cmVideos, { isAnime: true });
+  assert.deepEqual({ s: c47.imdbSeason, e: c47.imdbEpisode, tot: c47.effectiveTotalSeasons, rem: c47.remapped }, { s: 2, e: 23, tot: 3, rem: true });
+
+  const c48 = resolveBroadcastEpisodeCoords(allTmdbEps[47], allTmdbEps, cmVideos, { isAnime: true });
+  assert.deepEqual({ s: c48.imdbSeason, e: c48.imdbEpisode, tot: c48.effectiveTotalSeasons, rem: c48.remapped }, { s: 3, e: 1, tot: 3, rem: true });
+
+  const c59 = resolveBroadcastEpisodeCoords(allTmdbEps[58], allTmdbEps, cmVideos, { isAnime: true });
+  assert.deepEqual({ s: c59.imdbSeason, e: c59.imdbEpisode, tot: c59.effectiveTotalSeasons, rem: c59.remapped }, { s: 3, e: 12, tot: 3, rem: true });
+
+  // 1b. Respaldo offline por saltos de fecha >= 120 días sin Cinemeta
+  const off25 = resolveBroadcastEpisodeCoords(allTmdbEps[24], allTmdbEps, [], { isAnime: true });
+  assert.deepEqual({ s: off25.imdbSeason, e: off25.imdbEpisode, tot: off25.effectiveTotalSeasons }, { s: 2, e: 1, tot: 3 });
+  const off59 = resolveBroadcastEpisodeCoords(allTmdbEps[58], allTmdbEps, [], { isAnime: true });
+  assert.deepEqual({ s: off59.imdbSeason, e: off59.imdbEpisode, tot: off59.effectiveTotalSeasons }, { s: 3, e: 12, tot: 3 });
+
+  // 1c. Temporada 0: bloquear colisiones con películas y remapear S00E10 -> 0:8
+  const s0e1 = resolveBroadcastEpisodeCoords(
+    { season_number: 0, episode_number: 1, air_date: '2021-01-09', title: 'Especial de año nuevo' },
+    allTmdbEps,
+    cmVideos,
+    { isAnime: true }
+  );
+  assert.equal(s0e1.allowImdbLookup, true);
+  assert.equal(s0e1.imdbEpisode, 1);
+
+  const s0e2 = resolveBroadcastEpisodeCoords(
+    { season_number: 0, episode_number: 2, air_date: '2023-07-01', title: 'Movie & Season 2 Pre-Broadcast Special' },
+    allTmdbEps,
+    cmVideos,
+    { isAnime: true }
+  );
+  assert.equal(s0e2.allowImdbLookup, false, 'S00E02 Pre-Broadcast Special no debe consultar 0:2 (Película JJK 0 en Cinemeta)');
+
+  const s0e7 = resolveBroadcastEpisodeCoords(
+    { season_number: 0, episode_number: 7, air_date: '2024-03-20', title: 'Gokumonkyō Saikoro Talk 2' },
+    allTmdbEps,
+    cmVideos,
+    { isAnime: true }
+  );
+  assert.equal(s0e7.allowImdbLookup, false, 'S00E07 Saikoro Talk 2 no debe consultar 0:7 (Película Hidden Inventory)');
+
+  const s0e10 = resolveBroadcastEpisodeCoords(
+    { season_number: 0, episode_number: 10, air_date: '2026-02-20', title: 'JUJUTSU KAISEN The Culling Game Special Episode' },
+    allTmdbEps,
+    cmVideos,
+    { isAnime: true }
+  );
+  assert.equal(s0e10.allowImdbLookup, true);
+  assert.equal(s0e10.imdbEpisode, 8);
+  assert.equal(s0e10.remapped, true);
+
+  // 2. Scorer: S01E04 debe rechazar "Shimetsu Kaiyuu - Zenpen - 04" (incluso con totalRegularSeasons=1)
+  const jjkTitles = ['Jujutsu Kaisen', 'JUJUTSU KAISEN', 'Sorcery Fight', 'JJK'];
+  const s1e4Scored = scoreAndFilterCandidates(
+    [
+      {
+        source: 'nyaa.si',
+        title: '[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 04 [1080p CR WEB-DL AVC AAC][MultiSub][1C6CDF27]',
+        seeders: 150,
+        sizeBytes: 1.6e9,
+        infoHash: 'b6ffc3946738bfc3c890676e53e07212b45831df',
+      },
+      {
+        source: 'nyaa.si',
+        title: '[Judas] Jujutsu Kaisen (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)',
+        seeders: 340,
+        sizeBytes: 8.5e9,
+        infoHash: 'd7ab19032670b9de22e83df9cb26358cb4005df2',
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: jjkTitles,
+      year: 2020,
+      seasonNumber: 1,
+      episodeNumber: 4,
+      absNumber: 4,
+      totalRegularSeasons: 1,
+      episodeYear: 2020,
+    }
+  );
+  assert.deepEqual(
+    s1e4Scored.map((c) => c.infoHash),
+    ['d7ab19032670b9de22e83df9cb26358cb4005df2'],
+    'S01E04 jamás debe aceptar Shimetsu Kaiyuu - Zenpen - 04 (Temporada 3)'
+  );
+
+  // 3. Scorer: S02E01 (abs=25) rechaza Season 1 Batch y acepta S02 / (2023) - 01 / (25-47)
+  const s2e1Scored = scoreAndFilterCandidates(
+    [
+      {
+        source: 'nyaa.si',
+        title: '[Judas] Jujutsu Kaisen (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)',
+        seeders: 340,
+        sizeBytes: 8.5e9,
+        infoHash: 'd7ab19032670b9de22e83df9cb26358cb4005df2',
+      },
+      {
+        source: 'nyaa.si',
+        title: '[CameEsp] Jujutsu Kaisen (2023) - 01 [1080p][ESP-ENG][mkv]',
+        seeders: 40,
+        sizeBytes: 1.4e9,
+        infoHash: '1111111111111111111111111111111111111111',
+      },
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title: 'Torrentio 1080p — [Judas] Jujutsu Kaisen (Season 2) [1080p][HEVC x265 10bit][Multi-Subs] | [Judas] Jujutsu Kaisen - S02E01.mkv | 👤 210 💾 450 MB ⚙️ NyaaSi | Multi Subs',
+        seeders: 210,
+        sizeBytes: 450e6,
+        infoHash: '2222222222222222222222222222222222222222',
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: jjkTitles,
+      year: 2020,
+      seasonNumber: 2,
+      episodeNumber: 1,
+      absNumber: 25,
+      totalRegularSeasons: 3,
+      episodeYear: 2023,
+    }
+  );
+  assert.equal(s2e1Scored.some((c) => c.infoHash === 'd7ab19032670b9de22e83df9cb26358cb4005df2'), false, 'Season 1 Batch bloqueado en T2');
+  assert.equal(s2e1Scored.length, 2, 'T2 acepta Season 2 y (2023) - 01');
+
+  // 4. Scorer: S03E05 (abs=52) rechaza Season 1 Batch y acepta Shimetsu Kaiyuu 05 de Meteor + Season 3
+  const s3e5Scored = scoreAndFilterCandidates(
+    [
+      {
+        source: 'nyaa.si',
+        title: '[Judas] Jujutsu Kaisen (Season 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)',
+        seeders: 340,
+        sizeBytes: 8.5e9,
+        infoHash: 'd7ab19032670b9de22e83df9cb26358cb4005df2',
+      },
+      {
+        source: 'meteor:Erai-raws',
+        matchedExactImdbEpisode: true,
+        title: 'Meteor — [Erai-raws] Jujutsu Kaisen - Shimetsu Kaiyuu - Zenpen - 05 [1080p CR WEB-DL AVC AAC][MultiSub].mkv | 🔊🌐 🇯🇵 | 💬🌐 🇪🇸 🇲🇽 🇬🇧',
+        seeders: 317,
+        sizeBytes: 1.4e9,
+        infoHash: '3333333333333333333333333333333333333333',
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: jjkTitles,
+      year: 2020,
+      seasonNumber: 3,
+      episodeNumber: 5,
+      absNumber: 52,
+      totalRegularSeasons: 3,
+      episodeYear: 2026,
+    }
+  );
+  assert.deepEqual(s3e5Scored.map((c) => c.infoHash), ['3333333333333333333333333333333333333333']);
+
+  // 5. Scorer Temporada 0: bloquear películas cinematográficas y S02SP1 en S00E10, permitir S3 - 07.5
+  const s0Scored = scoreAndFilterCandidates(
+    [
+      {
+        source: 'meteor:Judas',
+        matchedExactImdbEpisode: true,
+        title: 'Meteor — [Judas] Jujutsu Kaisen - Movie 01 - Jujutsu Kaisen 0 [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs].mkv | 🔊🌐 🇯🇵 | 💬🌐 🇪🇸',
+        seeders: 208,
+        sizeBytes: 1.6e9,
+        infoHash: '4444444444444444444444444444444444444444',
+      },
+      {
+        source: 'nyaa.si',
+        title: 'Jujutsu Kaisen S02SP1 1080p B-GLOBAL WEB-DL AAC2.0 H.264-Satoru (Specials 1) (Multi-Subs)',
+        seeders: 4,
+        sizeBytes: 500e6,
+        infoHash: '5555555555555555555555555555555555555555',
+      },
+      {
+        source: 'meteor:NanakoRaws',
+        matchedExactImdbEpisode: true,
+        title: 'Meteor — [NanakoRaws] Jujutsu Kaisen S3 - 07.5 (TBS TV 1080p HEVC AAC).mkv | 🔊🌐 🇯🇵 | 💬🌐 🇪🇸',
+        seeders: 12,
+        sizeBytes: 700e6,
+        infoHash: '6666666666666666666666666666666666666666',
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: jjkTitles,
+      year: 2020,
+      seasonNumber: 0,
+      episodeNumber: 8,
+      absNumber: null,
+      totalRegularSeasons: 3,
+      episodeTitle: 'JUJUTSU KAISEN The Culling Game Special Episode',
+      episodeYear: 2026,
+    }
+  );
+  assert.deepEqual(
+    s0Scored.map((c) => c.infoHash),
+    ['6666666666666666666666666666666666666666'],
+    'S00E10 debe rechazar Movie 0 y S02SP1 y aceptar el especial S3 - 07.5'
+  );
+
+  // 6. selectEpisodeFileFromTorrent: seleccionar - 05 en pack de arco S3 sin confundirlo con pack S01
+  const s3PackFiles = [
+    { index: 0, name: '[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 04 [1080p].mkv', size: 1.4e9 },
+    { index: 1, name: '[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 05 [1080p].mkv', size: 1.4e9 },
+  ];
+  const pickedS3 = selectEpisodeFileFromTorrent(s3PackFiles, {
+    seasonNumber: 3,
+    episodeNumber: 5,
+    absNumber: 52,
+    isAnime: true,
+    episodeYear: 2026,
+  });
+  assert.equal(pickedS3?.index, 1);
+
+  const s1PackFiles = [
+    { index: 0, name: '[Judas] Jujutsu Kaisen - S01E04.mkv', size: 400e6 },
+    { index: 1, name: '[Judas] Jujutsu Kaisen - S01E05.mkv', size: 400e6 },
+  ];
+  const wrongPick = selectEpisodeFileFromTorrent(s1PackFiles, {
+    seasonNumber: 3,
+    episodeNumber: 5,
+    absNumber: 52,
+    isAnime: true,
+    episodeYear: 2026,
+  });
+  assert.equal(wrongPick, null, 'Un pack explícito de S01 jamás debe seleccionarse al pedir S03E05');
 });

@@ -48,6 +48,226 @@ export function cleanSearchQueryTitle(title = '') {
     .trim();
 }
 
+function parseIsoDateMs(raw = '') {
+  const s = String(raw || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null;
+  const ms = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isStandaloneMovieSpecialTitle(title = '') {
+  const t = String(title || '').trim();
+  if (!t) return false;
+  if (/\b(pre[\s-]*broadcast|recap|resumen|talk|orchestra|fes\b|special|especial|ova|oad|preview|making|behind)\b/i.test(t)) {
+    return false;
+  }
+  return /\b(movie|film|pel[ií]cula|gekijou?[\s-]*ban)\b/i.test(t);
+}
+
+function isTheatricalMovieRelease(releaseTitle = '') {
+  const t = String(releaseTitle || '');
+  if (/\b(ova|oad|sp\s*\d|special\s+episode|recap|0?\d\.5)\b/i.test(t)) return false;
+  return /\b(movie\s*0*\d*|the\s+movie|film\s*0*\d*|films\s+\d|gekijou?[\s-]*ban|telesync|\bhdts\b|\bts\b|camrip|hdcam)\b/i.test(t);
+}
+
+function specialTitleWords(title = '') {
+  const stop = new Set([
+    'the', 'and', 'for', 'with', 'from', 'episode', 'episodio', 'special', 'especial',
+    'ova', 'oad', 'part', 'parte', 'season', 'temporada', 'movie', 'film', 'del', 'los', 'las', 'una',
+  ]);
+  return normalizeText(title)
+    .split(' ')
+    .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !stop.has(w));
+}
+
+/**
+ * Traduce las coordenadas TMDB de un episodio a sus coordenadas reales de emisión IMDb/TVDB
+ * (Cinemeta / Torrentio / Meteor / Nyaa) cuando TMDB aplana varias temporadas en Temporada 1
+ * (ej. Jujutsu Kaisen S01E25..E47 -> S02E01..E23, S01E48..E59 -> S03E01..E12; Demon Slayer; Frieren)
+ * o cuando la Temporada 0 (Especiales) de TMDB difiere de la de IMDb/TVDB.
+ */
+export function resolveBroadcastEpisodeCoords(ep, allEpisodes = [], cinemetaVideos = [], { isAnime = false } = {}) {
+  const tmdbSeason = Number(ep?.season_number ?? 1);
+  const tmdbEp = Number(ep?.episode_number ?? 1);
+  const absNum = Number(ep?.abs_number || (tmdbSeason > 0 ? tmdbEp : 0)) || null;
+  const epDateMs = parseIsoDateMs(ep?.air_date || ep?.airDate);
+
+  const tmdbRegularSeasonSet = new Set();
+  for (const e of allEpisodes || []) {
+    if (Number(e.season_number) > 0) tmdbRegularSeasonSet.add(Number(e.season_number));
+  }
+  const tmdbRegularSeasons = Math.max(tmdbRegularSeasonSet.size, tmdbSeason > 0 ? 1 : 0);
+
+  const cmVideos = Array.isArray(cinemetaVideos) ? cinemetaVideos : [];
+  const cmRegularBySeason = new Map();
+  for (const v of cmVideos) {
+    if (v.season > 0 && v.episode > 0) {
+      if (!cmRegularBySeason.has(v.season)) cmRegularBySeason.set(v.season, []);
+      cmRegularBySeason.get(v.season).push(v);
+    }
+  }
+  // Excluir temporadas futuras vacías de relleno ("Season 4: 1 ep sin fecha llamado Episode 1") al contar temporadas emitidas
+  const cmSeasonNums = [...cmRegularBySeason.keys()].sort((a, b) => a - b);
+  let cmActiveRegularSeasons = 0;
+  for (const sNum of cmSeasonNums) {
+    const list = cmRegularBySeason.get(sNum);
+    const isEmptyPlaceholder =
+      list.length === 1 && !list[0].released && /^episode\s*1$/i.test(String(list[0].name || ''));
+    if (!isEmptyPlaceholder) cmActiveRegularSeasons++;
+  }
+  const effectiveTotalFromCm = Math.max(tmdbRegularSeasons, cmActiveRegularSeasons);
+
+  // 1. Temporada 0 (OVAs / Especiales): emparejar con Cinemeta por fecha o título, nunca ciegamente por índice si choca con una película
+  if (tmdbSeason === 0) {
+    const cmSpecials = cmVideos.filter((v) => v.season === 0 && v.episode > 0);
+    if (cmSpecials.length > 0) {
+      const epIsMovie = isStandaloneMovieSpecialTitle(ep?.title || '');
+      const epWords = specialTitleWords(ep?.title || '');
+      const epWordSet = new Set(epWords);
+      let bestMatch = null;
+      let bestScore = 0;
+
+      for (const cm of cmSpecials) {
+        const cmIsMovie = isStandaloneMovieSpecialTitle(cm.name) || isTheatricalMovieRelease(cm.name);
+        if (cmIsMovie && !epIsMovie) continue;
+        const cmDateMs = parseIsoDateMs(cm.released);
+        const dayDiff =
+          epDateMs !== null && cmDateMs !== null ? Math.abs(epDateMs - cmDateMs) / 86_400_000 : null;
+        const cmWords = specialTitleWords(cm.name);
+        const sharedWords = cmWords.filter((w) => epWordSet.has(w)).length;
+
+        let sc = 0;
+        if (dayDiff !== null && dayDiff <= 7) sc += 100 - dayDiff * 5;
+        else if (dayDiff !== null && dayDiff <= 21 && sharedWords >= 1) sc += 50;
+        if (sharedWords >= 2) sc += 80 + sharedWords * 15;
+        else if (sharedWords === 1 && (dayDiff === null || dayDiff <= 14)) sc += 35;
+
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestMatch = cm;
+        }
+      }
+
+      if (bestMatch && bestScore >= 60) {
+        return {
+          imdbSeason: 0,
+          imdbEpisode: bestMatch.episode,
+          effectiveTotalSeasons: effectiveTotalFromCm,
+          seasonEpisodeCount: cmSpecials.length,
+          remapped: bestMatch.episode !== tmdbEp,
+          allowImdbLookup: true,
+        };
+      }
+
+      // Si el slot exacto en Cinemeta pertenece a una película o a otra fecha distinta (>21 días), bloquear lookup por IMDb para no bajar otra obra
+      const sameSlot = cmSpecials.find((v) => v.episode === tmdbEp);
+      if (sameSlot) {
+        const slotIsMovie = isStandaloneMovieSpecialTitle(sameSlot.name) || isTheatricalMovieRelease(sameSlot.name);
+        const slotDateMs = parseIsoDateMs(sameSlot.released);
+        const slotDayDiff =
+          epDateMs !== null && slotDateMs !== null ? Math.abs(epDateMs - slotDateMs) / 86_400_000 : null;
+        if ((slotIsMovie && !epIsMovie) || (slotDayDiff !== null && slotDayDiff > 21)) {
+          return {
+            imdbSeason: 0,
+            imdbEpisode: tmdbEp,
+            effectiveTotalSeasons: effectiveTotalFromCm,
+            seasonEpisodeCount: 0,
+            remapped: false,
+            allowImdbLookup: false,
+          };
+        }
+      }
+    }
+    return {
+      imdbSeason: 0,
+      imdbEpisode: tmdbEp,
+      effectiveTotalSeasons: effectiveTotalFromCm,
+      seasonEpisodeCount: 0,
+      remapped: false,
+      allowImdbLookup: true,
+    };
+  }
+
+  // 2. Temporadas regulares: si Cinemeta tiene más temporadas reales que TMDB (ej. TMDB 1 vs Cinemeta 3)
+  if (cmActiveRegularSeasons > tmdbRegularSeasons && absNum && absNum >= 1) {
+    const orderedCm = [];
+    for (const sNum of cmSeasonNums) {
+      const list = [...cmRegularBySeason.get(sNum)].sort((a, b) => a.episode - b.episode);
+      for (const v of list) orderedCm.push(v);
+    }
+
+    let matched = orderedCm[absNum - 1] || null;
+    if (matched && epDateMs !== null) {
+      const mDateMs = parseIsoDateMs(matched.released);
+      if (mDateMs !== null && Math.abs(epDateMs - mDateMs) > 45 * 86_400_000) {
+        const byDate = orderedCm.filter((v) => {
+          const d = parseIsoDateMs(v.released);
+          return d !== null && Math.abs(epDateMs - d) <= 7 * 86_400_000;
+        });
+        if (byDate.length === 1) matched = byDate[0];
+      }
+    }
+
+    if (matched) {
+      return {
+        imdbSeason: matched.season,
+        imdbEpisode: matched.episode,
+        effectiveTotalSeasons: cmActiveRegularSeasons,
+        seasonEpisodeCount: cmRegularBySeason.get(matched.season)?.length || 0,
+        remapped: matched.season !== tmdbSeason || matched.episode !== tmdbEp,
+        allowImdbLookup: true,
+      };
+    }
+  }
+
+  // 3. Respaldo offline por saltos de fecha de emisión (>=120 días) en animes aplanados en Temporada 1
+  if (isAnime && tmdbRegularSeasons === 1 && tmdbSeason === 1 && Array.isArray(allEpisodes) && allEpisodes.length >= 24) {
+    const s1Eps = allEpisodes
+      .filter((e) => Number(e.season_number) === 1)
+      .sort((a, b) => Number(a.episode_number) - Number(b.episode_number));
+    const blocks = [];
+    let cur = [];
+    let prevMs = null;
+    for (const e of s1Eps) {
+      const ms = parseIsoDateMs(e.air_date || e.airDate);
+      if (prevMs !== null && ms !== null && ms - prevMs >= 120 * 86_400_000 && cur.length >= 10) {
+        blocks.push(cur);
+        cur = [];
+      }
+      cur.push(e);
+      if (ms !== null) prevMs = ms;
+    }
+    if (cur.length > 0) blocks.push(cur);
+
+    if (blocks.length >= 2) {
+      for (let bi = 0; bi < blocks.length; bi++) {
+        const idx = blocks[bi].findIndex((e) => Number(e.episode_number) === tmdbEp);
+        if (idx >= 0) {
+          const effSeason = bi + 1;
+          const effEp = idx + 1;
+          return {
+            imdbSeason: effSeason,
+            imdbEpisode: effEp,
+            effectiveTotalSeasons: blocks.length,
+            seasonEpisodeCount: blocks[bi].length,
+            remapped: effSeason !== tmdbSeason || effEp !== tmdbEp,
+            allowImdbLookup: true,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    imdbSeason: tmdbSeason,
+    imdbEpisode: tmdbEp,
+    effectiveTotalSeasons: tmdbRegularSeasons,
+    seasonEpisodeCount: 0,
+    remapped: false,
+    allowImdbLookup: true,
+  };
+}
+
 const TV_META_STOPPER_RE =
   /^(?:__stop__|s\d{1,2}(?:e\d{1,4})?|\d{1,2}x\d{1,4}|e\d{1,4}|ep\d*|episode|episodio|cap\d*|capitulo|temporada|season|series|serie|tv|miniseries|part|parte|vol|box|special|specials|ova|oad|complete|completa|integrale|batch|pack|repack|proper|extended|uncut|remastered|us|uk|es|(?:19|20)\d{2}|\d{3,4}[pi]|4k|uhd|hdr\w*|dv|sdr|hdtv|web|webdl|webrip|bluray|bdrip|brrip|remux|bdremux|dvdrip|microhd|hdrip|amzn|nf|dsnp|atvp|hmax|x26[45]|h26[45]|hevc|av1|avc|aac|ac3|ddp?5|dts|atmos|10bit|multi|dual|castellano|spanish|espanol|latino|english|french|italian|german|japanese|vose|sub|subs|subtitulado|subtitulada)$/;
 
@@ -534,6 +754,7 @@ export function classifyEpisodeMatch(
     totalRegularSeasons = 0,
     seasonTitle = '',
     episodeTitle = '',
+    year = null,
     episodeYear = null,
     acceptedTitles = [],
   }
@@ -561,18 +782,24 @@ export function classifyEpisodeMatch(
     }
   }
 
-  // 0. Temporada 0 (OVAs / Especiales): NUNCA confundir con temporadas regulares ni "Final Season"
+  // 0. Temporada 0 (OVAs / Especiales): NUNCA confundir con temporadas regulares ni películas cinematográficas ajenas
   if (seasonNumber === 0) {
+    if (!isStandaloneMovieSpecialTitle(episodeTitle) && isTheatricalMovieRelease(releaseTitle)) {
+      return { matched: false, isPack: false };
+    }
     if (/\bs0*0[\s._-]*e0*\d+\b|\b0x0*\d+\b/i.test(releaseTitle)) {
       const exactZero =
         new RegExp(`\\bs0*0[\\s._-]*e0*${episodeNumber}(?!\\d)`, 'i').test(releaseTitle) ||
         new RegExp(`\\b0x0*${episodeNumber}(?!\\d)`, 'i').test(releaseTitle);
       return { matched: exactZero, isPack: false, exactOvaMatch: exactZero };
     }
-    if ((explicitSeason !== null && explicitSeason > 0) || hasFinalSeason || hasArcNamedSubSeason) {
+    const hasSeasonSpecialTag = /\bs0*\d{1,2}\s*sp\s*0*\d{1,2}\b|\b\d{1,2}\.5\b/i.test(releaseTitle);
+    if (((explicitSeason !== null && explicitSeason > 0) && !hasSeasonSpecialTag) || hasFinalSeason || hasArcNamedSubSeason) {
       return { matched: false, isPack: false };
     }
-    const hasOvaMarker = /\b(ovas?|oads?|onas?|specials?|especiales?|sp\d*|jump[\s._-]*festa)\b/i.test(releaseTitle);
+    const hasOvaMarker = /\b(ovas?|oads?|onas?|specials?|especiales?|sp\d*|jump[\s._-]*festa|recap)\b|\b\d{1,2}\.5\b/i.test(
+      releaseTitle
+    );
     if (!hasOvaMarker) return { matched: false, isPack: false };
 
     const ovaStop = new Set([
@@ -602,6 +829,11 @@ export function classifyEpisodeMatch(
     const matchedTitleWords = epTitleWords.filter((w) => relWords.has(w)).length;
     if (matchedTitleWords >= 2 || (epTitleWords.length >= 1 && matchedTitleWords >= 1)) {
       return { matched: true, isPack: false, exactOvaMatch: true };
+    }
+
+    // Evitar que "S02SP1/S02SP2" de 2023 coincidan con un especial de otro año/número (ej. S00E10 de 2026)
+    if (/\bs0*\d{1,2}\s*sp\s*0*\d{1,2}\b/i.test(releaseTitle)) {
+      return { matched: false, isPack: false };
     }
 
     const ovaNumMatch = releaseTitle.match(/\b(?:ova|oad|special|especial|sp)[\s._-]*0*(\d{1,2})\b/i);
@@ -681,8 +913,9 @@ export function classifyEpisodeMatch(
       return { matched: false, isPack: false };
     }
 
-    // En Temporada 1 de animes multitemporada sin S01 explícito: rechazar si lleva subtítulo de arco posterior antes del "- 10" (ej. "Dr. Stone Science Future - 10", "Haikyuu!! To the Top - 07")
-    if (seasonNumber === 1 && totalRegularSeasons > 1 && explicitSeason === null && acceptedTitles.length > 0) {
+    // En Temporada 1 de anime sin S01 explícito: rechazar siempre si lleva subtítulo de arco posterior antes del "- 10"
+    // (ej. "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 04" o "Dr. Stone Science Future - 10"), incluso si TMDB aplana la serie en 1 temporada
+    if (seasonNumber === 1 && explicitSeason === null && acceptedTitles.length > 0) {
       const dashSplit = releaseTitle
         .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
         .split(/\s+-\s+\d{1,3}\b|\[\d{1,3}\]/)[0];
@@ -723,8 +956,19 @@ export function classifyEpisodeMatch(
     }
 
     const candidates = new Set();
-    // Solo usar episodeNumber relativo si es Temporada 1 o el torrent nombra explícitamente esa temporada (ej. "4th Season - 10")
-    if (seasonNumber === 1 || explicitSeason === seasonNumber || (hasFinalSeason && seasonNumber === totalRegularSeasons)) {
+    const matchesLaterSeasonYear =
+      seasonNumber > 1 &&
+      explicitSeason === null &&
+      episodeYear &&
+      (!year || episodeYear > year) &&
+      new RegExp(`\\(${episodeYear}\\)`).test(releaseTitle);
+    // Solo usar episodeNumber relativo si es Temporada 1, nombra explícitamente esa temporada ("4th Season - 10") o lleva el año de la temporada posterior ("(2023) - 07")
+    if (
+      seasonNumber === 1 ||
+      explicitSeason === seasonNumber ||
+      matchesLaterSeasonYear ||
+      (hasFinalSeason && seasonNumber === totalRegularSeasons)
+    ) {
       candidates.add(episodeNumber);
     }
     // Si el torrent NO menciona ninguna temporada específica (numeración continua estilo Naruto/One Piece), usar absNumber o episodeNumber >= 100
@@ -1043,6 +1287,20 @@ export function scoreAndFilterCandidates(candidates, context) {
           !/\b(?:19|20)\d{2}\s*[-~]\s*(?:19|20)\d{2}\b/.test(title)
             ? title.match(/\((19\d{2}|20\d{2})\)/)
             : null;
+        // En Temporada 0 (Especiales), bloquear películas cinematográficas ajenas y años desfasados aunque vengan por IMDb/Meteor
+        const isWrongS0Movie =
+          seasonNumber === 0 && !isStandaloneMovieSpecialTitle(episodeTitle) && isTheatricalMovieRelease(title);
+        const s0SpecialMarker =
+          seasonNumber === 0 && /\b(?:sp\s*\d|ova|oad|special|recap)\b|\b\d{1,2}\.5\b/i.test(title);
+        const s0YearMatch =
+          seasonNumber === 0 && episodeYear
+            ? title.match(/\b(19\d{2}|20\d{2})\b/)
+            : null;
+        const hasWrongS0Year = Boolean(
+          s0YearMatch &&
+            Math.abs(Number(s0YearMatch[1]) - episodeYear) > 1 &&
+            !acceptedTitles.some((at) => String(at || '').includes(s0YearMatch[1]))
+        );
         // Detectar subcarpetas de otra temporada dentro de packs multi-temporada en Torrentio (ej. "Pokemon S01-21 | Pokemon Seasons 20-/S20v2/...")
         const subFolderSeasonMatch = title.match(/\/s0*(\d{1,2})(?:v\d)?\//i);
         const hasWrongSubFolderSeason =
@@ -1055,8 +1313,13 @@ export function scoreAndFilterCandidates(candidates, context) {
           hasShiftedImdbLongEp ||
           hasBareSeasonOneLeak ||
           hasWrongSubFolderSeason ||
+          isWrongS0Movie ||
+          hasWrongS0Year ||
           (parenYear && Math.abs(Number(parenYear[1]) - episodeYear) > 1) ||
-          (seasonNumber === 0 && ((explicitSeason !== null && explicitSeason > 0) || hasFinalSeason || hasArcNamedSubSeason)) ||
+          (seasonNumber === 0 &&
+            (((explicitSeason !== null && explicitSeason > 0) && !s0SpecialMarker) ||
+              hasFinalSeason ||
+              hasArcNamedSubSeason)) ||
           (seasonNumber > 0 && hasArcNamedSubSeason && seasonNumber < totalRegularSeasons) ||
           (seasonNumber > 0 && !hasExactLongEpisodeTag && explicitSeason !== null && explicitSeason !== seasonNumber) ||
           (seasonNumber > 0 &&
@@ -1075,6 +1338,7 @@ export function scoreAndFilterCandidates(candidates, context) {
             isAnime,
             totalRegularSeasons,
             episodeTitle,
+            year,
             episodeYear,
             acceptedTitles,
           });
@@ -1090,6 +1354,7 @@ export function scoreAndFilterCandidates(candidates, context) {
           isAnime,
           totalRegularSeasons,
           episodeTitle,
+          year,
           episodeYear,
           acceptedTitles,
         });
@@ -1344,7 +1609,7 @@ export function scoreAndFilterCandidates(candidates, context) {
  */
 export function selectEpisodeFileFromTorrent(
   files = [],
-  { seasonNumber, episodeNumber, absNumber, seasonRelEp = null, isAnime, hintFileIndex = null }
+  { seasonNumber, episodeNumber, absNumber, seasonRelEp = null, isAnime, episodeYear = null, hintFileIndex = null }
 ) {
   const videoFiles = files.filter(
     (f) => VIDEO_EXT_RE.test(f.name) && !/\b(sample|trailer|ncop|nced|creditless|pv)\b/i.test(f.name)
@@ -1432,6 +1697,32 @@ export function selectEpisodeFileFromTorrent(
       const inSeasonFolder = candidates.find((f) => seasonMarkerRe.test(f.name));
       if (inSeasonFolder) return inSeasonFolder;
       return candidates.sort((a, b) => (b.size || 0) - (a.size || 0))[0];
+    }
+  }
+
+  // Respaldo seguro para packs de una sola temporada > 1 sin etiqueta "S02/S03" en los nombres de archivo individuales
+  // (ej. "[CameEsp] Jujutsu Kaisen (2023) - 07.mkv" o "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 05.mkv")
+  if (isAnime && seasonNumber > 1 && videoFiles.length > 1 && videoFiles.length <= 36) {
+    const hasConflictingSeasonTag = videoFiles.some((f) => {
+      const m = f.name.match(/(?:\bs0*(\d{1,2})(?:[\s._-]*e\d|\b)|\b(?:season|temporada)\s*0*(\d{1,2})\b)/i);
+      const sn = m ? Number(m[1] || m[2]) : null;
+      return sn !== null && sn > 0 && sn !== seasonNumber;
+    });
+    const yearConfirm =
+      episodeYear && videoFiles.some((f) => new RegExp(`\\(${episodeYear}\\)`).test(f.name));
+    const hasArcSubInFiles = videoFiles.some((f) => {
+      const base = (f.name.split('/').pop() || f.name).replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
+      return /(?::|\s[-–—]\s)\s*[a-z]{4,}.*\s-\s*\d{2}(?:v\d)?(?=\s|\.)/i.test(base);
+    });
+    if (!hasConflictingSeasonTag && (yearConfirm || hasArcSubInFiles)) {
+      const n2 = pad2(episodeNumber);
+      const n3 = String(episodeNumber).padStart(3, '0');
+      const looseRe = new RegExp(
+        `(?:^|[\\s._\\[-])(?:ep?[\\s._-]*)?(?:0*${episodeNumber}|${n2}|${n3})(?:v\\d)?(?=[\\s._\\]\\(-]|\\.[a-z0-9]{2,4}$)`,
+        'i'
+      );
+      const matches = videoFiles.filter((f) => looseRe.test(f.name.split('/').pop() || f.name));
+      if (matches.length === 1) return matches[0];
     }
   }
 
