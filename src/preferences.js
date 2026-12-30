@@ -8,27 +8,27 @@ const VALID_VIDEO_QUALITIES = new Set(['best', '4k', '1080p', '720p', 'sd']);
 const DEFAULT_SUBTITLE_SIZE = 23;
 
 export const UI_THEME_OPTIONS = {
-  defaultTheme: 'crunchyroll',
+  defaultTheme: 'netflix',
   themes: [
-    {
-      id: 'crunchyroll',
-      label: 'Crunchyroll',
-      badge: 'Predeterminado',
-      accent: '#f47521',
-      accent2: '#2abdbb',
-      bg: '#000000',
-      surface: '#23252b',
-      description: 'Negro puro, cabecera #23252B, acento naranja #F47521 y pósteres verticales 2:3 con sinopsis en hover.',
-    },
     {
       id: 'netflix',
       label: 'Netflix',
-      badge: '1:1',
+      badge: 'Predeterminado',
       accent: '#e50914',
       accent2: '#46d369',
       bg: '#141414',
       surface: '#181818',
       description: 'Hero inmersivo, Top 10 numerado, tarjetas 16:9 y mini-modal flotante en hover.',
+    },
+    {
+      id: 'crunchyroll',
+      label: 'Crunchyroll',
+      badge: '1:1',
+      accent: '#f47521',
+      accent2: '#2abdbb',
+      bg: '#000000',
+      surface: '#23252b',
+      description: 'Negro puro, cabecera #23252B, acento naranja #F47521 y pósteres verticales 2:3 con sinopsis en hover.',
     },
     {
       id: 'jellyfin',

@@ -19,7 +19,7 @@ fi
 cp "${PLUGIN_DIR}/sebitv-ui.css" "${DST_WEB}/sebitv-ui.css"
 cp "${PLUGIN_DIR}/sebitv-ui.js" "${DST_WEB}/sebitv-ui.js"
 
-# Cargador dinámico sin caché: inyecta el tema visual activo (crunchyroll por defecto, netflix o ninguno en jellyfin) + sebitv-ui.css tras #reactRoot
+# Cargador dinámico sin caché: inyecta el tema visual activo (netflix por defecto, crunchyroll o ninguno en jellyfin) + sebitv-ui.css tras #reactRoot
 cat << 'EOF' > "${DST_WEB}/sebitv-loader.js"
 (function () {
   var cfg = window.SEBITV_CONFIG || {};
@@ -30,7 +30,7 @@ cat << 'EOF' > "${DST_WEB}/sebitv-loader.js"
       ? window.location.origin
       : (window.location.protocol + '//' + window.location.hostname + ':' + (cfg.port || '8099'));
   var ts = Date.now();
-  var theme = 'crunchyroll';
+  var theme = 'netflix';
   try {
     var saved = localStorage.getItem('sebitv_ui_theme_last');
     if (saved === 'crunchyroll' || saved === 'netflix' || saved === 'jellyfin') theme = saved;

@@ -8143,7 +8143,7 @@ test('v1.9.10 (Jujutsu Kaisen completo): mapeo TMDB 1 temporada -> Cinemeta T1/T
   assert.equal(wrongPick, null, 'Un pack explícito de S01 jamás debe seleccionarse al pedir S03E05');
 });
 
-test('v1.9.15: sistema multi-tema extensible (Crunchyroll 1:1 por defecto, Netflix 1:1, Jellyfin original, selector en Ajustes y Ajustes SebiTV solo admin)', async () => {
+test('v1.9.16: sistema multi-tema extensible (Netflix 1:1 por defecto, Crunchyroll 1:1, Jellyfin original, selector en Ajustes y Ajustes SebiTV solo admin)', async () => {
   // 1. Verificar archivos CSS/JS locales de Crunchyroll + Netflix + Jellyfin y selector multi-tema
   const crThemeCss = fs.readFileSync(new URL('../jellyfin-web/crunchyroll-theme.css', import.meta.url), 'utf8');
   const nfThemeCss = fs.readFileSync(new URL('../jellyfin-web/netflix-theme.css', import.meta.url), 'utf8');
@@ -8177,7 +8177,7 @@ test('v1.9.15: sistema multi-tema extensible (Crunchyroll 1:1 por defecto, Netfl
   assert.match(uiCss, /@keyframes cr-pill-fill/);
   assert.match(uiCss, /\.sebitv-title-overlay\s*\{/);
   assert.match(uiCss, /\.sebitv-embedded-panel\s*\{/);
-  assert.match(uiJs, /DEFAULT_UI_THEME\s*=\s*'crunchyroll'/);
+  assert.match(uiJs, /DEFAULT_UI_THEME\s*=\s*'netflix'/);
   assert.match(uiJs, /sebitv-cr-navbar/);
   assert.match(uiJs, /sebitv-theme-switcher/);
   assert.match(uiJs, /sebitv-nf-navbar/);
@@ -8187,7 +8187,7 @@ test('v1.9.15: sistema multi-tema extensible (Crunchyroll 1:1 por defecto, Netfl
   assert.match(uiJs, /sebitv-embedded-pair/);
   assert.match(entrySh, /\/ui\/crunchyroll-theme\.css/);
   assert.match(entrySh, /\/ui\/netflix-theme\.css/);
-  assert.match(entrySh, /var theme = 'crunchyroll';/);
+  assert.match(entrySh, /var theme = 'netflix';/);
   assert.match(entrySh, /insertAdjacentElement\('afterend'/);
 
   // 2. Verificar renderizado condicional estricto en cliente: para usuarios NO admin jamás existen nodos admin en el DOM (ni display:none ni hidden)
@@ -8415,25 +8415,25 @@ test('v1.9.15: sistema multi-tema extensible (Crunchyroll 1:1 por defecto, Netfl
     const crCssBody = await crCssRes.text();
     assert.match(crCssBody, /--cr-orange:\s*#f47521;/);
 
-    // Verificar preferencias multi-tema: por defecto 'crunchyroll', persistencia en 'netflix' y 'jellyfin', rechazo de valores inválidos
+    // Verificar preferencias multi-tema: por defecto 'netflix', persistencia en 'crunchyroll' y 'jellyfin', rechazo de valores inválidos
     const prefDefaultRes = await fetch(`${baseUrl}/api/preferences`, {
       headers: { 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
     });
     assert.equal(prefDefaultRes.status, 200);
     const prefDefault = await prefDefaultRes.json();
-    assert.equal(prefDefault.preferences.uiTheme, 'crunchyroll', 'El tema por defecto debe ser crunchyroll');
+    assert.equal(prefDefault.preferences.uiTheme, 'netflix', 'El tema por defecto debe ser netflix');
     assert.deepEqual(
       prefDefault.uiThemeOptions.themes.map((t) => t.id),
-      ['crunchyroll', 'netflix', 'jellyfin']
+      ['netflix', 'crunchyroll', 'jellyfin']
     );
 
-    const saveNfRes = await fetch(`${baseUrl}/api/preferences`, {
+    const saveCrRes = await fetch(`${baseUrl}/api/preferences`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
-      body: JSON.stringify({ uiTheme: 'netflix' }),
+      body: JSON.stringify({ uiTheme: 'crunchyroll' }),
     });
-    assert.equal(saveNfRes.status, 200);
-    assert.equal((await saveNfRes.json()).preferences.uiTheme, 'netflix');
+    assert.equal(saveCrRes.status, 200);
+    assert.equal((await saveCrRes.json()).preferences.uiTheme, 'crunchyroll');
 
     const saveJfRes = await fetch(`${baseUrl}/api/preferences`, {
       method: 'POST',

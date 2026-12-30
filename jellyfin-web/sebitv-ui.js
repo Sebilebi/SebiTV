@@ -156,7 +156,7 @@
   }
 
   const state = {
-    uiTheme: 'crunchyroll', // 'crunchyroll' (default) | 'netflix' | 'jellyfin'
+    uiTheme: 'netflix', // 'netflix' (default) | 'crunchyroll' | 'jellyfin'
     uiThemeSyncedUser: '',
     overlayOpen: false,
     titleModalOpen: false,
@@ -190,24 +190,12 @@
     },
   };
 
-  const DEFAULT_UI_THEME = 'crunchyroll';
+  const DEFAULT_UI_THEME = 'netflix';
   const UI_THEME_REGISTRY = {
-    crunchyroll: {
-      id: 'crunchyroll',
-      label: 'Crunchyroll',
-      badge: 'Predeterminado',
-      accent: '#f47521',
-      accent2: '#2abdbb',
-      bg: '#000000',
-      surface: '#23252b',
-      description: 'Negro puro, cabecera #23252B, acento naranja #F47521 y pósteres verticales 2:3 con sinopsis en hover.',
-      css: '/ui/crunchyroll-theme.css',
-      fallback: 'crunchyroll-theme.css',
-    },
     netflix: {
       id: 'netflix',
       label: 'Netflix',
-      badge: '1:1',
+      badge: 'Predeterminado',
       accent: '#e50914',
       accent2: '#46d369',
       bg: '#141414',
@@ -215,6 +203,18 @@
       description: 'Hero inmersivo, Top 10 numerado, tarjetas 16:9 y mini-modal flotante en hover.',
       css: '/ui/netflix-theme.css',
       fallback: 'netflix-theme.css',
+    },
+    crunchyroll: {
+      id: 'crunchyroll',
+      label: 'Crunchyroll',
+      badge: '1:1',
+      accent: '#f47521',
+      accent2: '#2abdbb',
+      bg: '#000000',
+      surface: '#23252b',
+      description: 'Negro puro, cabecera #23252B, acento naranja #F47521 y pósteres verticales 2:3 con sinopsis en hover.',
+      css: '/ui/crunchyroll-theme.css',
+      fallback: 'crunchyroll-theme.css',
     },
     jellyfin: {
       id: 'jellyfin',
@@ -3689,7 +3689,7 @@
             <span id="sebitv-theme-status" style="font-size:12.5px;color:var(--sebi-green);font-weight:700;"></span>
           </div>
           <p class="sebitv-sm-desc" style="margin-bottom:4px;">
-            Cambia al instante todo el diseño, la navegación y las animaciones de la plataforma entre <strong>Crunchyroll</strong> (predeterminado), <strong>Netflix</strong> y <strong>Jellyfin</strong> original. Se guarda en tu cuenta.
+            Cambia al instante todo el diseño, la navegación y las animaciones de la plataforma entre <strong>Netflix</strong> (predeterminado), <strong>Crunchyroll</strong> y <strong>Jellyfin</strong> original. Se guarda en tu cuenta.
           </p>
           <div class="sebitv-theme-grid" role="radiogroup" aria-label="Estilo visual">
             ${themeList
