@@ -6705,7 +6705,12 @@ html.sebitv-scrolled .MuiAppBar-root.MuiAppBar-colorDefault {
   -webkit-backdrop-filter: blur(12px) !important;
 }
 
-/* When Netflix Hero Billboard is mounted on Home, remove dead top spacer under fixed AppBar */
+/* When Netflix Hero Billboard is mounted on Home, remove dead 48px MUI spacer under fixed AppBar so Hero bleeds to y=0 */
+html.sebitv-has-nf-hero .MuiAppBar-root.MuiAppBar-positionFixed + div[aria-hidden="true"] {
+  min-height: 0 !important;
+  height: 0 !important;
+}
+
 html.sebitv-has-nf-hero #indexPage.page,
 html.sebitv-has-nf-hero .homePage.page {
   padding-top: 0 !important;
