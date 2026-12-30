@@ -2,6 +2,54 @@ const TMDB_BASE = 'https://api.themoviedb.org/3';
 const TMDB_IMG = 'https://image.tmdb.org/t/p';
 const ANILIST_URL = 'https://graphql.anilist.co';
 
+export const NETFLIX_GENRES = [
+  { id: 28, tvId: 10759, name: 'Acción' },
+  { id: 12, tvId: 10759, name: 'Aventura' },
+  { id: 16, tvId: 16, name: 'Animación' },
+  { id: 35, tvId: 35, name: 'Comedia' },
+  { id: 80, tvId: 80, name: 'Crimen' },
+  { id: 99, tvId: 99, name: 'Documental' },
+  { id: 18, tvId: 18, name: 'Drama' },
+  { id: 14, tvId: 10765, name: 'Fantasía' },
+  { id: 878, tvId: 10765, name: 'Ciencia ficción' },
+  { id: 27, tvId: 9648, name: 'Terror y Misterio' },
+  { id: 10749, tvId: 10749, name: 'Romance' },
+  { id: 53, tvId: 9648, name: 'Suspense' },
+];
+
+const GENRE_NAME_MAP = new Map([
+  [28, 'Acción'],
+  [12, 'Aventura'],
+  [16, 'Animación'],
+  [35, 'Comedia'],
+  [80, 'Crimen'],
+  [99, 'Documental'],
+  [18, 'Drama'],
+  [10751, 'Familia'],
+  [14, 'Fantasía'],
+  [36, 'Historia'],
+  [27, 'Terror'],
+  [10402, 'Música'],
+  [9648, 'Misterio'],
+  [10749, 'Romance'],
+  [878, 'Ciencia ficción'],
+  [53, 'Suspense'],
+  [10752, 'Bélica'],
+  [37, 'Western'],
+  [10759, 'Acción y Aventura'],
+  [10762, 'Infantil'],
+  [10765, 'Ciencia ficción y Fantasía'],
+  [10768, 'Guerra y Política'],
+]);
+
+function computeMatchScore(voteAverage = 0, popularity = 0) {
+  const v = Number(voteAverage) || 0;
+  const p = Number(popularity) || 0;
+  if (v <= 0) return 86;
+  const base = Math.round(74 + Math.min(10, v) * 2.3 + Math.min(3, Math.log10(p + 1)));
+  return Math.max(78, Math.min(99, base));
+}
+
 function isAnimeHeuristic({ genreIds = [], genres = [], originalLanguage = '', originCountry = [] }) {
   const hasAnimId = genreIds.includes(16) || genres.some((g) => g.id === 16 || /anim/i.test(g.name || ''));
   const isJp =
@@ -18,6 +66,9 @@ export class CatalogService {
   constructor(getConfig) {
     this.getConfig = getConfig;
     this.discoverCache = { expiresAt: 0, payload: null };
+    this.logoCache = new Map();
+    this.filterCache = new Map();
+    this.recCache = new Map();
   }
 
   hasTmdbKey() {
@@ -112,8 +163,17 @@ export class CatalogService {
     const year = dateStr ? Number.parseInt(dateStr.slice(0, 4), 10) || null : null;
     const todayIso = new Date().toISOString().slice(0, 10);
     const isUnreleased = Boolean(dateStr && dateStr > todayIso);
+    const rawGenreIds = Array.isArray(raw.genre_ids)
+      ? raw.genre_ids
+      : Array.isArray(raw.genres)
+        ? raw.genres.map((g) => g.id).filter(Boolean)
+        : [];
+    const genreNames = (Array.isArray(raw.genres) && raw.genres.length > 0
+      ? raw.genres.map((g) => g.name).filter(Boolean)
+      : rawGenreIds.map((id) => GENRE_NAME_MAP.get(id)).filter(Boolean)
+    ).slice(0, 3);
     const isAnime = isAnimeHeuristic({
-      genreIds: raw.genre_ids || [],
+      genreIds: rawGenreIds,
       genres: raw.genres || [],
       originalLanguage: raw.original_language,
       originCountry: raw.origin_country || [],
@@ -129,6 +189,9 @@ export class CatalogService {
       originalTitle,
       year,
       rating: raw.vote_average ? Number(raw.vote_average.toFixed(1)) : null,
+      matchScore: computeMatchScore(raw.vote_average, raw.popularity),
+      genreIds: rawGenreIds,
+      genres: genreNames,
       overview: raw.overview || '',
       posterUrl: tmdbImage(raw.poster_path, 'w500'),
       backdropUrl: tmdbImage(raw.backdrop_path, 'w1280'),
@@ -138,6 +201,38 @@ export class CatalogService {
         ? '🇯🇵 JP + Sub ES'
         : '🇪🇸 Castellano',
     };
+  }
+
+  async getTitleLogoUrl(mediaType, tmdbId) {
+    if (!this.hasTmdbKey() || !tmdbId) return null;
+    const type = mediaType === 'movie' ? 'movie' : 'tv';
+    const key = `${type}:${tmdbId}`;
+    const cached = this.logoCache.get(key);
+    if (cached && Date.now() < cached.expiresAt) return cached.url;
+    try {
+      const imgs = await this.#tmdbFetch(`/${type}/${tmdbId}/images`, {
+        include_image_language: 'es,en,null',
+      });
+      const logos = (imgs?.logos || []).filter(
+        (l) => l.file_path && !String(l.file_path).toLowerCase().endsWith('.svg')
+      );
+      const langRank = (lang) => (lang === 'es' ? 0 : lang === 'en' ? 1 : !lang ? 2 : 3);
+      logos.sort(
+        (a, b) =>
+          langRank(a.iso_639_1) - langRank(b.iso_639_1) ||
+          (b.vote_average || 0) - (a.vote_average || 0) ||
+          (b.width || 0) - (a.width || 0)
+      );
+      const url = logos[0]?.file_path ? tmdbImage(logos[0].file_path, 'w500') : null;
+      this.logoCache.set(key, { url, expiresAt: Date.now() + 6 * 3600_000 });
+      if (this.logoCache.size > 300) {
+        this.logoCache.delete(this.logoCache.keys().next().value);
+      }
+      return url;
+    } catch {
+      this.logoCache.set(key, { url: null, expiresAt: Date.now() + 20 * 60_000 });
+      return null;
+    }
   }
 
   async getDiscoverHome() {
@@ -155,6 +250,7 @@ export class CatalogService {
 
     const todayIso = new Date().toISOString().slice(0, 10);
     const digitalMovieCutoffIso = new Date(Date.now() - 45 * 86400_000).toISOString().slice(0, 10);
+    const recentCutoffIso = new Date(Date.now() - 365 * 86400_000).toISOString().slice(0, 10);
     const settled = await Promise.allSettled([
       this.#tmdbFetch('/trending/all/week', { language: 'es-ES' }),
       this.#tmdbFetch('/discover/movie', {
@@ -184,6 +280,17 @@ export class CatalogService {
         with_original_language: 'ja',
         page: 1,
       }),
+      this.#tmdbFetch('/discover/movie', {
+        language: 'es-ES',
+        region: 'US',
+        sort_by: 'primary_release_date.desc',
+        with_release_type: '4|5|6',
+        'primary_release_date.gte': recentCutoffIso,
+        'primary_release_date.lte': digitalMovieCutoffIso,
+        'vote_count.gte': '120',
+        include_adult: 'false',
+        page: 1,
+      }),
     ]);
 
     const val = (idx) => (settled[idx].status === 'fulfilled' ? settled[idx].value : { results: [] });
@@ -201,45 +308,93 @@ export class CatalogService {
     const popularMovies = val(1);
     const popularSeries = val(2);
     const popularAnime = val(3);
+    const newReleasesRaw = val(4);
+
+    const trendingCards = (trendingAll.results || [])
+      .filter((r) => isAlreadyReleased(r))
+      .map((r) => this.#normalizeCard(r))
+      .filter(Boolean)
+      .slice(0, 18);
+    const animeCards = (popularAnime.results || [])
+      .filter((r) => isAlreadyReleased(r, 'tv'))
+      .map((r) => this.#normalizeCard(r, 'tv'))
+      .filter(Boolean)
+      .slice(0, 18);
+    const seriesCards = (popularSeries.results || [])
+      .filter((r) => isAlreadyReleased(r, 'tv'))
+      .map((r) => this.#normalizeCard(r, 'tv'))
+      .filter(Boolean)
+      .slice(0, 18);
+    const movieCards = (popularMovies.results || [])
+      .filter((r) => isAlreadyReleased(r, 'movie'))
+      .map((r) => this.#normalizeCard(r, 'movie'))
+      .filter(Boolean)
+      .slice(0, 18);
+    const newReleaseCards = (newReleasesRaw.results || [])
+      .filter((r) => isAlreadyReleased(r, 'movie'))
+      .map((r) => this.#normalizeCard(r, 'movie'))
+      .filter(Boolean)
+      .slice(0, 18);
+
+    const top10Pool = [];
+    const seenTop = new Set();
+    for (const c of [...trendingCards, ...seriesCards, ...movieCards, ...animeCards]) {
+      const k = `${c.mediaType}:${c.tmdbId}`;
+      if (!c.posterUrl || seenTop.has(k)) continue;
+      seenTop.add(k);
+      top10Pool.push({ ...c, rank: top10Pool.length + 1 });
+      if (top10Pool.length >= 10) break;
+    }
+
+    const heroCandidates = [];
+    const seenHero = new Set();
+    for (const c of [...trendingCards, ...movieCards, ...seriesCards, ...animeCards]) {
+      const k = `${c.mediaType}:${c.tmdbId}`;
+      if (!c.backdropUrl || !c.overview || seenHero.has(k)) continue;
+      seenHero.add(k);
+      const topEntry = top10Pool.find((t) => t.mediaType === c.mediaType && t.tmdbId === c.tmdbId);
+      heroCandidates.push({ ...c, rank: topEntry?.rank || null });
+      if (heroCandidates.length >= 6) break;
+    }
+
+    const logoResults = await Promise.allSettled(
+      heroCandidates.map((h) => this.getTitleLogoUrl(h.mediaType, h.tmdbId))
+    );
+    const hero = heroCandidates.map((h, i) => ({
+      ...h,
+      logoUrl: logoResults[i]?.status === 'fulfilled' ? logoResults[i].value : null,
+    }));
 
     const payload = {
       configured: true,
+      hero,
+      top10: top10Pool,
+      genres: NETFLIX_GENRES,
       sections: [
         {
           id: 'trending',
-          title: 'En Tendencia Esta Semana',
-          items: (trendingAll.results || [])
-            .filter((r) => isAlreadyReleased(r))
-            .map((r) => this.#normalizeCard(r))
-            .filter(Boolean)
-            .slice(0, 18),
+          title: 'En tendencia ahora',
+          items: trendingCards,
+        },
+        {
+          id: 'new',
+          title: 'Novedades populares',
+          items: newReleaseCards,
         },
         {
           id: 'anime',
-          title: 'Anime Popular (Japonés + Sub Español)',
-          items: (popularAnime.results || [])
-            .filter((r) => isAlreadyReleased(r, 'tv'))
-            .map((r) => this.#normalizeCard(r, 'tv'))
-            .filter(Boolean)
-            .slice(0, 18),
+          title: 'Anime popular',
+          items: animeCards,
         },
         {
           id: 'series',
-          title: 'Series Populares (Audio Castellano)',
-          items: (popularSeries.results || [])
-            .filter((r) => isAlreadyReleased(r, 'tv'))
-            .map((r) => this.#normalizeCard(r, 'tv'))
-            .filter(Boolean)
-            .slice(0, 18),
+          title: 'Series populares',
+          items: seriesCards,
         },
         {
           id: 'movies',
-          title: 'Películas Populares (Audio Castellano / Anime)',
-          items: (popularMovies.results || [])
-            .filter((r) => isAlreadyReleased(r, 'movie'))
-            .map((r) => this.#normalizeCard(r, 'movie'))
-            .filter(Boolean)
-            .slice(0, 18),
+          title: 'Películas populares',
+          items: movieCards,
         },
       ].filter((s) => s.items.length > 0),
     };
@@ -248,6 +403,184 @@ export class CatalogService {
       this.discoverCache = { expiresAt: Date.now() + 10 * 60 * 1000, payload };
     }
     return structuredClone(payload);
+  }
+
+  async getDiscoverFiltered({ category = 'all', genreId = null } = {}) {
+    if (!this.hasTmdbKey()) return [];
+    const cat = String(category || 'all').toLowerCase();
+    const numGenre = genreId ? Number(genreId) : null;
+    const genreDef = numGenre ? NETFLIX_GENRES.find((g) => g.id === numGenre || g.tvId === numGenre) : null;
+    const cacheKey = `${cat}:${numGenre || 'all'}`;
+    const cached = this.filterCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) return structuredClone(cached.items);
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const digitalMovieCutoffIso = new Date(Date.now() - 45 * 86400_000).toISOString().slice(0, 10);
+    const recentCutoffIso = new Date(Date.now() - 365 * 86400_000).toISOString().slice(0, 10);
+    const queries = [];
+
+    if (cat === 'trending' && !numGenre) {
+      const home = await this.getDiscoverHome();
+      const items = home.sections.find((s) => s.id === 'trending')?.items || [];
+      return items;
+    }
+
+    if (cat === 'movies' || cat === 'new' || cat === 'all' || cat === 'trending') {
+      const movParams = {
+        language: 'es-ES',
+        region: 'US',
+        sort_by: cat === 'new' ? 'primary_release_date.desc' : 'popularity.desc',
+        with_release_type: '4|5|6',
+        'primary_release_date.lte': digitalMovieCutoffIso,
+        'vote_count.gte': numGenre ? '80' : '220',
+        include_adult: 'false',
+        page: 1,
+      };
+      if (cat === 'new') movParams['primary_release_date.gte'] = recentCutoffIso;
+      if (genreDef) movParams.with_genres = String(genreDef.id);
+      queries.push(
+        this.#tmdbFetch('/discover/movie', movParams).then((d) =>
+          (d.results || [])
+            .filter((r) => r.release_date && r.release_date <= digitalMovieCutoffIso)
+            .map((r) => this.#normalizeCard(r, 'movie'))
+            .filter(Boolean)
+        )
+      );
+    }
+
+    if (cat === 'series' || cat === 'all' || cat === 'trending' || cat === 'new') {
+      const tvParams = {
+        language: 'es-ES',
+        sort_by: cat === 'new' ? 'first_air_date.desc' : 'popularity.desc',
+        'first_air_date.lte': todayIso,
+        'vote_count.gte': numGenre ? '40' : '90',
+        page: 1,
+      };
+      if (cat === 'new') tvParams['first_air_date.gte'] = recentCutoffIso;
+      if (genreDef) {
+        tvParams.with_genres = String(genreDef.tvId);
+      } else {
+        tvParams.without_genres = '16';
+      }
+      queries.push(
+        this.#tmdbFetch('/discover/tv', tvParams).then((d) =>
+          (d.results || [])
+            .filter((r) => r.first_air_date && r.first_air_date <= todayIso)
+            .map((r) => this.#normalizeCard(r, 'tv'))
+            .filter(Boolean)
+        )
+      );
+    }
+
+    if (cat === 'anime') {
+      const animeParams = {
+        language: 'es-ES',
+        sort_by: 'popularity.desc',
+        'first_air_date.lte': todayIso,
+        'vote_count.gte': '20',
+        with_genres: genreDef && genreDef.tvId !== 16 ? `16,${genreDef.tvId}` : '16',
+        with_original_language: 'ja',
+        page: 1,
+      };
+      queries.push(
+        this.#tmdbFetch('/discover/tv', animeParams).then((d) =>
+          (d.results || [])
+            .filter((r) => r.first_air_date && r.first_air_date <= todayIso)
+            .map((r) => this.#normalizeCard(r, 'tv'))
+            .filter(Boolean)
+        )
+      );
+    }
+
+    const settled = await Promise.allSettled(queries);
+    const seen = new Set();
+    const out = [];
+    const lists = settled.map((s) => (s.status === 'fulfilled' ? s.value : []));
+    const maxLen = Math.max(0, ...lists.map((l) => l.length));
+    for (let i = 0; i < maxLen; i++) {
+      for (const list of lists) {
+        const card = list[i];
+        if (!card) continue;
+        const k = `${card.mediaType}:${card.tmdbId}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(card);
+        if (out.length >= 30) break;
+      }
+      if (out.length >= 30) break;
+    }
+
+    if (out.length > 0) {
+      this.filterCache.set(cacheKey, { items: out, expiresAt: Date.now() + 10 * 60_000 });
+      if (this.filterCache.size > 80) {
+        this.filterCache.delete(this.filterCache.keys().next().value);
+      }
+    }
+    return structuredClone(out);
+  }
+
+  async getRecommendationsForSeeds(seeds = [], excludeKeys = new Set()) {
+    if (!this.hasTmdbKey()) return [];
+    const cleanSeeds = (seeds || [])
+      .filter((s) => s && (s.mediaType === 'movie' || s.mediaType === 'tv') && Number(s.tmdbId) > 0)
+      .slice(0, 4);
+    if (cleanSeeds.length === 0) return [];
+
+    const cacheKey = cleanSeeds.map((s) => `${s.mediaType}:${s.tmdbId}`).sort().join('|');
+    const cached = this.recCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return structuredClone(
+        cached.items.filter((c) => !excludeKeys.has(`${c.mediaType}:${c.tmdbId}`))
+      );
+    }
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const digitalMovieCutoffIso = new Date(Date.now() - 45 * 86400_000).toISOString().slice(0, 10);
+    const settled = await Promise.allSettled(
+      cleanSeeds.map((s) =>
+        this.#tmdbFetch(`/${s.mediaType}/${s.tmdbId}/recommendations`, { language: 'es-ES', page: 1 }).then((d) => ({
+          seed: s,
+          results: d.results || [],
+        }))
+      )
+    );
+
+    const scoreMap = new Map();
+    const seedKeys = new Set(cleanSeeds.map((s) => `${s.mediaType}:${s.tmdbId}`));
+    for (const entry of settled) {
+      if (entry.status !== 'fulfilled') continue;
+      const { seed, results } = entry.value;
+      for (let i = 0; i < results.length; i++) {
+        const raw = results[i];
+        const mType = raw.media_type === 'movie' || raw.media_type === 'tv' ? raw.media_type : seed.mediaType;
+        const d = raw.release_date || raw.first_air_date || '';
+        if (!d) continue;
+        if (mType === 'movie' && d > digitalMovieCutoffIso) continue;
+        if (mType !== 'movie' && d > todayIso) continue;
+        if (!raw.poster_path && !raw.backdrop_path) continue;
+        const card = this.#normalizeCard(raw, mType);
+        if (!card) continue;
+        const key = `${card.mediaType}:${card.tmdbId}`;
+        if (seedKeys.has(key)) continue;
+        const cur = scoreMap.get(key) || { card, score: 0 };
+        cur.score += Math.max(1, 20 - i) + (card.rating || 6) * 2;
+        scoreMap.set(key, cur);
+      }
+    }
+
+    const sorted = [...scoreMap.values()]
+      .sort((a, b) => b.score - a.score)
+      .map((e) => e.card)
+      .slice(0, 24);
+
+    if (sorted.length > 0) {
+      this.recCache.set(cacheKey, { items: sorted, expiresAt: Date.now() + 15 * 60_000 });
+      if (this.recCache.size > 60) {
+        this.recCache.delete(this.recCache.keys().next().value);
+      }
+    }
+
+    return structuredClone(sorted.filter((c) => !excludeKeys.has(`${c.mediaType}:${c.tmdbId}`)));
   }
 
   async searchCatalog(query) {

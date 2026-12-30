@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -8140,4 +8141,260 @@ test('v1.9.10 (Jujutsu Kaisen completo): mapeo TMDB 1 temporada -> Cinemeta T1/T
     episodeYear: 2026,
   });
   assert.equal(wrongPick, null, 'Un pack explícito de S01 jamás debe seleccionarse al pedir S03E05');
+});
+
+test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/géneros y renderizado condicional estricto para admins)', async () => {
+  // 1. Verificar archivos CSS Netflix locales (cero cian Jellyfin #00a4dc residual, marca SEBITV y estilos Netflix)
+  const nfThemeCss = fs.readFileSync(new URL('../jellyfin-web/netflix-theme.css', import.meta.url), 'utf8');
+  const uiCss = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.css', import.meta.url), 'utf8');
+  const uiJs = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.js', import.meta.url), 'utf8');
+  const entrySh = fs.readFileSync(new URL('../docker/jellyfin-entrypoint.sh', import.meta.url), 'utf8');
+
+  assert.match(nfThemeCss, /--nf-bg:\s*#141414;/);
+  assert.match(nfThemeCss, /--nf-red:\s*#e50914;/);
+  assert.match(nfThemeCss, /--sebitv-nf-wordmark:/);
+  assert.equal(uiCss.includes('#00a4dc'), false, 'sebitv-ui.css no debe conservar acentos cian #00a4dc de Jellyfin');
+  assert.match(uiCss, /--sebi-accent:\s*#e50914;/);
+  assert.match(uiCss, /\.sebitv-nf-hero\s*\{/);
+  assert.match(uiCss, /\.sebitv-nf-top10-card\s*\{/);
+  assert.match(entrySh, /\/ui\/netflix-theme\.css/);
+  assert.match(entrySh, /insertAdjacentElement\('afterend'/);
+
+  // 2. Verificar renderizado condicional estricto en cliente: para usuarios NO admin jamás existen nodos admin en el DOM (ni display:none ni hidden)
+  const createMockNode = (tag = 'div', attrs = {}) => {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: attrs.id || '',
+      className: attrs.className || '',
+      attrs: { ...attrs },
+      style: {},
+      children: [],
+      parentNode: null,
+      textContent: '',
+      _html: '',
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+        if (k === 'id') this.id = String(v);
+      },
+      getAttribute(k) {
+        return this.attrs[k] ?? null;
+      },
+      removeAttribute(k) {
+        delete this.attrs[k];
+      },
+      addEventListener() {},
+      cloneNode() {
+        const clone = createMockNode(this.tagName, { ...this.attrs });
+        clone.children = [
+          createMockNode('svg', {}),
+          createMockNode('span', { className: 'MuiListItemText-primary' }),
+        ];
+        return clone;
+      },
+      appendChild(child) {
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      insertAdjacentElement(pos, sibling) {
+        if (!this.parentNode) return sibling;
+        const arr = this.parentNode.children;
+        const idx = arr.indexOf(this);
+        sibling.parentNode = this.parentNode;
+        if (pos === 'afterend' && idx >= 0) arr.splice(idx + 1, 0, sibling);
+        else arr.push(sibling);
+        return sibling;
+      },
+      insertAdjacentHTML() {},
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            const matchId = sel.startsWith('#') && c.id === sel.slice(1);
+            const matchAdmin = sel.includes('[data-sebitv-admin-only="1"]') && c.attrs['data-sebitv-admin-only'] === '1';
+            const matchPrefs = sel.includes('mypreferencesmenu') && c.attrs.href === '#/mypreferencesmenu';
+            const matchSpan = sel === '.MuiListItemText-primary' && c.attrs.className === 'MuiListItemText-primary';
+            if (matchId || matchAdmin || matchPrefs || matchSpan) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const menuList = createMockNode('ul', { role: 'menu' });
+  const prefsAnchor = createMockNode('a', { href: '#/mypreferencesmenu' });
+  menuList.appendChild(prefsAnchor);
+
+  const mockWin = { location: { hash: '#/home', port: '8096', protocol: 'http:', hostname: 'localhost' }, addEventListener() {} };
+  const mockDoc = {
+    readyState: 'loading',
+    addEventListener() {},
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('MuiMenu-list')) return [menuList];
+      if (sel.includes('[data-sebitv-admin-only="1"]')) return menuList.querySelectorAll('[data-sebitv-admin-only="1"]');
+      return [];
+    },
+    createElement: (tag) => createMockNode(tag),
+  };
+
+  runInNewContext(
+    uiJs.replace(
+      /\}\)\(\);\s*$/,
+      'window.__nfTest = { state, injectProfileMenuOption, purgeAdminOnlyDomNodes, reportBadgeHtml }; })();'
+    ),
+    {
+      window: mockWin,
+      document: mockDoc,
+      CSS: { supports: () => false },
+      ResizeObserver: class {},
+      MutationObserver: class {},
+      XMLHttpRequest: class {},
+      localStorage: { getItem: () => null },
+      setInterval() {},
+      clearInterval() {},
+      setTimeout() {},
+    }
+  );
+
+  // Caso A: Usuario normal (NO admin) -> 0 nodos admin en el menú y reportBadgeHtml vacío
+  mockWin.__nfTest.state.isJellyfinAdmin = false;
+  mockWin.__nfTest.state.pendingReports = 5;
+  mockWin.__nfTest.injectProfileMenuOption();
+  assert.equal(menuList.querySelector('#sebitv-profile-menu-item') !== null, true);
+  assert.equal(menuList.querySelector('#sebitv-profile-prefs-item') !== null, true);
+  assert.equal(menuList.querySelector('#sebitv-profile-pair-item') !== null, true);
+  assert.equal(
+    menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length,
+    0,
+    'Para usuarios no administradores no debe renderizarse ningún nodo admin en el DOM'
+  );
+  assert.equal(mockWin.__nfTest.reportBadgeHtml(), '', 'reportBadgeHtml debe devolver vacío para no administradores');
+
+  // Caso B: Usuario administrador -> aparecen los 4 accesos admin + separador, y al dejar de ser admin se purgan físicamente del DOM
+  mockWin.__nfTest.state.isJellyfinAdmin = true;
+  mockWin.__nfTest.injectProfileMenuOption();
+  assert.equal(menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length, 5);
+  assert.match(mockWin.__nfTest.reportBadgeHtml(), /data-sebitv-admin-only="1"/);
+
+  mockWin.__nfTest.state.isJellyfinAdmin = false;
+  mockWin.__nfTest.injectProfileMenuOption();
+  assert.equal(
+    menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length,
+    0,
+    'Al perder permisos de admin todos los nodos admin deben eliminarse físicamente del DOM'
+  );
+
+  // 3. Verificar servidor: /ui/netflix-theme.css y /api/netflix-home (con Resume, Vistos, Favoritos, Descargas y Mi lista)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sebitv-nf-'));
+  const prevEnv = {
+    DATA_DIR: process.env.DATA_DIR,
+    MEDIA_ROOT: process.env.MEDIA_ROOT,
+    DOWNLOADS_ROOT: process.env.DOWNLOADS_ROOT,
+    JELLYFIN_URL: process.env.JELLYFIN_URL,
+    TMDB_API_KEY: process.env.TMDB_API_KEY,
+  };
+  const uid = 'a'.repeat(32);
+  const mockJf = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (u.pathname === '/System/Info/Public') {
+      res.end(JSON.stringify({ Id: 'srv1', ServerName: 'SebiTV', Version: '12.4.0' }));
+      return;
+    }
+    if (u.pathname === '/Users/Me' || u.pathname === `/Users/${uid}`) {
+      res.end(JSON.stringify({ Id: uid, Name: 'Eva', Policy: { IsAdministrator: false, IsDisabled: false } }));
+      return;
+    }
+    if (u.pathname === `/Users/${uid}/Items/Resume`) {
+      res.end(
+        JSON.stringify({
+          Items: [
+            {
+              Id: 'jf-ep-1',
+              Name: 'Episodio 1',
+              SeriesName: 'Dark',
+              Type: 'Episode',
+              ParentIndexNumber: 1,
+              IndexNumber: 1,
+              RunTimeTicks: 30_000_000_000,
+              UserData: { PlaybackPositionTicks: 15_000_000_000 },
+              ProviderIds: { Tmdb: '70523' },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    if (u.pathname === `/Users/${uid}/Items`) {
+      const filter = u.searchParams.get('Filters');
+      if (filter === 'IsPlayed') {
+        res.end(JSON.stringify({ Items: [{ Id: 'jf-mov-1', Name: 'Origen', Type: 'Movie', ProductionYear: 2010, ProviderIds: { Tmdb: '27205' } }] }));
+        return;
+      }
+      if (filter === 'IsFavorite') {
+        res.end(JSON.stringify({ Items: [{ Id: 'jf-mov-2', Name: 'Interstellar', Type: 'Movie', ProductionYear: 2014, ProviderIds: { Tmdb: '157336' } }] }));
+        return;
+      }
+    }
+    res.end(JSON.stringify({ Items: [] }));
+  });
+  await new Promise((r) => mockJf.listen(0, '127.0.0.1', r));
+  const jfPort = mockJf.address().port;
+
+  process.env.DATA_DIR = path.join(tmpDir, 'config');
+  process.env.MEDIA_ROOT = path.join(tmpDir, 'library');
+  process.env.DOWNLOADS_ROOT = path.join(tmpDir, 'downloads');
+  process.env.JELLYFIN_URL = `http://127.0.0.1:${jfPort}`;
+  process.env.TMDB_API_KEY = '';
+
+  const app = createSebiApp();
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  try {
+    const cssRes = await fetch(`${baseUrl}/ui/netflix-theme.css`);
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers.get('content-type') || '', /text\/css/);
+    assert.match(cssRes.headers.get('cache-control') || '', /no-store/);
+    const cssBody = await cssRes.text();
+    assert.match(cssBody, /--nf-red:\s*#e50914;/);
+
+    const nfRes = await fetch(`${baseUrl}/api/netflix-home`, {
+      headers: { 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
+    });
+    assert.equal(nfRes.status, 200);
+    const nf = await nfRes.json();
+    assert.equal(nf.userName, 'Eva');
+    assert.equal(nf.continueWatching.length, 1);
+    assert.equal(nf.continueWatching[0].title, 'Dark');
+    assert.equal(nf.continueWatching[0].progressPct, 50);
+    assert.equal(nf.recentlyWatched.length, 1);
+    assert.equal(nf.recentlyWatched[0].title, 'Origen');
+    assert.equal(nf.myList.length, 1);
+    assert.equal(nf.myList[0].title, 'Interstellar');
+    assert.ok(Array.isArray(nf.genres) && nf.genres.length >= 10);
+  } finally {
+    await new Promise((r) => app.server.close(r));
+    await new Promise((r) => mockJf.close(r));
+    app.db.close();
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

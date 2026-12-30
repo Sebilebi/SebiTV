@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveRuntimeConfig } from './config.js';
 import { SebiDatabase } from './db.js';
-import { CatalogService } from './catalog.js';
+import { CatalogService, NETFLIX_GENRES } from './catalog.js';
 import { IndexerHub } from './indexers.js';
 import { QbitClient } from './qbit.js';
 import { JellyfinClient } from './jellyfin.js';
@@ -413,7 +413,10 @@ export function createSebiApp() {
       }
       if (
         req.method === 'GET' &&
-        (pathname === '/ui/sebitv-ui.js' || pathname === '/ui/sebitv-ui.css' || pathname === '/ui/sebimejora.js')
+        (pathname === '/ui/sebitv-ui.js' ||
+          pathname === '/ui/sebitv-ui.css' ||
+          pathname === '/ui/netflix-theme.css' ||
+          pathname === '/ui/sebimejora.js')
       ) {
         const fileName = pathname.slice('/ui/'.length);
         const contentType = pathname.endsWith('.css')
@@ -727,41 +730,318 @@ export function createSebiApp() {
         return;
       }
 
-      // 3. Descubrimiento y Búsqueda Global dentro de Jellyfin (estado cruzado con el perfil del usuario actual)
+      // 3. Descubrimiento, Filtros Netflix y Búsqueda Global dentro de Jellyfin (estado cruzado con el perfil del usuario actual)
+      const annotateCardsForUser = (cards, callerUid, localMap, availTvItemIds, userItemsMap) =>
+        (cards || []).map((card) => {
+          const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
+          const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+          const hasDownloadedMedia = Boolean(
+            loc && (loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id)))
+          );
+          const statusForUser =
+            callerUid === 'default'
+              ? hasDownloadedMedia
+                ? 'available'
+                : loc?.status || null
+              : uIt?.linked && hasDownloadedMedia
+                ? 'available'
+                : hasDownloadedMedia
+                  ? 'cached'
+                  : null;
+          const isPinned = Boolean(callerUid === 'default' ? loc?.pinned : uIt?.pinned);
+          return {
+            ...card,
+            localItemId: loc?.id || null,
+            localStatus: statusForUser,
+            pinned: isPinned,
+            jellyfinId: null,
+          };
+        });
+
       if (req.method === 'GET' && pathname === '/api/discover') {
         const callerUid = await resolveCallerUserId(req, url);
-        const data = await catalog.getDiscoverHome();
+        const category = url.searchParams.get('category') || '';
+        const genreParam = url.searchParams.get('genre') || '';
         const localMap = new Map(
           db.listCatalogItems().map((it) => [`${it.media_type}:${it.tmdb_id}`, it])
         );
         const availTvItemIds = new Set(db.listAvailableEpisodes().map((e) => e.item_id));
         const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
-        for (const sec of data.sections || []) {
-          sec.items = sec.items.map((card) => {
-            const loc = localMap.get(`${card.mediaType}:${card.tmdbId}`);
-            const uIt = loc && callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
-            const hasDownloadedMedia = Boolean(
-              loc && (loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id)))
-            );
-            const statusForUser =
-              callerUid === 'default'
-                ? hasDownloadedMedia
-                  ? 'available'
-                  : loc?.status || null
-                : uIt?.linked && hasDownloadedMedia
-                  ? 'available'
-                  : hasDownloadedMedia
-                    ? 'cached'
-                    : null;
-            return {
-              ...card,
-              localItemId: loc?.id || null,
-              localStatus: statusForUser,
-              jellyfinId: null,
-            };
+
+        if (category || genreParam) {
+          const filtered = await catalog.getDiscoverFiltered({
+            category: category || 'all',
+            genreId: genreParam ? Number(genreParam) : null,
           });
+          sendJson(res, 200, {
+            configured: catalog.hasTmdbKey(),
+            genres: NETFLIX_GENRES,
+            items: annotateCardsForUser(filtered, callerUid, localMap, availTvItemIds, userItemsMap),
+          });
+          return;
+        }
+
+        const data = await catalog.getDiscoverHome();
+        if (Array.isArray(data.hero)) {
+          data.hero = annotateCardsForUser(data.hero, callerUid, localMap, availTvItemIds, userItemsMap);
+        }
+        if (Array.isArray(data.top10)) {
+          data.top10 = annotateCardsForUser(data.top10, callerUid, localMap, availTvItemIds, userItemsMap);
+        }
+        for (const sec of data.sections || []) {
+          sec.items = annotateCardsForUser(sec.items, callerUid, localMap, availTvItemIds, userItemsMap);
         }
         sendJson(res, 200, data);
+        return;
+      }
+
+      // 3b. Feed personalizado estilo Netflix 1:1 (Hero, Seguir viendo, Descargas, Mi lista, Top 10, Recomendados, Vistos recientemente)
+      if (req.method === 'GET' && pathname === '/api/netflix-home') {
+        const auth = await resolveCallerAuth(req, url);
+        const callerUid = auth.userId;
+        const callerToken = String(req.headers['x-jellyfin-token'] || url.searchParams.get('token') || '').trim();
+        const [discoverData, jfHome] = await Promise.all([
+          catalog.getDiscoverHome(),
+          callerUid !== 'default'
+            ? jellyfin.getUserHomeContext(callerUid, callerToken)
+            : Promise.resolve({ userName: '', resumeItems: [], watchedItems: [], favoriteItems: [], latestItems: [] }),
+        ]);
+
+        const allLocalItems = db.listCatalogItems();
+        const localMap = new Map(allLocalItems.map((it) => [`${it.media_type}:${it.tmdb_id}`, it]));
+        const localByFolder = new Map(
+          allLocalItems.map((it) => [path.basename(String(it.folder_path || '').replace(/\\/g, '/')), it])
+        );
+        const availEpisodes = db.listAvailableEpisodes();
+        const availTvItemIds = new Set(availEpisodes.map((e) => e.item_id));
+        const userItemsMap = callerUid !== 'default' ? db.getUserItemsMap(callerUid) : new Map();
+
+        const localToCard = (loc, extra = {}) => {
+          const uIt = callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+          const hasDownloadedMedia =
+            loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id));
+          const statusForUser =
+            callerUid === 'default'
+              ? hasDownloadedMedia
+                ? 'available'
+                : loc.status
+              : uIt?.linked && hasDownloadedMedia
+                ? 'available'
+                : hasDownloadedMedia
+                  ? 'cached'
+                  : null;
+          return {
+            tmdbId: loc.tmdb_id,
+            mediaType: loc.media_type,
+            isAnime: Boolean(loc.is_anime),
+            title: loc.title,
+            originalTitle: loc.original_title || loc.title,
+            year: loc.year || null,
+            rating: null,
+            matchScore: 94,
+            genres: [],
+            overview: loc.overview || '',
+            posterUrl: loc.poster_url || null,
+            backdropUrl: loc.backdrop_url || loc.poster_url || null,
+            languageRule: loc.is_anime ? 'JP + Sub ES' : 'ES Castellano',
+            localItemId: loc.id,
+            localStatus: statusForUser,
+            pinned: Boolean(callerUid === 'default' ? loc.pinned : uIt?.pinned),
+            jellyfinId: null,
+            ...extra,
+          };
+        };
+
+        const resolveLocalFromJf = (jfItem) => {
+          if (!jfItem) return null;
+          const tmdbRaw = Number(jfItem.ProviderIds?.Tmdb || 0);
+          if (tmdbRaw > 0) {
+            const mt = jfItem.Type === 'Movie' ? 'movie' : 'tv';
+            const hit = localMap.get(`${mt}:${tmdbRaw}`);
+            if (hit) return hit;
+          }
+          if (jfItem.Path) {
+            const segs = String(jfItem.Path).replace(/\\/g, '/').split('/').reverse();
+            for (const seg of segs) {
+              if (localByFolder.has(seg)) return localByFolder.get(seg);
+            }
+          }
+          return null;
+        };
+
+        const jfItemToCard = (jfItem, extra = {}) => {
+          const loc = resolveLocalFromJf(jfItem);
+          const isEpisode = jfItem.Type === 'Episode';
+          const isMovie = jfItem.Type === 'Movie';
+          const mediaType = loc?.media_type || (isMovie ? 'movie' : 'tv');
+          const tmdbId = loc?.tmdb_id || Number(jfItem.ProviderIds?.Tmdb || 0) || null;
+          const ticks = Number(jfItem.RunTimeTicks || 0);
+          const pos = Number(jfItem.UserData?.PlaybackPositionTicks || 0);
+          const progressPct = ticks > 0 && pos > 0 ? Math.min(99, Math.max(2, Math.round((pos / ticks) * 100))) : 0;
+          const epCode =
+            isEpisode && jfItem.ParentIndexNumber != null && jfItem.IndexNumber != null
+              ? `T${jfItem.ParentIndexNumber}:E${jfItem.IndexNumber}`
+              : '';
+          const jfImgId = jfItem.BackdropImageTags?.length
+            ? jfItem.Id
+            : jfItem.ParentBackdropItemId || jfItem.SeriesId || jfItem.Id;
+          const jfBackdrop = `/Items/${encodeURIComponent(jfImgId)}/Images/Backdrop?maxWidth=780&quality=82`;
+          const jfThumb = `/Items/${encodeURIComponent(jfItem.Id)}/Images/Primary?maxWidth=560&quality=85`;
+          return {
+            tmdbId,
+            mediaType,
+            isAnime: Boolean(loc?.is_anime || (jfItem.Path || '').toLowerCase().includes('/anime/')),
+            title: isEpisode ? jfItem.SeriesName || loc?.title || jfItem.Name : jfItem.Name || loc?.title || 'Sin título',
+            subtitle: isEpisode ? `${epCode ? `${epCode} · ` : ''}${jfItem.Name || ''}`.trim() : jfItem.ProductionYear ? String(jfItem.ProductionYear) : '',
+            year: jfItem.ProductionYear || loc?.year || null,
+            rating: jfItem.CommunityRating ? Number(Number(jfItem.CommunityRating).toFixed(1)) : null,
+            matchScore: 95,
+            genres: Array.isArray(jfItem.Genres) ? jfItem.Genres.slice(0, 3) : [],
+            overview: jfItem.Overview || loc?.overview || '',
+            posterUrl: loc?.poster_url || jfThumb,
+            backdropUrl: loc?.backdrop_url || jfBackdrop,
+            localItemId: loc?.id || null,
+            localStatus: 'available',
+            pinned: Boolean(loc && (callerUid === 'default' ? loc.pinned : userItemsMap.get(loc.id)?.pinned)),
+            jellyfinId: jfItem.Id,
+            progressPct,
+            directPlay: true,
+            ...extra,
+          };
+        };
+
+        // 1. Seguir viendo (Vistos actualmente)
+        const continueWatching = (jfHome.resumeItems || []).map((it) => jfItemToCard(it));
+
+        // 2. Vistos recientemente (Volver a ver)
+        const recentlyWatched = [];
+        const seenWatched = new Set();
+        for (const it of jfHome.watchedItems || []) {
+          const card = jfItemToCard(it, { directPlay: it.Type === 'Movie' });
+          const k = card.tmdbId ? `${card.mediaType}:${card.tmdbId}` : `jf:${it.SeriesId || it.Id}`;
+          if (seenWatched.has(k)) continue;
+          seenWatched.add(k);
+          recentlyWatched.push(card);
+          if (recentlyWatched.length >= 16) break;
+        }
+
+        // 3. Mi lista (Fijados en SebiTV + Favoritos en Jellyfin)
+        const myList = [];
+        const seenMyList = new Set();
+        for (const loc of allLocalItems) {
+          const uIt = callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+          const pinned = callerUid === 'default' ? Boolean(loc.pinned) : Boolean(uIt?.pinned);
+          if (!pinned) continue;
+          const k = `${loc.media_type}:${loc.tmdb_id}`;
+          if (seenMyList.has(k)) continue;
+          seenMyList.add(k);
+          myList.push(localToCard(loc, { pinned: true }));
+        }
+        for (const fav of jfHome.favoriteItems || []) {
+          const card = jfItemToCard(fav, { pinned: true });
+          const k = card.tmdbId ? `${card.mediaType}:${card.tmdbId}` : `jf:${fav.Id}`;
+          if (seenMyList.has(k)) continue;
+          seenMyList.add(k);
+          myList.push(card);
+        }
+
+        // 4. Descargas (Activas en curso + Disponibles en tu perfil)
+        const downloads = [];
+        const seenDl = new Set();
+        const activeEps = db.getActiveEpisodeDownloads().filter((e) => {
+          if (callerUid === 'default') return true;
+          return Boolean(db.getUserEpisode(callerUid, e.id)?.wanted);
+        });
+        const activeMovs = db
+          .getActiveMovieDownloads()
+          .filter((m) => (callerUid === 'default' ? true : Boolean(userItemsMap.get(m.id)?.wanted)));
+
+        for (const m of activeMovs) {
+          const k = `movie:${m.tmdb_id}`;
+          if (seenDl.has(k)) continue;
+          seenDl.add(k);
+          downloads.push(
+            localToCard(m, {
+              localStatus: m.status,
+              progressPct: Math.round(m.progress || 0),
+              subtitle: `${Math.round(m.progress || 0)}% · ${m.status_message || m.status}`,
+            })
+          );
+        }
+        for (const e of activeEps) {
+          const loc = db.getCatalogItemById(e.item_id);
+          if (!loc) continue;
+          const k = `tv:${loc.tmdb_id}`;
+          if (seenDl.has(k)) continue;
+          seenDl.add(k);
+          downloads.push(
+            localToCard(loc, {
+              localStatus: e.status,
+              progressPct: Math.round(e.progress || 0),
+              subtitle: `T${e.season_number}:E${e.episode_number} · ${Math.round(e.progress || 0)}%`,
+            })
+          );
+        }
+        for (const loc of allLocalItems) {
+          const uIt = callerUid !== 'default' ? userItemsMap.get(loc.id) : null;
+          const hasAvail = loc.status === 'available' || (loc.media_type === 'tv' && availTvItemIds.has(loc.id));
+          if (!hasAvail) continue;
+          if (callerUid !== 'default' && !uIt?.linked) continue;
+          const k = `${loc.media_type}:${loc.tmdb_id}`;
+          if (seenDl.has(k)) continue;
+          seenDl.add(k);
+          downloads.push(localToCard(loc, { localStatus: 'available', subtitle: 'Descargado · Listo para reproducir' }));
+        }
+
+        // 5. Recomendados para ti (personalizados por semillas vistas/fijadas/descargadas)
+        const seeds = [];
+        const seenSeeds = new Set();
+        for (const c of [...continueWatching, ...recentlyWatched, ...myList, ...downloads]) {
+          if (!c.tmdbId || (c.mediaType !== 'movie' && c.mediaType !== 'tv')) continue;
+          const k = `${c.mediaType}:${c.tmdbId}`;
+          if (seenSeeds.has(k)) continue;
+          seenSeeds.add(k);
+          seeds.push({ mediaType: c.mediaType, tmdbId: c.tmdbId });
+          if (seeds.length >= 4) break;
+        }
+        const excludeRecs = new Set([...seenSeeds, ...seenWatched]);
+        let recommendedRaw = await catalog.getRecommendationsForSeeds(seeds, excludeRecs);
+        if (recommendedRaw.length === 0 && discoverData.configured) {
+          const fallbackPool = (discoverData.sections || []).flatMap((s) => s.items || []);
+          const seenFb = new Set();
+          recommendedRaw = fallbackPool
+            .filter((c) => {
+              const k = `${c.mediaType}:${c.tmdbId}`;
+              if (seenFb.has(k) || !c.rating || c.rating < 7.2) return false;
+              seenFb.add(k);
+              return true;
+            })
+            .sort((a, b) => (b.rating || 0) - (a.rating || 0))
+            .slice(0, 18);
+        }
+
+        const hero = annotateCardsForUser(discoverData.hero || [], callerUid, localMap, availTvItemIds, userItemsMap);
+        const top10 = annotateCardsForUser(discoverData.top10 || [], callerUid, localMap, availTvItemIds, userItemsMap);
+        const recommended = annotateCardsForUser(recommendedRaw, callerUid, localMap, availTvItemIds, userItemsMap);
+        const sections = (discoverData.sections || []).map((sec) => ({
+          ...sec,
+          items: annotateCardsForUser(sec.items, callerUid, localMap, availTvItemIds, userItemsMap),
+        }));
+
+        sendJson(res, 200, {
+          configured: discoverData.configured,
+          message: discoverData.message || '',
+          userName: jfHome.userName || '',
+          genres: NETFLIX_GENRES,
+          hero,
+          top10,
+          continueWatching,
+          downloads,
+          myList,
+          recommended,
+          recentlyWatched,
+          sections,
+        });
         return;
       }
 

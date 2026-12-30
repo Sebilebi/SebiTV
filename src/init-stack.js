@@ -67,6 +67,7 @@ const writeLf = (srcRel, dstName, mode = 0o644) => {
 };
 
 writeLf('docker/jellyfin-entrypoint.sh', 'jellyfin-entrypoint.sh', 0o755);
+writeLf('jellyfin-web/netflix-theme.css', 'netflix-theme.css', 0o644);
 writeLf('jellyfin-web/sebitv-ui.css', 'sebitv-ui.css', 0o644);
 writeLf('jellyfin-web/sebitv-ui.js', 'sebitv-ui.js', 0o644);
 

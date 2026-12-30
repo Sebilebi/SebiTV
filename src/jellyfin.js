@@ -230,6 +230,51 @@ export class JellyfinClient {
     }
   }
 
+  async getUserHomeContext(rawUserId, userToken = '') {
+    const empty = { userName: '', resumeItems: [], watchedItems: [], favoriteItems: [], latestItems: [] };
+    if (!rawUserId || rawUserId === 'default') return empty;
+    const cfg = this.getConfig();
+    const token = String(userToken || '').replace(/["\r\n]/g, '').trim() || (await this.getToken());
+    if (!token) return empty;
+
+    const headers = {
+      Accept: 'application/json',
+      Authorization: `MediaBrowser Token="${token}"`,
+      'X-Emby-Token': token,
+    };
+    const jfGet = async (ep) => {
+      try {
+        const res = await fetch(`${cfg.jellyfinUrl}${ep}`, { headers, signal: AbortSignal.timeout(4500) });
+        if (!res.ok) return null;
+        return res.json();
+      } catch {
+        return null;
+      }
+    };
+
+    const uid = encodeURIComponent(rawUserId);
+    const fields = 'ProviderIds,Overview,Genres,RunTimeTicks,UserData,SeriesId,ParentId,Path';
+    const [me, resume, watched, favorites, latest] = await Promise.all([
+      jfGet(`/Users/${uid}`),
+      jfGet(`/Users/${uid}/Items/Resume?Limit=15&Recursive=true&MediaTypes=Video&Fields=${fields}`),
+      jfGet(
+        `/Users/${uid}/Items?Recursive=true&Filters=IsPlayed&SortBy=DatePlayed&SortOrder=Descending&Limit=20&IncludeItemTypes=Movie,Series,Episode&Fields=${fields}`
+      ),
+      jfGet(
+        `/Users/${uid}/Items?Recursive=true&Filters=IsFavorite&Limit=24&IncludeItemTypes=Movie,Series&Fields=${fields}`
+      ),
+      jfGet(`/Users/${uid}/Items/Latest?Limit=18&Fields=${fields}`),
+    ]);
+
+    return {
+      userName: me?.Name || '',
+      resumeItems: Array.isArray(resume?.Items) ? resume.Items : [],
+      watchedItems: Array.isArray(watched?.Items) ? watched.Items : [],
+      favoriteItems: Array.isArray(favorites?.Items) ? favorites.Items : [],
+      latestItems: Array.isArray(latest) ? latest : Array.isArray(latest?.Items) ? latest.Items : [],
+    };
+  }
+
   /**
    * Configura automáticamente en Jellyfin bibliotecas aisladas por usuario:
    * - Cada cuenta dispone de sus propias 3 carpetas en `/data/media/users/<uid>/{movies,series,anime}`
