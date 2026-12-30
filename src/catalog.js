@@ -357,17 +357,44 @@ export class CatalogService {
       if (heroCandidates.length >= 6) break;
     }
 
+    const pickCatHero = (list) => {
+      const cand = list.find((c) => c.backdropUrl && c.overview) || list.find((c) => c.backdropUrl) || list[0] || null;
+      if (!cand) return null;
+      const topEntry = top10Pool.find((t) => t.mediaType === cand.mediaType && t.tmdbId === cand.tmdbId);
+      return { ...cand, rank: topEntry?.rank || null };
+    };
+    const catHeroRaw = {
+      movies: pickCatHero(movieCards),
+      series: pickCatHero(seriesCards),
+      anime: pickCatHero(animeCards),
+    };
+    const logoTargets = [...heroCandidates];
+    for (const ch of Object.values(catHeroRaw)) {
+      if (ch && !logoTargets.some((x) => x.mediaType === ch.mediaType && x.tmdbId === ch.tmdbId)) {
+        logoTargets.push(ch);
+      }
+    }
+
     const logoResults = await Promise.allSettled(
-      heroCandidates.map((h) => this.getTitleLogoUrl(h.mediaType, h.tmdbId))
+      logoTargets.map((h) => this.getTitleLogoUrl(h.mediaType, h.tmdbId))
     );
-    const hero = heroCandidates.map((h, i) => ({
-      ...h,
-      logoUrl: logoResults[i]?.status === 'fulfilled' ? logoResults[i].value : null,
-    }));
+    const logoMap = new Map();
+    logoTargets.forEach((h, i) => {
+      const val = logoResults[i]?.status === 'fulfilled' ? logoResults[i].value : null;
+      logoMap.set(`${h.mediaType}:${h.tmdbId}`, val);
+    });
+    const attachLogo = (h) => (h ? { ...h, logoUrl: logoMap.get(`${h.mediaType}:${h.tmdbId}`) || null } : null);
+    const hero = heroCandidates.map(attachLogo);
+    const categoryHeroes = {
+      movies: attachLogo(catHeroRaw.movies),
+      series: attachLogo(catHeroRaw.series),
+      anime: attachLogo(catHeroRaw.anime),
+    };
 
     const payload = {
       configured: true,
       hero,
+      categoryHeroes,
       top10: top10Pool,
       genres: NETFLIX_GENRES,
       sections: [
@@ -937,6 +964,8 @@ export class CatalogService {
 
     const tmdbRuntime = Number(data.runtime) > 0 ? Math.round(Number(data.runtime)) : null;
     const runtimeMinutes = type === 'movie' ? tmdbRuntime || anilistDuration || null : null;
+    const logoUrl = await this.getTitleLogoUrl(type, data.id).catch(() => null);
+    const detailGenres = (data.genres || []).map((g) => g.name).filter(Boolean).slice(0, 4);
 
     return {
       tmdbId: data.id,
@@ -952,6 +981,9 @@ export class CatalogService {
       year,
       runtimeMinutes,
       rating: data.vote_average ? Number(data.vote_average.toFixed(1)) : null,
+      matchScore: computeMatchScore(data.vote_average, data.popularity),
+      genres: detailGenres,
+      logoUrl,
       overview: data.overview || '',
       posterUrl: tmdbImage(data.poster_path, 'w500'),
       backdropUrl: tmdbImage(data.backdrop_path, 'w1280'),

@@ -6705,19 +6705,42 @@ html.sebitv-scrolled .MuiAppBar-root.MuiAppBar-colorDefault {
   -webkit-backdrop-filter: blur(12px) !important;
 }
 
-/* When Netflix Hero Billboard is mounted on Home, remove dead 48px MUI spacer under fixed AppBar so Hero bleeds to y=0 */
+/* When Netflix Top Navbar is active on browse/account/settings pages, hide Jellyfin's stock AppBar visually
+   while keeping its avatar trigger mounted so #app-user-menu opens natively right under our Netflix avatar */
+html.sebitv-nf-navbar-active .MuiAppBar-root:not(.osdHeader) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* When Netflix Home is active, completely replace Jellyfin's stock Home structure ("Mis contenidos", etc.)
+   and collapse the 48px MUI spacer so our Hero Billboard starts full-bleed at y = 0 */
+html.sebitv-nf-home-active .MuiAppBar-root.MuiAppBar-positionFixed + div[aria-hidden="true"],
 html.sebitv-has-nf-hero .MuiAppBar-root.MuiAppBar-positionFixed + div[aria-hidden="true"] {
   min-height: 0 !important;
   height: 0 !important;
 }
 
+html.sebitv-nf-home-active #indexPage .homeSectionsContainer,
+html.sebitv-nf-home-active .homePage .homeSectionsContainer {
+  display: none !important;
+}
+
+html.sebitv-nf-home-active #indexPage.page,
+html.sebitv-nf-home-active .homePage.page,
 html.sebitv-has-nf-hero #indexPage.page,
 html.sebitv-has-nf-hero .homePage.page {
   padding-top: 0 !important;
 }
 
-/* Keep SebiTV overlays, modals & report dialogs cleanly above Netflin's bottom fade */
+/* Give native Account / Settings pages clean clearance under our 68px Netflix navbar */
+html.sebitv-nf-navbar-active:not(.sebitv-nf-home-active) #myPreferencesMenuPage,
+html.sebitv-nf-navbar-active:not(.sebitv-nf-home-active) #userProfilePage {
+  padding-top: 26px !important;
+}
+
+/* Keep SebiTV overlays, title modals & report dialogs cleanly above Netflin's bottom fade */
 body:has(#sebitv-overlay[style*="display: flex"])::before,
+body:has(#sebitv-title-overlay[style*="display: flex"])::before,
 body:has(#sebitv-report-dialog[open])::before {
   display: none;
 }

@@ -1021,6 +1021,13 @@ export function createSebiApp() {
         }
 
         const hero = annotateCardsForUser(discoverData.hero || [], callerUid, localMap, availTvItemIds, userItemsMap);
+        const annotateSingle = (c) =>
+          c ? annotateCardsForUser([c], callerUid, localMap, availTvItemIds, userItemsMap)[0] : null;
+        const categoryHeroes = {
+          movies: annotateSingle(discoverData.categoryHeroes?.movies),
+          series: annotateSingle(discoverData.categoryHeroes?.series),
+          anime: annotateSingle(discoverData.categoryHeroes?.anime),
+        };
         const top10 = annotateCardsForUser(discoverData.top10 || [], callerUid, localMap, availTvItemIds, userItemsMap);
         const recommended = annotateCardsForUser(recommendedRaw, callerUid, localMap, availTvItemIds, userItemsMap);
         const sections = (discoverData.sections || []).map((sec) => ({
@@ -1034,6 +1041,7 @@ export function createSebiApp() {
           userName: jfHome.userName || '',
           genres: NETFLIX_GENRES,
           hero,
+          categoryHeroes,
           top10,
           continueWatching,
           downloads,
@@ -1094,7 +1102,11 @@ export function createSebiApp() {
             await engine.ensureRegistered(mediaType, tmdbId, { forceRefresh: true });
           }
           const item = await engine.getRichCatalogItem(existing.id, { userId: callerUid });
-          sendJson(res, 200, { registered: Boolean(callerUid === 'default' || item?.linkedForUser), item });
+          const logoUrl = await catalog.getTitleLogoUrl(mediaType, tmdbId).catch(() => null);
+          sendJson(res, 200, {
+            registered: Boolean(callerUid === 'default' || item?.linkedForUser),
+            item: item ? { ...item, logoUrl } : item,
+          });
           return;
         }
         const remote = await catalog.getFullDetails(mediaType, tmdbId);

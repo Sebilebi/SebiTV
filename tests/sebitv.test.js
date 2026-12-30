@@ -8143,8 +8143,8 @@ test('v1.9.10 (Jujutsu Kaisen completo): mapeo TMDB 1 temporada -> Cinemeta T1/T
   assert.equal(wrongPick, null, 'Un pack explícito de S01 jamás debe seleccionarse al pedir S03E05');
 });
 
-test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/géneros y renderizado condicional estricto para admins)', async () => {
-  // 1. Verificar archivos CSS Netflix locales (cero cian Jellyfin #00a4dc residual, marca SEBITV y estilos Netflix)
+test('v1.9.13: arquitectura 1:1 Netflix pura (barra Netflix, hover preview, modal de ficha, integración en Ajustes/Cuenta y Ajustes SebiTV solo admin)', async () => {
+  // 1. Verificar archivos CSS/JS Netflix locales (cero cian Jellyfin #00a4dc residual, animaciones Netflix y distribución nativa)
   const nfThemeCss = fs.readFileSync(new URL('../jellyfin-web/netflix-theme.css', import.meta.url), 'utf8');
   const uiCss = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.css', import.meta.url), 'utf8');
   const uiJs = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.js', import.meta.url), 'utf8');
@@ -8153,10 +8153,22 @@ test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/g
   assert.match(nfThemeCss, /--nf-bg:\s*#141414;/);
   assert.match(nfThemeCss, /--nf-red:\s*#e50914;/);
   assert.match(nfThemeCss, /--sebitv-nf-wordmark:/);
+  assert.match(nfThemeCss, /sebitv-nf-home-active #indexPage \.homeSectionsContainer/);
   assert.equal(uiCss.includes('#00a4dc'), false, 'sebitv-ui.css no debe conservar acentos cian #00a4dc de Jellyfin');
   assert.match(uiCss, /--sebi-accent:\s*#e50914;/);
+  assert.match(uiCss, /\.sebitv-nf-navbar\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-hero\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-top10-card\s*\{/);
+  assert.match(uiCss, /\.sebitv-nf-hover-portal\s*\{/);
+  assert.match(uiCss, /\.sebitv-nf-cw-bar\s*\{/);
+  assert.match(uiCss, /@keyframes nf-kenburns/);
+  assert.match(uiCss, /\.sebitv-title-overlay\s*\{/);
+  assert.match(uiCss, /\.sebitv-embedded-panel\s*\{/);
+  assert.match(uiJs, /sebitv-nf-navbar/);
+  assert.match(uiJs, /sebitv-nf-hover-portal/);
+  assert.match(uiJs, /sebitv-title-overlay/);
+  assert.match(uiJs, /sebitv-embedded-preferences/);
+  assert.match(uiJs, /sebitv-embedded-pair/);
   assert.match(entrySh, /\/ui\/netflix-theme\.css/);
   assert.match(entrySh, /insertAdjacentElement\('afterend'/);
 
@@ -8271,13 +8283,14 @@ test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/g
     }
   );
 
-  // Caso A: Usuario normal (NO admin) -> 0 nodos admin en el menú y reportBadgeHtml vacío
+  // Caso A: Usuario normal (NO admin) -> ZERO entradas SebiTV ni admin en el menú de perfil y reportBadgeHtml vacío
   mockWin.__nfTest.state.isJellyfinAdmin = false;
   mockWin.__nfTest.state.pendingReports = 5;
   mockWin.__nfTest.injectProfileMenuOption();
-  assert.equal(menuList.querySelector('#sebitv-profile-menu-item') !== null, true);
-  assert.equal(menuList.querySelector('#sebitv-profile-prefs-item') !== null, true);
-  assert.equal(menuList.querySelector('#sebitv-profile-pair-item') !== null, true);
+  assert.equal(menuList.querySelector('#sebitv-profile-menu-item'), null, 'No debe existir un menú duplicado de Catálogo SebiTV');
+  assert.equal(menuList.querySelector('#sebitv-profile-prefs-item'), null, 'Preferencias vive dentro de Ajustes generales');
+  assert.equal(menuList.querySelector('#sebitv-profile-pair-item'), null, 'Vincular App vive dentro de Cuenta / Perfil');
+  assert.equal(menuList.querySelector('#sebitv-profile-admin-settings'), null, 'Ajustes SebiTV jamás se renderiza para no administradores');
   assert.equal(
     menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length,
     0,
@@ -8285,14 +8298,18 @@ test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/g
   );
   assert.equal(mockWin.__nfTest.reportBadgeHtml(), '', 'reportBadgeHtml debe devolver vacío para no administradores');
 
-  // Caso B: Usuario administrador -> aparecen los 4 accesos admin + separador, y al dejar de ser admin se purgan físicamente del DOM
+  // Caso B: Usuario administrador -> aparece ÚNICAMENTE la entrada "Ajustes SebiTV" y al dejar de ser admin se purga físicamente del DOM
   mockWin.__nfTest.state.isJellyfinAdmin = true;
   mockWin.__nfTest.injectProfileMenuOption();
-  assert.equal(menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length, 5);
+  const adminSettingsItem = menuList.querySelector('#sebitv-profile-admin-settings');
+  assert.ok(adminSettingsItem !== null, 'El administrador debe ver la entrada exclusiva Ajustes SebiTV');
+  assert.equal(adminSettingsItem.querySelector('.MuiListItemText-primary')?.textContent, 'Ajustes SebiTV');
+  assert.equal(menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length, 1);
   assert.match(mockWin.__nfTest.reportBadgeHtml(), /data-sebitv-admin-only="1"/);
 
   mockWin.__nfTest.state.isJellyfinAdmin = false;
   mockWin.__nfTest.injectProfileMenuOption();
+  assert.equal(menuList.querySelector('#sebitv-profile-admin-settings'), null);
   assert.equal(
     menuList.querySelectorAll('[data-sebitv-admin-only="1"]').length,
     0,
@@ -8386,6 +8403,7 @@ test('v1.9.11: tema 1:1 Netflix (netflix-theme.css, /api/netflix-home, filtros/g
     assert.equal(nf.recentlyWatched[0].title, 'Origen');
     assert.equal(nf.myList.length, 1);
     assert.equal(nf.myList[0].title, 'Interstellar');
+    assert.ok(nf.categoryHeroes && 'movies' in nf.categoryHeroes && 'series' in nf.categoryHeroes && 'anime' in nf.categoryHeroes);
     assert.ok(Array.isArray(nf.genres) && nf.genres.length >= 10);
   } finally {
     await new Promise((r) => app.server.close(r));

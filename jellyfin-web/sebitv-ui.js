@@ -157,7 +157,8 @@
 
   const state = {
     overlayOpen: false,
-    currentView: 'discover', // 'discover' | 'detail' | 'downloads' | 'preferences' | 'pair' | 'storage' | 'logs' | 'settings'
+    titleModalOpen: false,
+    currentView: 'storage', // Admin console views: 'storage' | 'reports' | 'logs' | 'settings' | 'invitations'
     detailKey: null, // { mediaType, tmdbId, selectedSeason }
     activeDownloadsCount: 0,
     pendingReports: 0,
@@ -170,10 +171,12 @@
       heroIndex: 0,
       heroTimer: null,
       heroPaused: false,
-      homeFilter: 'home', // 'home' | 'trending' | 'recommended' | 'watched' | 'downloads' | 'mylist' | 'movies' | 'series' | 'anime'
-      homeGenre: '',
-      modalFilter: 'home',
-      modalGenre: '',
+      activeTab: 'home', // 'home' | 'series' | 'movies' | 'anime' | 'new' | 'mylist' | 'downloads' | 'search'
+      prevTab: 'home',
+      activeGenre: '',
+      searchQuery: '',
+      searchItems: null,
+      loading: false,
     },
     storageUi: {
       selectedKey: null, // userId | '__orphans__' | '__active__'
@@ -184,6 +187,12 @@
       report: null,
     },
   };
+
+  const nfCardRegistry = new Map();
+  let nfHoverIntentTimer = null;
+  let nfHoverCloseTimer = null;
+
+  const SEBITV_ARCH_WORDMARK_SVG = `<svg viewBox="0 0 248 66" aria-hidden="true"><defs><clipPath id="sebiArchClip"><path d="M0 0H248V65Q124 53 0 65Z"/></clipPath></defs><g fill="#E50914" clip-path="url(#sebiArchClip)"><path d="M39 17C39 9 33 4 22 4 11 4 5 10 5 19 5 28 10 32 20 36L25 38C29 40 31 42 31 47 31 52 28 55 22 55 17 55 14 52 14 46H4C4 58 11 65 22 65 34 65 41 58 41 47 41 37 36 32 26 28L21 26C17 24 15 22 15 18 15 14 18 12 22 12 26 12 29 14 29 17Z"/><path d="M49 5H81V15H60V29H78V39H60V54H81V64H49Z"/><path fill-rule="evenodd" d="M90 5H114C121 5 124 10 124 18 124 24 121 29 116 31 122 33 125 39 125 47 125 58 120 64 112 64H90ZM101 14V27H110C113 27 114 24 114 20.5 114 16.5 113 14 110 14ZM101 37V55H111C114 55 115 51 115 46 115 40 114 37 111 37Z"/><path d="M134 5H146V64H134Z"/><path d="M154 5H192V15H179V64H167V15H154Z"/><path d="M198 5H210L220 48L230 5H242L227 64H213Z"/></g></svg>`;
 
   /* Garantiza que netflix-theme.css quede cargado justo después de #reactRoot (ganando cascada MUI/Dashboard) */
   function ensureNetflixThemeAttached() {
@@ -248,6 +257,7 @@
     chevronLeft: 'M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z',
     chevronRight: 'M10 6 8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z',
     info: 'M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z',
+    bell: 'M12 22c1.1 0 2-.9 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z',
     eye: 'M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z',
     sparkle: 'M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z',
   };
@@ -501,7 +511,7 @@
     const hosts = [
       document.getElementById('sebitv-nav-reports'),
       document.getElementById('sebitv-dashboard-reports'),
-      document.getElementById('sebitv-profile-admin-reports'),
+      document.getElementById('sebitv-profile-admin-settings'),
     ].filter(Boolean);
     for (const host of hosts) {
       let badge = host.querySelector('[data-report-badge]');
@@ -620,9 +630,12 @@
   }
 
   function syncHudVisibility() {
-    if (isVideoPlaybackActive() && state.overlayOpen) {
-      closeOverlay();
+    if (isVideoPlaybackActive()) {
+      dismissNetflixHoverPortal(true);
+      if (state.overlayOpen) closeOverlay();
+      if (state.titleModalOpen) closeTitleModal();
     }
+    syncNetflixNavbar();
   }
 
   async function api(path, options = {}) {
@@ -735,59 +748,56 @@
     `;
   }
 
-  function renderNetflixCardHtml(card) {
+  function registerNetflixCard(card) {
+    const key = card.tmdbId
+      ? `${card.mediaType || 'movie'}:${card.tmdbId}:${card.jellyfinId || ''}`
+      : `jf:${card.jellyfinId || card.title || Math.random()}`;
+    nfCardRegistry.set(key, card);
+    if (nfCardRegistry.size > 400) {
+      nfCardRegistry.delete(nfCardRegistry.keys().next().value);
+    }
+    return key;
+  }
+
+  function renderNetflixCardHtml(card, { continueWatching = false, idx = 0 } = {}) {
     const img = card.backdropUrl || card.posterUrl || backdropPlaceholder(card.title);
     const isReady = card.localStatus === 'available' || card.localStatus === 'cached' || Boolean(card.directPlay);
     const isDownloading = ['downloading', 'searching', 'processing', 'queued', 'paused'].includes(card.localStatus);
-    const typeLabel = card.isAnime ? 'Anime' : card.mediaType === 'movie' ? 'Película' : 'Serie';
-    const matchPct = card.matchScore || (card.rating ? Math.min(99, Math.max(80, Math.round(74 + card.rating * 2.4))) : 94);
     const prog = Number(card.progressPct || 0);
-    const hasTmdb = Boolean(card.tmdbId);
     const directPlayId = card.directPlay && card.jellyfinId ? card.jellyfinId : '';
+    const regKey = registerNetflixCard(card);
+    const delayStyle = idx < 18 ? `style="animation-delay:${Math.min(idx * 24, 340)}ms"` : '';
 
     return `
-      <div class="sebitv-nf-card" data-sebi-card="1"
+      <div class="sebitv-nf-card ${continueWatching ? 'is-continue' : ''}" data-sebi-card="1"
+        data-nf-key="${esc(regKey)}"
         data-type="${esc(card.mediaType || 'movie')}"
         data-tmdb="${esc(card.tmdbId || '')}"
         data-jfid="${esc(directPlayId)}"
         data-local-id="${esc(card.localItemId || '')}"
-        data-local-status="${esc(card.localStatus || '')}">
+        data-local-status="${esc(card.localStatus || '')}"
+        title="${esc(card.title)}"
+        ${delayStyle}>
         <div class="sebitv-nf-card-media">
           <img class="sebitv-nf-card-img" loading="lazy" src="${esc(img)}" alt="${esc(card.title)}">
           <div class="sebitv-nf-card-scrim"></div>
           <span class="sebitv-nf-card-s">S</span>
           ${
-            isReady
-              ? `<span class="sebitv-nf-card-status is-ready" title="Disponible para reproducir">${ico('play', 'sm')}<span>Listo</span></span>`
-              : isDownloading
-                ? `<span class="sebitv-nf-card-status" title="Descargando">${ico('download', 'sm')}<span>${prog}%</span></span>`
-                : `<span class="sebitv-nf-card-status">${esc(typeLabel)}</span>`
-          }
-          <div class="sebitv-nf-card-overlay-title" title="${esc(card.title)}">${esc(card.title)}</div>
-          ${prog > 0 ? `<div class="sebitv-nf-card-progress"><div style="width:${Math.min(100, Math.max(3, prog))}%"></div></div>` : ''}
-        </div>
-        <div class="sebitv-nf-card-foot">
-          <div class="sebitv-nf-card-mini-actions">
-            ${
-              isReady
-                ? `<button type="button" class="sebitv-nf-mini-btn is-play" data-nf-quick="play" title="Reproducir" aria-label="Reproducir">${ico('play', 'sm')}</button>`
-                : `<button type="button" class="sebitv-nf-mini-btn is-dl" data-nf-quick="download" title="Descargar / Ver capítulos" aria-label="Descargar">${ico('download', 'sm')}</button>`
-            }
-            ${
-              hasTmdb
-                ? `<button type="button" class="sebitv-nf-mini-btn" data-nf-quick="lupa" title="Explorar versiones" aria-label="Explorar versiones">${ico('search', 'sm')}</button>`
+            isDownloading
+              ? `<span class="sebitv-nf-card-status">${ico('download', 'sm')}<span>${prog}%</span></span>`
+              : isReady && !continueWatching
+                ? `<span class="sebitv-nf-card-status is-ready" title="Listo para reproducir">${ico('play', 'sm')}<span>Listo</span></span>`
                 : ''
-            }
-            <button type="button" class="sebitv-nf-mini-btn is-more" data-nf-quick="info" title="Más información" aria-label="Más información">${ico('chevronDown', 'sm')}</button>
-          </div>
-          <div class="sebitv-nf-card-meta">
-            <span class="sebitv-nf-match">${matchPct}% para ti</span>
-            ${card.year ? `<span>${esc(card.year)}</span>` : ''}
-            <span class="sebitv-nf-hd-pill">${card.isAnime ? 'ANIME' : 'HD'}</span>
-            ${card.rating ? `<span style="color:#f5c518;display:inline-flex;align-items:center;gap:2px;">${ico('star', 'sm')}${card.rating}</span>` : ''}
-          </div>
-          ${card.subtitle ? `<div class="sebitv-nf-card-subline" title="${esc(card.subtitle)}">${esc(card.subtitle)}</div>` : ''}
+          }
+          ${continueWatching && card.subtitle ? `<div class="sebitv-nf-card-ep-label">${esc(card.subtitle)}</div>` : ''}
+          <div class="sebitv-nf-card-overlay-title">${esc(card.title)}</div>
+          ${!continueWatching && isDownloading && prog > 0 ? `<div class="sebitv-nf-card-progress"><div style="width:${Math.min(100, Math.max(3, prog))}%"></div></div>` : ''}
         </div>
+        ${
+          continueWatching
+            ? `<div class="sebitv-nf-cw-bar"><div style="width:${Math.min(100, Math.max(4, prog || 10))}%"></div></div>`
+            : ''
+        }
       </div>
     `;
   }
@@ -795,8 +805,10 @@
   function renderNetflixTop10CardHtml(card) {
     const img = card.posterUrl || card.backdropUrl || posterPlaceholder(card.title);
     const isReady = card.localStatus === 'available' || card.localStatus === 'cached';
+    const regKey = registerNetflixCard(card);
     return `
       <div class="sebitv-nf-top10-card" data-sebi-card="1"
+        data-nf-key="${esc(regKey)}"
         data-type="${esc(card.mediaType || 'movie')}"
         data-tmdb="${esc(card.tmdbId || '')}"
         data-local-id="${esc(card.localItemId || '')}"
@@ -812,17 +824,33 @@
     `;
   }
 
-  function renderNetflixRowHtml({ title, subtitle = '', items = [], variant = 'landscape' }) {
+  function renderNetflixRowHtml({ title, subtitle = '', items = [], variant = 'landscape', exploreTab = '' }) {
     if (!Array.isArray(items) || items.length === 0) return '';
+    const isCW = variant === 'continue';
     const cardsHtml =
       variant === 'top10'
         ? items.slice(0, 10).map((c, idx) => renderNetflixTop10CardHtml({ ...c, rank: c.rank || idx + 1 })).join('')
-        : items.map(renderNetflixCardHtml).join('');
+        : items.map((c, idx) => renderNetflixCardHtml(c, { continueWatching: isCW, idx })).join('');
+    const pageCount = Math.min(5, Math.max(1, Math.ceil(items.length / 5)));
+    const dashesHtml =
+      pageCount > 1
+        ? `<div class="sebitv-nf-page-dashes" aria-hidden="true">${Array.from(
+            { length: pageCount },
+            (_, i) => `<span class="sebitv-nf-page-dash ${i === 0 ? 'active' : ''}"></span>`
+          ).join('')}</div>`
+        : '';
+
     return `
       <section class="sebitv-nf-row">
         <div class="sebitv-nf-row-head">
-          <h2 class="sebitv-nf-row-title">${esc(cleanEmojiText(title) || title)}</h2>
-          ${subtitle ? `<span class="sebitv-nf-row-sub">${esc(subtitle)}</span>` : ''}
+          <h2 class="sebitv-nf-row-title ${exploreTab ? 'is-clickable' : ''}" ${exploreTab ? `data-nf-explore-tab="${esc(exploreTab)}"` : ''}>
+            <span>${esc(cleanEmojiText(title) || title)}</span>
+            ${exploreTab ? `<span class="sebitv-nf-row-explore">Explorar todo ${ico('chevronRight', 'sm')}</span>` : ''}
+          </h2>
+          <div style="display:flex;align-items:center;gap:12px;">
+            ${subtitle ? `<span class="sebitv-nf-row-sub">${esc(subtitle)}</span>` : ''}
+            ${dashesHtml}
+          </div>
         </div>
         <div class="sebitv-nf-row-stage">
           <button type="button" class="sebitv-nf-chevron left" data-nf-scroll="-1" aria-label="Anterior">${ico('chevronLeft', 'lg')}</button>
@@ -833,46 +861,151 @@
     `;
   }
 
-  function renderNetflixFilterBarHtml({ activeFilter = 'home', activeGenre = '', genres = [], counts = {}, inModal = false }) {
-    const filters = [
-      { id: 'home', label: 'Inicio' },
-      { id: 'trending', label: 'En tendencia' },
-      { id: 'recommended', label: 'Recomendados para ti' },
-      { id: 'watched', label: 'Vistos actualmente', count: counts.watched || 0 },
-      { id: 'downloads', label: 'Descargas', count: counts.downloads || 0 },
-      { id: 'mylist', label: 'Mi lista', count: counts.myList || 0 },
-      { id: 'movies', label: 'Películas' },
-      { id: 'series', label: 'Series' },
-      { id: 'anime', label: 'Anime' },
-    ];
-    return `
-      <div class="sebitv-nf-filterbar ${inModal ? 'in-modal' : ''}" data-nf-filterbar="${inModal ? 'modal' : 'home'}">
-        <div class="sebitv-nf-filter-pills">
-          ${filters
-            .map(
-              (f) => `
-              <button type="button" class="sebitv-nf-filter-pill ${activeFilter === f.id && !activeGenre ? 'active' : ''}" data-nf-filter="${f.id}">
-                <span>${esc(f.label)}</span>
-                ${f.count > 0 ? `<span class="sebitv-nf-pill-count">${f.count}</span>` : ''}
-              </button>
-            `
-            )
-            .join('')}
+  function dismissNetflixHoverPortal(immediate = false) {
+    clearTimeout(nfHoverIntentTimer);
+    clearTimeout(nfHoverCloseTimer);
+    const existing = document.getElementById('sebitv-nf-hover-portal');
+    if (!existing) return;
+    if (immediate) {
+      existing.remove();
+      return;
+    }
+    existing.classList.remove('is-open');
+    existing.classList.add('is-closing');
+    nfHoverCloseTimer = setTimeout(() => existing.remove(), 190);
+  }
+
+  function openNetflixHoverPortal(cardEl, card) {
+    if (!cardEl || !card || !cardEl.isConnected) return;
+    if (state.titleModalOpen || state.overlayOpen || isVideoPlaybackActive()) return;
+    dismissNetflixHoverPortal(true);
+
+    const rect = cardEl.getBoundingClientRect();
+    if (rect.width < 80 || rect.top < 36 || rect.bottom > window.innerHeight + 60) return;
+
+    const vw = window.innerWidth || 1440;
+    const baseWidth = Math.max(220, Math.min(276, rect.width));
+    const scale = 1.32;
+    const extraW = baseWidth * (scale - 1);
+    let originX = 'center';
+    let left = rect.left + (rect.width - baseWidth) / 2;
+    if (left - extraW / 2 < 24) {
+      originX = 'left';
+      left = Math.max(18, rect.left);
+    } else if (left + baseWidth + extraW / 2 > vw - 24) {
+      originX = 'right';
+      left = Math.min(vw - baseWidth - 18, rect.right - baseWidth);
+    }
+    const top = Math.max(72, Math.min(window.innerHeight - 270, rect.top - 16));
+
+    const img = card.backdropUrl || card.posterUrl || backdropPlaceholder(card.title);
+    const isReady = card.localStatus === 'available' || card.localStatus === 'cached' || Boolean(card.directPlay);
+    const matchPct = card.matchScore || (card.rating ? Math.min(99, Math.max(82, Math.round(74 + card.rating * 2.4))) : 94);
+    const genres = Array.isArray(card.genres) && card.genres.length > 0
+      ? card.genres.slice(0, 3)
+      : [card.isAnime ? 'Anime' : card.mediaType === 'movie' ? 'Cine' : 'Serie'];
+    const prog = Number(card.progressPct || 0);
+
+    const portal = document.createElement('div');
+    portal.id = 'sebitv-nf-hover-portal';
+    portal.className = 'sebitv-nf-hover-portal';
+    portal.style.left = `${Math.round(left)}px`;
+    portal.style.top = `${Math.round(top)}px`;
+    portal.style.width = `${Math.round(baseWidth)}px`;
+    portal.style.transformOrigin = `${originX} center`;
+    portal.innerHTML = `
+      <div class="sebitv-nf-hover-media">
+        <img src="${esc(img)}" alt="${esc(card.title)}">
+        <div class="sebitv-nf-card-scrim"></div>
+        <span class="sebitv-nf-card-s">S</span>
+        <div class="sebitv-nf-card-overlay-title">${esc(card.title)}</div>
+        ${prog > 0 ? `<div class="sebitv-nf-card-progress"><div style="width:${Math.min(100, Math.max(4, prog))}%"></div></div>` : ''}
+      </div>
+      <div class="sebitv-nf-hover-body">
+        <div class="sebitv-nf-hover-actions">
+          ${
+            isReady
+              ? `<button type="button" class="sebitv-nf-hover-btn is-play" data-portal-act="play" title="Reproducir" aria-label="Reproducir">${ico('play', 'sm')}</button>`
+              : `<button type="button" class="sebitv-nf-hover-btn is-dl" data-portal-act="download" title="${card.mediaType === 'movie' ? 'Descargar' : 'Ver episodios'}" aria-label="Descargar">${ico('download', 'sm')}</button>`
+          }
+          ${
+            card.localItemId
+              ? `<button type="button" class="sebitv-nf-hover-btn ${card.pinned ? 'is-pinned' : ''}" data-portal-act="pin" title="${card.pinned ? 'Quitar de Mi lista' : 'Añadir a Mi lista'}" aria-label="Mi lista">${ico(card.pinned ? 'check' : 'add', 'sm')}</button>`
+              : ''
+          }
+          ${
+            card.tmdbId
+              ? `<button type="button" class="sebitv-nf-hover-btn" data-portal-act="lupa" title="Explorar versiones" aria-label="Explorar versiones">${ico('search', 'sm')}</button>`
+              : ''
+          }
+          <button type="button" class="sebitv-nf-hover-btn is-more" data-portal-act="info" title="Más información" aria-label="Más información">${ico('chevronDown', 'sm')}</button>
         </div>
-        ${
-          genres.length > 0
-            ? `
-          <select class="sebitv-nf-genre-select" data-nf-genre-select="1" aria-label="Filtrar por género">
-            <option value="">Géneros</option>
-            ${genres
-              .map((g) => `<option value="${esc(g.id)}" ${String(activeGenre) === String(g.id) ? 'selected' : ''}>${esc(g.name)}</option>`)
-              .join('')}
-          </select>
-        `
-            : ''
-        }
+        <div class="sebitv-nf-hover-meta">
+          <span class="sebitv-nf-match">${matchPct}% para ti</span>
+          ${card.year ? `<span>${esc(card.year)}</span>` : ''}
+          <span class="sebitv-nf-hd-pill">${card.isAnime ? 'ANIME' : 'HD'}</span>
+          ${card.rating ? `<span style="color:#f5c518;display:inline-flex;align-items:center;gap:2px;">${ico('star', 'sm')}${card.rating}</span>` : ''}
+        </div>
+        ${card.subtitle ? `<div class="sebitv-nf-card-subline">${esc(card.subtitle)}</div>` : ''}
+        <div class="sebitv-nf-hover-genres">
+          ${genres.map((g, idx) => `${idx > 0 ? '<span class="sebitv-nf-genre-dot"></span>' : ''}<span>${esc(g)}</span>`).join('')}
+        </div>
       </div>
     `;
+
+    document.body.appendChild(portal);
+    requestAnimationFrame(() => {
+      if (portal.isConnected) portal.classList.add('is-open');
+    });
+
+    portal.addEventListener('pointerleave', () => dismissNetflixHoverPortal(false));
+    portal.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-portal-act]');
+      const act = btn?.getAttribute('data-portal-act') || 'info';
+      ev.stopPropagation();
+
+      if (act === 'pin' && card.localItemId) {
+        const nextPin = !card.pinned;
+        api('/api/pin', {
+          method: 'POST',
+          body: JSON.stringify({ targetType: 'item', id: card.localItemId, pinned: nextPin }),
+        }).then(() => {
+          card.pinned = nextPin;
+          state.netflixHome.stale = true;
+          btn.classList.toggle('is-pinned', nextPin);
+          btn.innerHTML = ico(nextPin ? 'check' : 'add', 'sm');
+        }).catch(() => {});
+        return;
+      }
+
+      dismissNetflixHoverPortal(true);
+      if (act === 'play') {
+        if (card.directPlay && card.jellyfinId) {
+          navigateToJellyfinItem(card.jellyfinId, { autoPlay: true });
+          return;
+        }
+        if (card.mediaType === 'movie' && card.localItemId && (card.localStatus === 'available' || card.localStatus === 'cached')) {
+          syncBrowserJellyfinToken().then(() =>
+            api('/api/play-target', {
+              method: 'POST',
+              body: JSON.stringify({ mediaType: 'movie', itemId: card.localItemId }),
+            })
+          ).then((res) => {
+            if (res?.jellyfinId) navigateToJellyfinItem(res.jellyfinId, { autoPlay: true });
+            else if (card.tmdbId) openTitleModal(card.mediaType, card.tmdbId, null);
+          }).catch(() => {
+            if (card.tmdbId) openTitleModal(card.mediaType, card.tmdbId, null);
+          });
+          return;
+        }
+      }
+
+      if (card.tmdbId) {
+        openTitleModal(card.mediaType || 'movie', Number(card.tmdbId), null, { autoOpenLupa: act === 'lupa' && card.mediaType === 'movie' });
+      } else if (card.jellyfinId) {
+        navigateToJellyfinItem(card.jellyfinId, { autoPlay: act === 'play' });
+      }
+    });
   }
 
   function renderCardHtml(card) {
@@ -880,12 +1013,255 @@
   }
 
   /* =========================================================================
-     1. Integración nativa en el Menú de Perfil de Jellyfin (Estilo Netflix + Estricto Admin)
+     1. Barra Superior 1:1 Netflix (#sebitv-nf-navbar) y Menú de Perfil (Solo Admin: Ajustes SebiTV)
      ========================================================================= */
+  function isNetflixNavbarRoute() {
+    const hash = window.location.hash || '';
+    if (!getCurrentJellyfinCredentials().token) return false;
+    if (isVideoPlaybackActive()) return false;
+    if (/^#!?\/(dashboard|login|selectserver|addserver|wizard|video)\b/i.test(hash)) return false;
+    return true;
+  }
+
+  function navigateNetflixTab(tabId) {
+    dismissNetflixHoverPortal(true);
+    closeTitleModal();
+    closeOverlay();
+    state.netflixHome.activeTab = tabId;
+    state.netflixHome.activeGenre = '';
+    if (tabId !== 'search') {
+      state.netflixHome.prevTab = tabId;
+      state.netflixHome.searchQuery = '';
+      const sBox = document.getElementById('sebitv-nf-search-box');
+      const sIn = document.getElementById('sebitv-nf-search-input');
+      if (sIn) sIn.value = '';
+      if (sBox) sBox.classList.remove('is-open', 'has-value');
+    }
+    const hash = window.location.hash || '';
+    const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
+    if (!isHome) {
+      window.location.hash = '#/home';
+    } else {
+      renderNetflixAppView();
+      window.scrollTo?.({ top: 0, behavior: 'smooth' });
+      if (state.netflixHome.stale || tabId === 'mylist' || tabId === 'downloads') {
+        state.netflixHome.stale = false;
+        injectHomeDiscoverRows(true);
+      }
+    }
+    syncNetflixNavbarActiveState();
+  }
+
+  function syncNetflixNavbarActiveState() {
+    const nav = document.getElementById('sebitv-nf-navbar');
+    if (!nav) return;
+    const hash = window.location.hash || '';
+    const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
+    const curTab = isHome ? state.netflixHome.activeTab : '';
+    nav.classList.toggle('is-solid', !isHome || ['mylist', 'downloads', 'search', 'new'].includes(curTab));
+    nav.querySelectorAll('[data-nf-nav]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-nf-nav') === curTab);
+    });
+    const dlCount = state.activeDownloadsCount || 0;
+    const dlPill = nav.querySelector('#sebitv-nf-nav-dl-pill');
+    if (dlPill) {
+      dlPill.style.display = dlCount > 0 ? 'inline-flex' : 'none';
+      if (dlPill.textContent !== String(dlCount)) dlPill.textContent = String(dlCount);
+    }
+    const bellDot = nav.querySelector('#sebitv-nf-bell-dot');
+    if (bellDot) bellDot.style.display = dlCount > 0 ? 'block' : 'none';
+  }
+
+  function syncNetflixNavbar() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const shouldShow = isNetflixNavbarRoute();
+    document.documentElement?.classList?.toggle('sebitv-nf-navbar-active', shouldShow);
+    let nav = document.getElementById('sebitv-nf-navbar');
+    if (!shouldShow) {
+      nav?.remove();
+      return;
+    }
+
+    if (!nav) {
+      nav = document.createElement('header');
+      nav.id = 'sebitv-nf-navbar';
+      nav.className = 'sebitv-nf-navbar';
+      const navItems = [
+        { id: 'home', label: 'Inicio' },
+        { id: 'series', label: 'Series' },
+        { id: 'movies', label: 'Películas' },
+        { id: 'anime', label: 'Anime' },
+        { id: 'new', label: 'Novedades populares' },
+        { id: 'mylist', label: 'Mi lista' },
+        { id: 'downloads', label: 'Descargas', hasDlBadge: true },
+      ];
+      nav.innerHTML = `
+        <div class="sebitv-nf-nav-left">
+          <button type="button" class="sebitv-nf-logo-btn" id="sebitv-nf-logo-home" aria-label="SebiTV Inicio">
+            ${SEBITV_ARCH_WORDMARK_SVG}
+          </button>
+          <ul class="sebitv-nf-nav-links">
+            ${navItems
+              .map(
+                (it) => `<li><button type="button" class="sebitv-nf-nav-link" data-nf-nav="${it.id}">
+                  <span>${esc(it.label)}</span>
+                  ${it.hasDlBadge ? '<span id="sebitv-nf-nav-dl-pill" class="sebitv-nf-nav-dl-pill" style="display:none">0</span>' : ''}
+                </button></li>`
+              )
+              .join('')}
+          </ul>
+          <div class="sebitv-nf-mobile-browse">
+            <button type="button" class="sebitv-nf-mobile-browse-btn" id="sebitv-nf-mobile-browse-btn">
+              <span>Explorar</span>${ico('chevronDown', 'sm')}
+            </button>
+            <div class="sebitv-nf-mobile-menu" id="sebitv-nf-mobile-menu">
+              ${navItems
+                .map((it) => `<button type="button" data-nf-nav="${it.id}">${esc(it.label)}</button>`)
+                .join('')}
+            </div>
+          </div>
+        </div>
+        <div class="sebitv-nf-nav-right">
+          <div class="sebitv-nf-search-box" id="sebitv-nf-search-box">
+            <button type="button" class="sebitv-nf-search-trigger" id="sebitv-nf-search-trigger" title="Buscar" aria-label="Buscar">${ico('search')}</button>
+            <input type="search" class="sebitv-nf-search-input" id="sebitv-nf-search-input" placeholder="Títulos, series, anime..." autocomplete="off">
+            <button type="button" class="sebitv-nf-search-clear" id="sebitv-nf-search-clear" aria-label="Limpiar búsqueda">${ico('close', 'sm')}</button>
+          </div>
+          <button type="button" class="sebitv-nf-nav-icon-btn" id="sebitv-nf-nav-bell" title="Descargas y actividad" aria-label="Descargas">
+            ${ico('bell')}
+            <span id="sebitv-nf-bell-dot" class="sebitv-nf-dl-dot" style="display:none"></span>
+          </button>
+          <button type="button" class="sebitv-nf-avatar-btn" id="sebitv-nf-nav-avatar" aria-label="Menú de Cuenta">
+            <span class="sebitv-nf-avatar-box"></span>
+            <span class="sebitv-nf-avatar-caret"></span>
+          </button>
+        </div>
+      `;
+      document.body.appendChild(nav);
+
+      nav.querySelector('#sebitv-nf-logo-home').onclick = () => navigateNetflixTab('home');
+      nav.querySelectorAll('[data-nf-nav]').forEach((btn) => {
+        btn.onclick = () => {
+          nav.querySelector('#sebitv-nf-mobile-menu')?.classList.remove('is-open');
+          navigateNetflixTab(btn.getAttribute('data-nf-nav'));
+        };
+      });
+
+      const mobBtn = nav.querySelector('#sebitv-nf-mobile-browse-btn');
+      const mobMenu = nav.querySelector('#sebitv-nf-mobile-menu');
+      mobBtn?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        mobMenu?.classList.toggle('is-open');
+      });
+      document.addEventListener('click', (ev) => {
+        if (mobMenu?.classList.contains('is-open') && !mobMenu.contains(ev.target) && ev.target !== mobBtn) {
+          mobMenu.classList.remove('is-open');
+        }
+      });
+
+      const sBox = nav.querySelector('#sebitv-nf-search-box');
+      const sTrigger = nav.querySelector('#sebitv-nf-search-trigger');
+      const sInput = nav.querySelector('#sebitv-nf-search-input');
+      const sClear = nav.querySelector('#sebitv-nf-search-clear');
+      let searchDebounce = null;
+
+      const runNavbarSearch = async () => {
+        const q = sInput.value.trim();
+        sBox.classList.toggle('has-value', q.length > 0);
+        if (q.length < 2) {
+          if (state.netflixHome.activeTab === 'search') {
+            navigateNetflixTab(state.netflixHome.prevTab || 'home');
+          }
+          return;
+        }
+        state.netflixHome.searchQuery = q;
+        state.netflixHome.activeTab = 'search';
+        uiLog('ui.search', `Búsqueda en catálogo: "${q}"`, { query: q });
+        const hash = window.location.hash || '';
+        const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
+        if (!isHome) window.location.hash = '#/home';
+        syncNetflixNavbarActiveState();
+        state.netflixHome.searchItems = null;
+        renderNetflixAppView();
+        try {
+          const resp = await api(`/api/search?q=${encodeURIComponent(q)}`);
+          if (state.netflixHome.searchQuery === q) {
+            state.netflixHome.searchItems = resp.items || [];
+            renderNetflixAppView();
+          }
+        } catch {
+          if (state.netflixHome.searchQuery === q) {
+            state.netflixHome.searchItems = [];
+            renderNetflixAppView();
+          }
+        }
+      };
+
+      sTrigger.onclick = () => {
+        const willOpen = !sBox.classList.contains('is-open');
+        sBox.classList.toggle('is-open', willOpen);
+        if (willOpen) sInput.focus();
+      };
+      sInput.addEventListener('input', () => {
+        sBox.classList.toggle('has-value', sInput.value.trim().length > 0);
+        clearTimeout(searchDebounce);
+        searchDebounce = setTimeout(runNavbarSearch, 320);
+      });
+      sInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          clearTimeout(searchDebounce);
+          runNavbarSearch();
+        } else if (ev.key === 'Escape') {
+          sInput.value = '';
+          sBox.classList.remove('is-open', 'has-value');
+          if (state.netflixHome.activeTab === 'search') navigateNetflixTab(state.netflixHome.prevTab || 'home');
+        }
+      });
+      sInput.addEventListener('blur', () => {
+        if (!sInput.value.trim()) sBox.classList.remove('is-open');
+      });
+      sClear.onclick = () => {
+        sInput.value = '';
+        sBox.classList.remove('has-value');
+        sInput.focus();
+        if (state.netflixHome.activeTab === 'search') navigateNetflixTab(state.netflixHome.prevTab || 'home');
+      };
+
+      nav.querySelector('#sebitv-nf-nav-bell').onclick = () => navigateNetflixTab('downloads');
+      nav.querySelector('#sebitv-nf-nav-avatar').onclick = (ev) => {
+        ev.stopPropagation();
+        const jfAvatarBtn =
+          document.querySelector('.MuiAppBar-root button[aria-controls="app-user-menu"]') ||
+          document.querySelector('.MuiAppBar-root button[aria-label*="Usuario"]') ||
+          document.querySelector('.MuiAppBar-root button[aria-label*="User"]') ||
+          document.querySelector('.MuiAppBar-root .MuiIconButton-root:has(.MuiAvatar-root)');
+        if (jfAvatarBtn) jfAvatarBtn.click();
+      };
+    }
+
+    const avatarBox = nav.querySelector('.sebitv-nf-avatar-box');
+    if (avatarBox) {
+      const jfImg = document.querySelector('.MuiAppBar-root .MuiAvatar-root img');
+      const nextSrc = jfImg?.getAttribute('src') || '';
+      if (avatarBox.dataset.syncedSrc !== nextSrc) {
+        avatarBox.dataset.syncedSrc = nextSrc;
+        avatarBox.style.backgroundImage = nextSrc ? `url("${nextSrc.replace(/"/g, '%22')}")` : '';
+      }
+    }
+
+    syncNetflixNavbarActiveState();
+  }
+
   function injectProfileMenuOption() {
-    // Asegurar que no quede ningún HUD flotante antiguo
+    // Asegurar que no quede ningún HUD flotante ni opciones antiguas duplicadas de SebiTV
     document.getElementById('sebitv-fab')?.remove();
     document.getElementById('sebitv-header-trigger')?.remove();
+    document.getElementById('sebitv-profile-menu-item')?.remove();
+    document.getElementById('sebitv-profile-prefs-item')?.remove();
+    document.getElementById('sebitv-profile-pair-item')?.remove();
+    document.getElementById('sebitv-profile-admin-storage')?.remove();
+    document.getElementById('sebitv-profile-admin-reports')?.remove();
+    document.getElementById('sebitv-profile-admin-logs')?.remove();
 
     const isAdmin = state.isJellyfinAdmin === true;
     if (!isAdmin) {
@@ -899,129 +1275,112 @@
       else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     };
 
-    const buildMenuClone = (anchorRef, { id, iconName, label, onClick, adminOnly = false, extraHtml = '' }) => {
-      const item = anchorRef.cloneNode(true);
-      item.id = id;
-      item.removeAttribute('href');
-      item.setAttribute('tabindex', '-1');
-      item.style.cursor = 'pointer';
-      if (adminOnly) item.setAttribute('data-sebitv-admin-only', '1');
-
-      const svgPath = item.querySelector('svg path');
-      if (svgPath) svgPath.setAttribute('d', SVG_PATHS[iconName] || SVG_PATHS.sebitv);
-      const svgEl = item.querySelector('svg');
-      if (svgEl) svgEl.setAttribute('data-testid', `SebiTv_${id}`);
-
-      const labelEl =
-        item.querySelector('.MuiListItemText-primary') ||
-        item.querySelector('.MuiListItemText-root span') ||
-        item.querySelector('span');
-      if (labelEl) labelEl.textContent = label;
-
-      if (extraHtml) {
-        const badgeWrap = document.createElement('span');
-        badgeWrap.className = 'sebitv-profile-dl-badge';
-        badgeWrap.innerHTML = extraHtml;
-        item.appendChild(badgeWrap);
-      }
-
-      item.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        closeMuiMenu(item);
-        onClick();
-      });
-      return item;
-    };
-
-    // 1A. Menú desplegable MUI de Perfil arriba a la derecha (Opciones usuario + opciones admin solo si isJellyfinAdmin === true)
+    // En el menú de Perfil:
+    // - Usuarios normales: ZERO nodos de SebiTV (Cuenta lleva Vincular App, Ajustes lleva Preferencias, y Descargas/Catálogo están en la barra Netflix).
+    // - Administradores (isJellyfinAdmin === true): ÚNICA entrada exclusiva "Ajustes SebiTV" que abre la consola de administración.
     const menus = document.querySelectorAll('ul.MuiMenu-list[role="menu"], ul[role="menu"]');
     for (const menuList of menus) {
       const settingsItem = menuList.querySelector('a[href*="mypreferencesmenu"]');
       const profileItem = menuList.querySelector('a[href*="userprofile"]');
       if (!settingsItem && !profileItem) continue;
-      const anchorRef = settingsItem || profileItem;
 
-      // Insertar opciones estándar de SebiTV para todos los usuarios (una sola vez por apertura)
-      if (!menuList.querySelector('#sebitv-profile-menu-item')) {
-        const dlBadgeHtml = `<span class="sebitv-badge-count" data-sebi-dl-badge="1" style="display:${
-          state.activeDownloadsCount > 0 ? 'inline-flex' : 'none'
-        }">${state.activeDownloadsCount}</span>`;
-        const sebitvItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-menu-item',
-          iconName: 'sebitv',
-          label: 'SebiTV',
-          extraHtml: dlBadgeHtml,
-          onClick: () => openOverlay('discover'),
-        });
-        const prefsItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-prefs-item',
-          iconName: 'tune',
-          label: 'Preferencias SebiTV',
-          onClick: () => openOverlay('preferences'),
-        });
-        const pairItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-pair-item',
-          iconName: 'devices',
-          label: 'Vincular App',
-          onClick: () => openOverlay('pair'),
-        });
-        anchorRef.insertAdjacentElement('afterend', sebitvItem);
-        sebitvItem.insertAdjacentElement('afterend', prefsItem);
-        prefsItem.insertAdjacentElement('afterend', pairItem);
-      }
+      const existingAdminBtn = menuList.querySelector('#sebitv-profile-admin-settings');
+      if (isAdmin && !existingAdminBtn) {
+        const anchorRef = settingsItem || profileItem;
+        const item = anchorRef.cloneNode(true);
+        item.id = 'sebitv-profile-admin-settings';
+        item.removeAttribute('href');
+        item.setAttribute('tabindex', '-1');
+        item.style.cursor = 'pointer';
+        item.setAttribute('data-sebitv-admin-only', '1');
 
-      // Opciones EXCLUSIVAS de administrador: SOLO se crean en el DOM si isJellyfinAdmin === true (nunca ocultas con display:none)
-      const hasAdminNodes = Boolean(menuList.querySelector('[data-sebitv-admin-only="1"]'));
-      if (isAdmin && !hasAdminNodes) {
-        const insertAfter = menuList.querySelector('#sebitv-profile-pair-item') || menuList.querySelector('#sebitv-profile-menu-item') || anchorRef;
-        const sep = document.createElement('hr');
-        sep.className = 'sebitv-profile-admin-sep';
-        sep.setAttribute('data-sebitv-admin-only', '1');
+        const svgPath = item.querySelector('svg path');
+        if (svgPath) svgPath.setAttribute('d', SVG_PATHS.settings);
+        const svgEl = item.querySelector('svg');
+        if (svgEl) svgEl.setAttribute('data-testid', 'SebiTvAdminSettingsIcon');
 
-        const storageItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-admin-storage',
-          iconName: 'storage',
-          label: 'Almacenamiento',
-          adminOnly: true,
-          onClick: () => openOverlay('storage'),
+        const labelEl =
+          item.querySelector('.MuiListItemText-primary') ||
+          item.querySelector('.MuiListItemText-root span') ||
+          item.querySelector('span');
+        if (labelEl) labelEl.textContent = 'Ajustes SebiTV';
+
+        const rBadge = reportBadgeHtml();
+        if (rBadge) {
+          const badgeWrap = document.createElement('span');
+          badgeWrap.className = 'sebitv-profile-dl-badge';
+          badgeWrap.innerHTML = rBadge;
+          item.appendChild(badgeWrap);
+        }
+
+        item.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeMuiMenu(item);
+          openOverlay('storage');
         });
-        const reportsItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-admin-reports',
-          iconName: 'warning',
-          label: 'Reportes',
-          adminOnly: true,
-          extraHtml: reportBadgeHtml(),
-          onClick: () => openOverlay('reports'),
-        });
-        const logsItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-admin-logs',
-          iconName: 'logs',
-          label: 'Logs',
-          adminOnly: true,
-          onClick: () => openOverlay('logs'),
-        });
-        const cfgItem = buildMenuClone(anchorRef, {
-          id: 'sebitv-profile-admin-settings',
-          iconName: 'settings',
-          label: 'Ajustes SebiTV',
-          adminOnly: true,
-          onClick: () => openOverlay('settings'),
-        });
-        insertAfter.insertAdjacentElement('afterend', sep);
-        sep.insertAdjacentElement('afterend', storageItem);
-        storageItem.insertAdjacentElement('afterend', reportsItem);
-        reportsItem.insertAdjacentElement('afterend', logsItem);
-        logsItem.insertAdjacentElement('afterend', cfgItem);
-      } else if (!isAdmin && hasAdminNodes) {
+        anchorRef.insertAdjacentElement('afterend', item);
+      } else if (!isAdmin && existingAdminBtn) {
         menuList.querySelectorAll('[data-sebitv-admin-only="1"]').forEach((n) => n.remove());
       }
     }
   }
 
   /* =========================================================================
-     2. Modal / Panel Principal (Catálogo, Ficha Detallada, Descargas, Ajustes)
+     2. Modal Puro de Ficha Netflix (#sebitv-title-overlay) y Consola Admin (#sebitv-overlay)
      ========================================================================= */
+  function ensureTitleOverlayElement() {
+    let el = document.getElementById('sebitv-title-overlay');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'sebitv-title-overlay';
+      el.className = 'sebitv-title-overlay';
+      el.style.display = 'none';
+      el.addEventListener('click', (ev) => {
+        if (ev.target === el) closeTitleModal();
+      });
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+
+  function closeTitleModal() {
+    state.titleModalOpen = false;
+    const el = document.getElementById('sebitv-title-overlay');
+    if (el) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }
+    if ((window.location.hash || '').includes('/details')) {
+      document.querySelectorAll('.sebitv-native-banner').forEach((b) => b.remove());
+      injectNativeDetailPageControls();
+    }
+  }
+
+  async function openTitleModal(mediaType, tmdbId, preferredSeason = null, { autoOpenLupa = false } = {}) {
+    dismissNetflixHoverPortal(true);
+    state.titleModalOpen = true;
+    state.detailKey = { mediaType, tmdbId: Number(tmdbId), selectedSeason: preferredSeason };
+    await syncBrowserJellyfinToken();
+
+    const overlay = ensureTitleOverlayElement();
+    overlay.style.display = 'flex';
+    overlay.innerHTML = `
+      <div class="sebitv-title-modal" role="dialog" aria-modal="true">
+        <button type="button" class="sebitv-title-close-float" id="sebitv-title-close" title="Cerrar" aria-label="Cerrar">${ico('close', 'lg')}</button>
+        <div class="sebitv-title-body" id="sebitv-title-body">
+          <div class="sebitv-nf-skel-hero" style="height:340px;margin:0 -32px 24px;"></div>
+        </div>
+      </div>
+    `;
+    overlay.scrollTop = 0;
+    overlay.querySelector('#sebitv-title-close').onclick = closeTitleModal;
+    await renderItemDetailInModal(mediaType, Number(tmdbId), preferredSeason, false);
+    if (autoOpenLupa && mediaType === 'movie') {
+      showCandidatePicker('movie', Number(tmdbId), null);
+    }
+  }
+
   function ensureOverlayElement() {
     let el = document.getElementById('sebitv-overlay');
     if (!el) {
@@ -1050,7 +1409,7 @@
     let activeBtn = null;
     document.querySelectorAll('.sebitv-nav-tab[data-nav]').forEach((btn) => {
       const target = btn.getAttribute('data-nav');
-      const isAct = target === viewName || (viewName === 'detail' && target === 'discover') || (viewName === 'search' && target === 'discover');
+      const isAct = target === viewName || (viewName === 'invitations' && target === 'settings');
       btn.classList.toggle('active', isAct);
       if (isAct) activeBtn = btn;
     });
@@ -1071,10 +1430,9 @@
   function closeOverlay() {
     state.overlayOpen = false;
     const el = document.getElementById('sebitv-overlay');
-    if (el) el.style.display = 'none';
-    if ((window.location.hash || '').includes('/details')) {
-      document.querySelectorAll('.sebitv-native-banner').forEach((b) => b.remove());
-      injectNativeDetailPageControls();
+    if (el) {
+      el.style.display = 'none';
+      el.innerHTML = '';
     }
   }
 
@@ -1092,6 +1450,7 @@
       inviteButton.type = 'button';
       inviteButton.id = 'sebitv-dashboard-invitations';
       inviteButton.className = 'sebitv-pill-btn secondary';
+      inviteButton.setAttribute('data-sebitv-admin-only', '1');
       inviteButton.textContent = 'Invitaciones de SebiTV';
       inviteButton.onclick = () => openOverlay('invitations');
       toolbar.appendChild(inviteButton);
@@ -1101,6 +1460,7 @@
       reportsButton.type = 'button';
       reportsButton.id = 'sebitv-dashboard-reports';
       reportsButton.className = 'sebitv-pill-btn secondary';
+      reportsButton.setAttribute('data-sebitv-admin-only', '1');
       reportsButton.innerHTML = `${ico('warning', 'sm')}<span>Reportes</span>${reportBadgeHtml()}`;
       reportsButton.onclick = () => openOverlay('reports');
       toolbar.appendChild(reportsButton);
@@ -1113,104 +1473,61 @@
       setPendingReports(0);
       purgeAdminOnlyDomNodes();
       state.storageUi.report = null;
-      if (state.overlayOpen && ['storage', 'logs', 'settings', 'invitations', 'reports'].includes(state.currentView)) {
-        renderDiscoverInModal();
-      } else {
-        syncNavScrollHints();
-      }
+      if (state.overlayOpen) closeOverlay();
       return;
     }
-
     injectProfileMenuOption();
     if (!state.overlayOpen) return;
-    const navWrap = document.querySelector('#sebitv-overlay .sebitv-nav-tabs');
-    if (!navWrap) return;
-    const existingStorage = document.getElementById('sebitv-nav-storage');
-    const existingLogs = document.getElementById('sebitv-nav-logs');
-    const existingCfg = document.getElementById('sebitv-nav-cfg');
-    const existingReports = document.getElementById('sebitv-nav-reports');
-
-    if (!existingStorage) {
-      const stBtn = document.createElement('button');
-      stBtn.className = 'sebitv-nav-tab';
-      stBtn.id = 'sebitv-nav-storage';
-      stBtn.setAttribute('data-nav', 'storage');
-      stBtn.setAttribute('data-sebitv-admin-only', '1');
-      stBtn.setAttribute('title', 'Almacenamiento por usuario');
-      stBtn.innerHTML = `${ico('storage', 'sm')}<span>Almacenamiento</span>`;
-      stBtn.onclick = () => renderStorageInModal();
-      if (existingLogs) navWrap.insertBefore(stBtn, existingLogs);
-      else navWrap.appendChild(stBtn);
-    }
-    if (!existingLogs) {
-      const logsBtn = document.createElement('button');
-      logsBtn.className = 'sebitv-nav-tab';
-      logsBtn.id = 'sebitv-nav-logs';
-      logsBtn.setAttribute('data-nav', 'logs');
-      logsBtn.setAttribute('data-sebitv-admin-only', '1');
-      logsBtn.innerHTML = `${ico('logs', 'sm')}<span>Logs</span>`;
-      logsBtn.onclick = () => renderLogsInModal();
-      navWrap.appendChild(logsBtn);
-    }
-    if (!existingCfg) {
-      const cfgBtn = document.createElement('button');
-      cfgBtn.className = 'sebitv-nav-tab';
-      cfgBtn.id = 'sebitv-nav-cfg';
-      cfgBtn.setAttribute('data-nav', 'settings');
-      cfgBtn.setAttribute('data-sebitv-admin-only', '1');
-      cfgBtn.setAttribute('title', 'Ajustes');
-      cfgBtn.innerHTML = `${ico('settings', 'sm')}<span>Ajustes</span>`;
-      cfgBtn.onclick = () => renderSettingsInModal();
-      navWrap.appendChild(cfgBtn);
-    }
-    if (!existingReports) {
-      const reports = document.createElement('button');
-      reports.className = 'sebitv-nav-tab';
-      reports.id = 'sebitv-nav-reports';
-      reports.dataset.nav = 'reports';
-      reports.setAttribute('data-sebitv-admin-only', '1');
-      reports.innerHTML = `${ico('warning', 'sm')}<span>Reportes</span>${reportBadgeHtml()}`;
-      reports.onclick = () => renderReportsInModal();
-      navWrap.insertBefore(reports, document.getElementById('sebitv-nav-logs'));
-    }
     updateActiveNavTab(state.currentView === 'invitations' ? 'settings' : state.currentView);
   }
 
-  async function openOverlay(view = 'discover', detailParams = null) {
-    state.overlayOpen = true;
-    await syncBrowserJellyfinToken();
-    if (['storage', 'logs', 'settings', 'invitations', 'reports'].includes(view) && !state.isJellyfinAdmin) {
-      view = 'discover';
+  /* Consola exclusiva de Administradores ("Ajustes SebiTV") — redirige vistas de usuario a su ubicación nativa Netflix */
+  async function openOverlay(view = 'storage', detailParams = null) {
+    if (view === 'detail' && detailParams) {
+      await openTitleModal(detailParams.mediaType, detailParams.tmdbId, detailParams.selectedSeason);
+      return;
     }
-    state.currentView = view;
-    if (detailParams) state.detailKey = detailParams;
+    if (view === 'discover') {
+      navigateNetflixTab('home');
+      return;
+    }
+    if (view === 'downloads') {
+      navigateNetflixTab('downloads');
+      return;
+    }
+    if (view === 'preferences') {
+      closeTitleModal();
+      closeOverlay();
+      window.location.hash = '#/mypreferencesmenu';
+      return;
+    }
+    if (view === 'pair') {
+      closeTitleModal();
+      closeOverlay();
+      window.location.hash = '#/userprofile';
+      return;
+    }
+
+    await syncBrowserJellyfinToken();
+    if (state.isJellyfinAdmin !== true) {
+      purgeAdminOnlyDomNodes();
+      return;
+    }
+
+    dismissNetflixHoverPortal(true);
+    closeTitleModal();
+    state.overlayOpen = true;
+    const adminView = ['storage', 'reports', 'logs', 'settings', 'invitations'].includes(view) ? view : 'storage';
+    state.currentView = adminView;
 
     const overlay = ensureOverlayElement();
     overlay.style.display = 'flex';
     overlay.innerHTML = `
-      <div class="sebitv-modal">
+      <div class="sebitv-modal" data-sebitv-admin-only="1">
         <div class="sebitv-modal-header">
-          <span class="sebitv-brand-pill">${ico('sebitv')}<span>SebiTV</span></span>
+          <span class="sebitv-brand-pill">${ico('settings', 'sm')}<span>Ajustes SebiTV</span></span>
           <div class="sebitv-nav-shell" id="sebitv-nav-shell">
             <div class="sebitv-nav-tabs" id="sebitv-nav-tabs">
-              <button class="sebitv-nav-tab" id="sebitv-nav-home" data-nav="discover">
-                ${ico('explore', 'sm')}<span>Catálogo</span>
-              </button>
-              <button class="sebitv-nav-tab" id="sebitv-nav-dl" data-nav="downloads">
-                ${ico('download', 'sm')}<span>Descargas</span>
-                <span id="sebitv-modal-dl-count" data-sebi-dl-badge="1" class="sebitv-badge-count" style="display:${
-                  state.activeDownloadsCount > 0 ? 'inline-flex' : 'none'
-                }">${state.activeDownloadsCount}</span>
-              </button>
-              <button class="sebitv-nav-tab" id="sebitv-nav-prefs" data-nav="preferences">
-                ${ico('tune', 'sm')}<span>Preferencias</span>
-              </button>
-              <button class="sebitv-nav-tab" id="sebitv-nav-pair" data-nav="pair">
-                ${ico('devices', 'sm')}<span>Vincular App</span>
-              </button>
-              ${
-                state.isJellyfinAdmin === true
-                  ? `
               <button class="sebitv-nav-tab" id="sebitv-nav-storage" data-nav="storage" data-sebitv-admin-only="1" title="Almacenamiento por usuario">
                 ${ico('storage', 'sm')}<span>Almacenamiento</span>
               </button>
@@ -1220,24 +1537,17 @@
               <button class="sebitv-nav-tab" id="sebitv-nav-logs" data-nav="logs" data-sebitv-admin-only="1">
                 ${ico('logs', 'sm')}<span>Logs</span>
               </button>
-              <button class="sebitv-nav-tab" id="sebitv-nav-cfg" data-nav="settings" data-sebitv-admin-only="1" title="Ajustes">
+              <button class="sebitv-nav-tab" id="sebitv-nav-cfg" data-nav="settings" data-sebitv-admin-only="1" title="Ajustes del servidor">
                 ${ico('settings', 'sm')}<span>Ajustes</span>
               </button>
-              `
-                  : ''
-              }
             </div>
           </div>
-          <div class="sebitv-header-tools">
-            <div class="sebitv-search-wrap">
-              <span class="sebitv-search-ico">${ico('search', 'sm')}</span>
-              <input type="search" class="sebitv-search-input" id="sebitv-global-search" placeholder="Buscar película, serie o anime...">
-            </div>
+          <div class="sebitv-header-tools" style="flex:0 0 auto;min-width:0;">
             <button class="sebitv-close-icon-btn" id="sebitv-close-modal" title="Cerrar" aria-label="Cerrar">${ico('close', 'lg')}</button>
           </div>
         </div>
         <div class="sebitv-modal-content" id="sebitv-modal-body">
-          <p style="color:var(--sebi-muted)">Cargando...</p>
+          <p style="color:var(--sebi-muted)">Cargando panel de administración...</p>
         </div>
       </div>
     `;
@@ -1253,84 +1563,86 @@
     }
 
     document.getElementById('sebitv-close-modal').onclick = closeOverlay;
-    document.getElementById('sebitv-nav-home').onclick = () => renderDiscoverInModal();
-    document.getElementById('sebitv-nav-dl').onclick = () => renderDownloadsInModal();
-    document.getElementById('sebitv-nav-prefs').onclick = () => renderPreferencesInModal();
-    document.getElementById('sebitv-nav-pair').onclick = () => renderPairAppInModal();
-    const navStorage = document.getElementById('sebitv-nav-storage');
-    if (navStorage) navStorage.onclick = () => renderStorageInModal();
-    const navReports = document.getElementById('sebitv-nav-reports');
-    if (navReports) navReports.onclick = () => renderReportsInModal();
-    const navLogs = document.getElementById('sebitv-nav-logs');
-    if (navLogs) navLogs.onclick = () => renderLogsInModal();
-    const navCfg = document.getElementById('sebitv-nav-cfg');
-    if (navCfg) navCfg.onclick = () => renderSettingsInModal();
-    syncAdminTabsInModal();
+    document.getElementById('sebitv-nav-storage').onclick = () => renderStorageInModal();
+    document.getElementById('sebitv-nav-reports').onclick = () => renderReportsInModal();
+    document.getElementById('sebitv-nav-logs').onclick = () => renderLogsInModal();
+    document.getElementById('sebitv-nav-cfg').onclick = () => renderSettingsInModal();
 
-    const searchInput = document.getElementById('sebitv-global-search');
-    let debounce = null;
-    const triggerModalSearch = () => {
-      const q = searchInput.value.trim();
-      if (q.length >= 2) {
-        uiLog('ui.search', `Búsqueda en catálogo: "${q}"`, { query: q });
-        renderSearchInModal(q);
-      } else if (q.length === 0) renderDiscoverInModal();
-    };
-    searchInput.addEventListener('input', () => {
-      clearTimeout(debounce);
-      debounce = setTimeout(triggerModalSearch, 350);
-    });
-    searchInput.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') {
-        clearTimeout(debounce);
-        triggerModalSearch();
-      }
-    });
-
-    if (view === 'discover') await renderDiscoverInModal();
-    else if (view === 'detail' && state.detailKey) {
-      await renderItemDetailInModal(state.detailKey.mediaType, state.detailKey.tmdbId, state.detailKey.selectedSeason);
-    } else if (view === 'downloads') await renderDownloadsInModal();
-    else if (view === 'preferences') await renderPreferencesInModal();
-    else if (view === 'pair') await renderPairAppInModal();
-    else if (view === 'storage') await renderStorageInModal();
-    else if (view === 'logs') await renderLogsInModal();
-    else if (view === 'settings') await renderSettingsInModal();
-    else if (view === 'invitations') await renderWebInvitesInModal();
-    else if (view === 'reports') await renderReportsInModal(detailParams?.reportId);
+    if (adminView === 'storage') await renderStorageInModal();
+    else if (adminView === 'reports') await renderReportsInModal(detailParams?.reportId);
+    else if (adminView === 'logs') await renderLogsInModal();
+    else if (adminView === 'settings') await renderSettingsInModal();
+    else if (adminView === 'invitations') await renderWebInvitesInModal();
   }
 
   function bindRowChevrons(container) {
-    container.querySelectorAll('[data-nf-scroll]').forEach((btn) => {
-      btn.onclick = (ev) => {
-        ev.stopPropagation();
-        const dir = Number(btn.getAttribute('data-nf-scroll')) || 1;
-        const track = btn.closest('.sebitv-nf-row-stage')?.querySelector('.sebitv-nf-row-track');
-        if (!track) return;
-        const step = Math.max(260, Math.round(track.clientWidth * 0.82));
-        track.scrollBy({ left: dir * step, behavior: 'smooth' });
-      };
+    container.querySelectorAll('.sebitv-nf-row').forEach((row) => {
+      const track = row.querySelector('.sebitv-nf-row-track');
+      const dashes = [...row.querySelectorAll('.sebitv-nf-page-dash')];
+      if (track && dashes.length > 1) {
+        const updateDashes = () => {
+          const maxScroll = Math.max(1, track.scrollWidth - track.clientWidth);
+          const ratio = Math.max(0, Math.min(1, track.scrollLeft / maxScroll));
+          const activeIdx = Math.min(dashes.length - 1, Math.round(ratio * (dashes.length - 1)));
+          dashes.forEach((d, idx) => d.classList.toggle('active', idx === activeIdx));
+        };
+        track.addEventListener('scroll', updateDashes, { passive: true });
+      }
+      row.querySelectorAll('[data-nf-scroll]').forEach((btn) => {
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          dismissNetflixHoverPortal(true);
+          const dir = Number(btn.getAttribute('data-nf-scroll')) || 1;
+          if (!track) return;
+          const step = Math.max(260, Math.round(track.clientWidth * 0.85));
+          track.scrollBy({ left: dir * step, behavior: 'smooth' });
+        };
+      });
+      const exploreTitle = row.querySelector('[data-nf-explore-tab]');
+      if (exploreTitle) {
+        exploreTitle.onclick = () => navigateNetflixTab(exploreTitle.getAttribute('data-nf-explore-tab'));
+      }
     });
   }
 
   function bindCardClicks(container) {
     bindRowChevrons(container);
+    const supportsHover =
+      typeof window.matchMedia === 'function' && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+
     container.querySelectorAll('[data-sebi-card="1"]').forEach((el) => {
       const mediaType = el.getAttribute('data-type') || 'movie';
       const rawTmdb = el.getAttribute('data-tmdb');
       const tmdbId = rawTmdb ? Number(rawTmdb) : 0;
       const directJfId = el.getAttribute('data-jfid') || '';
-      const localItemId = Number(el.getAttribute('data-local-id') || 0);
-      const localStatus = el.getAttribute('data-local-status') || '';
+      const nfKey = el.getAttribute('data-nf-key') || '';
+      const cardData = nfKey ? nfCardRegistry.get(nfKey) : null;
       const cardTitle =
+        cardData?.title ||
         el.querySelector('.sebitv-nf-card-overlay-title')?.textContent ||
-        el.querySelector('.sebitv-card-title')?.textContent ||
         el.getAttribute('title') ||
         '';
 
-      const openDetail = (autoOpenLupa = false) => {
+      if (supportsHover && cardData) {
+        el.addEventListener('pointerenter', () => {
+          clearTimeout(nfHoverIntentTimer);
+          nfHoverIntentTimer = setTimeout(() => {
+            openNetflixHoverPortal(el, cardData);
+          }, 290);
+        });
+        el.addEventListener('pointerleave', () => {
+          clearTimeout(nfHoverIntentTimer);
+        });
+      }
+
+      el.addEventListener('click', () => {
+        dismissNetflixHoverPortal(true);
+        if (directJfId && el.classList.contains('is-continue')) {
+          navigateToJellyfinItem(directJfId, { autoPlay: true });
+          return;
+        }
         if (!tmdbId && directJfId) {
-          navigateToJellyfinItem(directJfId, { autoPlay: false });
+          navigateToJellyfinItem(directJfId, { autoPlay: true });
           return;
         }
         if (!tmdbId) return;
@@ -1339,257 +1651,19 @@
           tmdbId,
           title: cardTitle,
         });
-        state.currentView = 'detail';
-        state.detailKey = { mediaType, tmdbId, selectedSeason: null };
-        const run = state.overlayOpen
-          ? renderItemDetailInModal(mediaType, tmdbId, null)
-          : openOverlay('detail', state.detailKey);
-        if (autoOpenLupa && mediaType === 'movie') {
-          Promise.resolve(run).then(() => showCandidatePicker('movie', tmdbId, null));
-        }
-      };
-
-      el.querySelectorAll('[data-nf-quick]').forEach((qBtn) => {
-        qBtn.onclick = async (ev) => {
-          ev.stopPropagation();
-          const action = qBtn.getAttribute('data-nf-quick');
-          if (action === 'play') {
-            if (directJfId) {
-              navigateToJellyfinItem(directJfId, { autoPlay: true });
-              return;
-            }
-            if (mediaType === 'movie' && localItemId && (localStatus === 'available' || localStatus === 'cached')) {
-              qBtn.disabled = true;
-              try {
-                await syncBrowserJellyfinToken();
-                const res = await api('/api/play-target', {
-                  method: 'POST',
-                  body: JSON.stringify({ mediaType: 'movie', itemId: localItemId }),
-                });
-                if (res.jellyfinId) {
-                  navigateToJellyfinItem(res.jellyfinId, { autoPlay: true });
-                  return;
-                }
-              } catch {}
-              qBtn.disabled = false;
-            }
-            openDetail(false);
-          } else if (action === 'lupa') {
-            openDetail(true);
-          } else {
-            openDetail(false);
-          }
-        };
-      });
-
-      el.addEventListener('click', () => {
-        if (directJfId && !tmdbId) {
-          navigateToJellyfinItem(directJfId, { autoPlay: true });
-          return;
-        }
-        openDetail(false);
+        openTitleModal(mediaType, tmdbId, null);
       });
     });
   }
 
-  async function resolveNetflixFilteredItems(homeData, filterId, genreId) {
-    if (genreId) {
-      const cat = ['movies', 'series', 'anime', 'trending'].includes(filterId) ? filterId : 'all';
-      const resp = await api(`/api/discover?category=${encodeURIComponent(cat)}&genre=${encodeURIComponent(genreId)}`);
-      const gName = (homeData?.genres || []).find((g) => String(g.id) === String(genreId))?.name || 'Género';
-      const catNames = { movies: 'Películas', series: 'Series', anime: 'Anime', trending: 'En tendencia', all: 'Catálogo' };
-      return { title: `${catNames[cat] || 'Catálogo'} · ${gName}`, items: resp.items || [] };
-    }
-    if (filterId === 'trending') {
-      return { title: 'En tendencia ahora', items: homeData?.sections?.find((s) => s.id === 'trending')?.items || [] };
-    }
-    if (filterId === 'recommended') {
-      return { title: 'Recomendados para ti', items: homeData?.recommended || [] };
-    }
-    if (filterId === 'watched') {
-      const combined = [...(homeData?.continueWatching || []), ...(homeData?.recentlyWatched || [])];
-      const seen = new Set();
-      const dedup = combined.filter((c) => {
-        const k = c.tmdbId ? `${c.mediaType}:${c.tmdbId}` : `jf:${c.jellyfinId}`;
-        if (seen.has(k)) return false;
-        seen.add(k);
-        return true;
-      });
-      return { title: 'Vistos actualmente y recientemente', items: dedup };
-    }
-    if (filterId === 'downloads') {
-      return { title: 'Tus descargas y disponibles', items: homeData?.downloads || [] };
-    }
-    if (filterId === 'mylist') {
-      return { title: 'Mi lista (Fijados y Favoritos)', items: homeData?.myList || [] };
-    }
-    if (['movies', 'series', 'anime'].includes(filterId)) {
-      const resp = await api(`/api/discover?category=${encodeURIComponent(filterId)}`);
-      const titles = { movies: 'Películas', series: 'Series', anime: 'Anime' };
-      return { title: titles[filterId] || 'Catálogo', items: resp.items || [] };
-    }
-    return { title: '', items: [] };
-  }
-
-  function buildNetflixHomeRowsHtml(data, { includeContinueWatching = true } = {}) {
-    const rows = [];
-    if (includeContinueWatching && data.continueWatching?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: data.userName ? `Seguir viendo para ${data.userName}` : 'Seguir viendo',
-          items: data.continueWatching,
-        })
-      );
-    }
-    if (data.downloads?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: 'Tus descargas',
-          subtitle: `${data.downloads.length} ${data.downloads.length === 1 ? 'título' : 'títulos'}`,
-          items: data.downloads,
-        })
-      );
-    }
-    if (data.myList?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: 'Mi lista',
-          items: data.myList,
-        })
-      );
-    }
-    if (data.top10?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: 'Top 10 hoy en SebiTV',
-          items: data.top10,
-          variant: 'top10',
-        })
-      );
-    }
-    if (data.recommended?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: 'Recomendados para ti',
-          subtitle: 'Basado en tu actividad',
-          items: data.recommended,
-        })
-      );
-    }
-    if (data.recentlyWatched?.length) {
-      rows.push(
-        renderNetflixRowHtml({
-          title: 'Volver a ver',
-          items: data.recentlyWatched,
-        })
-      );
-    }
-    for (const sec of data.sections || []) {
-      rows.push(renderNetflixRowHtml({ title: sec.title, items: sec.items }));
-    }
-    return rows.join('');
-  }
-
   async function renderDiscoverInModal() {
-    state.currentView = 'discover';
-    updateActiveNavTab('discover');
-    const body = document.getElementById('sebitv-modal-body');
-    if (!body) return;
-    try {
-      const data = await api('/api/netflix-home').catch(() => api('/api/discover'));
-      state.netflixHome.data = data;
-      if (!data.configured) {
-        body.innerHTML = `
-          <div style="text-align:center;padding:30px 10px;">
-            <h3>Catálogo Global en preparación</h3>
-            <p style="color:var(--sebi-muted);max-width:560px;margin:10px auto 20px;">
-              ${esc(data.message)}
-            </p>
-            ${
-              state.isJellyfinAdmin === true
-                ? `<button class="sebitv-pill-btn" id="sebitv-goto-cfg" data-sebitv-admin-only="1">${ico('settings', 'sm')}<span>Configurar TMDB API Key</span></button>`
-                : ''
-            }
-          </div>
-        `;
-        const gotoCfg = document.getElementById('sebitv-goto-cfg');
-        if (gotoCfg) gotoCfg.onclick = () => renderSettingsInModal();
-        return;
-      }
-
-      const paintModalCatalog = async () => {
-        const nf = state.netflixHome;
-        const counts = {
-          watched: (data.continueWatching?.length || 0) + (data.recentlyWatched?.length || 0),
-          downloads: data.downloads?.length || 0,
-          myList: data.myList?.length || 0,
-        };
-        const filterHtml = renderNetflixFilterBarHtml({
-          activeFilter: nf.modalFilter,
-          activeGenre: nf.modalGenre,
-          genres: data.genres || [],
-          counts,
-          inModal: true,
-        });
-
-        let contentHtml = '';
-        if (nf.modalFilter === 'home' && !nf.modalGenre) {
-          contentHtml = buildNetflixHomeRowsHtml(data, { includeContinueWatching: true });
-        } else {
-          body.innerHTML = `${filterHtml}<p style="color:var(--sebi-muted);padding:16px 0;">Cargando selección...</p>`;
-          const filtered = await resolveNetflixFilteredItems(data, nf.modalFilter, nf.modalGenre);
-          contentHtml =
-            filtered.items.length > 0
-              ? `<div class="sebitv-nf-row-head"><h2 class="sebitv-nf-row-title">${esc(filtered.title)}</h2><span class="sebitv-nf-row-sub">${filtered.items.length} títulos</span></div><div class="sebitv-nf-grid">${filtered.items.map(renderNetflixCardHtml).join('')}</div>`
-              : `<div class="sebitv-nf-empty-box">No hay títulos en "${esc(filtered.title)}" todavía.</div>`;
-        }
-
-        body.innerHTML = `${filterHtml}${contentHtml}`;
-        bindCardClicks(body);
-        body.querySelectorAll('[data-nf-filter]').forEach((btn) => {
-          btn.onclick = () => {
-            nf.modalFilter = btn.getAttribute('data-nf-filter') || 'home';
-            nf.modalGenre = '';
-            paintModalCatalog();
-          };
-        });
-        const genreSel = body.querySelector('[data-nf-genre-select="1"]');
-        if (genreSel) {
-          genreSel.onchange = () => {
-            nf.modalGenre = genreSel.value;
-            paintModalCatalog();
-          };
-        }
-      };
-
-      await paintModalCatalog();
-    } catch (err) {
-      body.innerHTML = `<p style="color:var(--sebi-red)">Error cargando catálogo: ${esc(err.message)}</p>`;
-    }
+    navigateNetflixTab('home');
   }
 
   async function renderSearchInModal(query) {
-    state.currentView = 'search';
-    updateActiveNavTab('search');
-    const body = document.getElementById('sebitv-modal-body');
-    if (!body) return;
-    body.innerHTML = `<p style="color:var(--sebi-muted)">Buscando "${esc(query)}"...</p>`;
-    try {
-      const data = await api(`/api/search?q=${encodeURIComponent(query)}`);
-      if (!data.items || data.items.length === 0) {
-        body.innerHTML = `<p style="color:var(--sebi-muted)">Sin resultados para "${esc(query)}".</p>`;
-        return;
-      }
-      body.innerHTML = `
-        <div class="sebitv-nf-row-head"><h2 class="sebitv-nf-row-title">Resultados para "${esc(query)}"</h2><span class="sebitv-nf-row-sub">${data.items.length} títulos</span></div>
-        <div class="sebitv-nf-grid">
-          ${data.items.map(renderNetflixCardHtml).join('')}
-        </div>
-      `;
-      bindCardClicks(body);
-    } catch (err) {
-      body.innerHTML = `<p style="color:var(--sebi-red)">Error en búsqueda: ${esc(err.message)}</p>`;
-    }
+    state.netflixHome.searchQuery = query;
+    state.netflixHome.activeTab = 'search';
+    navigateNetflixTab('search');
   }
 
   let pendingNativePlay;
@@ -1610,6 +1684,7 @@
     if (serverId) targetParams.set('serverId', serverId);
     const targetHash = `${prefix}details?${targetParams}`;
     closeOverlay();
+    closeTitleModal();
     if (targetHash !== currentHash) window.location.hash = targetHash;
 
     if (autoPlay) {
@@ -1715,12 +1790,10 @@
      3. Ficha Detallada: Sin botón Play hasta que esté 100% descargado
      ========================================================================= */
   async function renderItemDetailInModal(mediaType, tmdbId, preferredSeason = null, silentRefresh = false) {
-    state.currentView = 'detail';
-    updateActiveNavTab('detail');
-    const body = document.getElementById('sebitv-modal-body');
+    const body = document.getElementById('sebitv-title-body') || document.getElementById('sebitv-modal-body');
     if (!body) return;
     if (!silentRefresh) {
-      body.innerHTML = '<p style="color:var(--sebi-muted)">Cargando ficha completa y capítulos...</p>';
+      body.innerHTML = '<div class="sebitv-nf-skel-hero" style="height:340px;margin:0 -32px 24px;"></div>';
     }
 
     try {
@@ -2069,14 +2142,19 @@
           : '';
 
       const detailBrandLabel = item.is_anime || item.isAnime ? 'ANIME' : mediaType === 'movie' ? 'PELÍCULA' : 'SERIE';
-      const detailMatch = item.rating ? Math.min(99, Math.max(82, Math.round(74 + item.rating * 2.4))) : 95;
+      const detailMatch = item.matchScore || (item.rating ? Math.min(99, Math.max(82, Math.round(74 + item.rating * 2.4))) : 95);
       const heroBg = backdrop || poster;
+      const detailGenres = Array.isArray(item.genres) ? item.genres : [];
 
       body.innerHTML = `
         <div class="sebitv-nf-detail-hero" style="${heroBg ? `background-image:url('${esc(heroBg)}')` : ''}">
           <div class="sebitv-nf-detail-hero-inner">
             <div class="sebitv-nf-brand-tag"><span class="sebitv-nf-monogram">S</span><span>${detailBrandLabel}</span></div>
-            <h2 class="sebitv-nf-detail-title">${esc(item.title)}</h2>
+            ${
+              item.logoUrl
+                ? `<img class="sebitv-nf-hero-logo" src="${esc(item.logoUrl)}" alt="${esc(item.title)}" style="max-height:110px;margin-bottom:14px;">`
+                : `<h2 class="sebitv-nf-detail-title">${esc(item.title)}</h2>`
+            }
             <div class="sebitv-hero-actions">
               ${heroButtonsHtml}
               ${reportButton(mediaType === 'movie' ? 'Reportar película' : item.is_anime ? 'Reportar anime' : 'Reportar serie', 'data-report-item')}
@@ -2097,6 +2175,7 @@
             </p>
           </div>
           <div class="sebitv-nf-detail-side">
+            ${detailGenres.length > 0 ? `<div><span class="sebitv-nf-detail-side-label">Géneros:</span>${esc(detailGenres.join(', '))}</div>` : ''}
             <div><span class="sebitv-nf-detail-side-label">Perfil de descarga:</span></div>
             <div class="sebitv-rule-pills" style="margin:0;">
               ${renderRulePillsHtml(item.languageRule || '')}
@@ -2893,12 +2972,10 @@
   }
 
   /* =========================================================================
-     4. Vista de Cola de Descargas Activas, Preferencias, Logs y Ajustes
+     4. Vistas de Descargas Activas, Preferencias (en Ajustes) y Vincular App (en Cuenta)
      ========================================================================= */
-  async function renderDownloadsInModal() {
-    state.currentView = 'downloads';
-    updateActiveNavTab('downloads');
-    const body = document.getElementById('sebitv-modal-body');
+  async function renderDownloadsInModal(targetEl = null) {
+    const body = targetEl || document.getElementById('sebitv-nf-downloads-active') || document.getElementById('sebitv-modal-body');
     if (!body) return;
     try {
       const { active } = await api('/api/downloads/active');
@@ -3066,7 +3143,7 @@
         row.onclick = () => {
           const tmdbId = Number(row.getAttribute('data-tmdb'));
           const kind = row.getAttribute('data-dl-open');
-          if (tmdbId) renderItemDetailInModal(kind, tmdbId, null);
+          if (tmdbId) openTitleModal(kind, tmdbId, null);
         };
       });
     } catch (err) {
@@ -3074,10 +3151,8 @@
     }
   }
 
-  async function renderPreferencesInModal() {
-    state.currentView = 'preferences';
-    updateActiveNavTab('preferences');
-    const body = document.getElementById('sebitv-modal-body');
+  async function renderPreferencesInModal(targetEl = null) {
+    const body = targetEl || document.getElementById('sebitv-embedded-preferences') || document.getElementById('sebitv-modal-body');
     if (!body) return;
 
     const audioOpts = [
@@ -3459,11 +3534,9 @@
     }
   }
 
-  async function renderPairAppInModal() {
-    state.currentView = 'pair';
-    updateActiveNavTab('pair');
+  async function renderPairAppInModal(targetEl = null) {
     clearPairInterval();
-    const body = document.getElementById('sebitv-modal-body');
+    const body = targetEl || document.getElementById('sebitv-embedded-pair') || document.getElementById('sebitv-modal-body');
     if (!body) return;
 
     const creds = getCurrentJellyfinCredentials();
@@ -3620,7 +3693,7 @@
             };
 
             pairStatusInterval = setInterval(async () => {
-              if (!state.overlayOpen || state.currentView !== 'pair') {
+              if (!body.isConnected) {
                 clearPairInterval();
                 return;
               }
@@ -3631,7 +3704,7 @@
                   const sl = document.getElementById('sebitv-pair-action-slot');
                   if (sl) {
                     sl.innerHTML = `
-                      <div class="sebitv-pair-active-box" style="border-color:rgba(56,193,114,0.45);background:rgba(56,193,114,0.1);">
+                      <div class="sebitv-pair-active-box" style="border-color:rgba(70,211,105,0.45);background:rgba(70,211,105,0.1);">
                         <div style="color:var(--sebi-green);font-weight:600;display:flex;align-items:center;gap:8px;">
                           ${ico('check', 'sm')}
                           <span>Aplicación vinculada e iniciada correctamente (${esc(st.claimedDeviceName || 'Jellyfin App')}).</span>
@@ -3640,13 +3713,13 @@
                     `;
                   }
                   setTimeout(() => {
-                    if (state.overlayOpen && state.currentView === 'pair') renderPairAppInModal();
+                    if (body.isConnected) renderPairAppInModal(body);
                   }, 1800);
                   return;
                 }
                 if (!st.active || st.remainingSec <= 0) {
                   clearPairInterval();
-                  await renderPairAppInModal();
+                  if (body.isConnected) await renderPairAppInModal(body);
                   return;
                 }
                 const tEl = document.getElementById('sebitv-pair-timer');
@@ -5142,7 +5215,12 @@
     }
 
     const gotoDl = document.getElementById('sebitv-st-goto-dl');
-    if (gotoDl) gotoDl.onclick = () => renderDownloadsInModal();
+    if (gotoDl) {
+      gotoDl.onclick = () => {
+        closeOverlay();
+        navigateNetflixTab('downloads');
+      };
+    }
 
     body.querySelectorAll('[data-st-toggle-show]').forEach((btn) => {
       btn.onclick = () => {
@@ -5158,8 +5236,7 @@
         const mediaType = el.getAttribute('data-st-open-type');
         const tmdbId = Number(el.getAttribute('data-st-open-tmdb'));
         if (!mediaType || !tmdbId) return;
-        state.detailKey = { mediaType, tmdbId, selectedSeason: null };
-        renderItemDetailInModal(mediaType, tmdbId, null);
+        openTitleModal(mediaType, tmdbId, null);
       };
     });
 
@@ -5224,7 +5301,7 @@
   }
 
   /* =========================================================================
-     5. Inyección directa 1:1 Netflix en páginas nativas de Jellyfin (Hero, Filtros, Inicio, Búsqueda y Series)
+     5. Aplicación 100% Pura 1:1 Netflix en Home + Integración en Ajustes y Cuenta
      ========================================================================= */
   function stopNetflixHeroRotation() {
     if (state.netflixHome.heroTimer) {
@@ -5233,8 +5310,8 @@
     }
   }
 
-  function renderNetflixHeroInDom(shell, heroList) {
-    if (!shell || !Array.isArray(heroList) || heroList.length === 0) return;
+  function renderNetflixHeroInDom(heroBox, heroList) {
+    if (!heroBox || !Array.isArray(heroList) || heroList.length === 0) return;
     const nf = state.netflixHome;
     nf.heroIndex = ((nf.heroIndex % heroList.length) + heroList.length) % heroList.length;
     const slide = heroList[nf.heroIndex];
@@ -5243,8 +5320,6 @@
     const isReady = isMovieReady || isTvReady;
     const brandType = slide.isAnime ? 'ANIME' : slide.mediaType === 'movie' ? 'PELÍCULA' : 'SERIE';
     const matchPct = slide.matchScore || 96;
-    const heroBox = shell.querySelector('#sebitv-nf-hero');
-    if (!heroBox) return;
 
     heroBox.innerHTML = `
       <div class="sebitv-nf-hero-bg is-active" style="background-image:url('${esc(slide.backdropUrl || slide.posterUrl || '')}')"></div>
@@ -5342,15 +5417,13 @@
           } catch {}
           primaryBtn.disabled = false;
         }
-        openOverlay('detail', { mediaType: slide.mediaType, tmdbId: slide.tmdbId, selectedSeason: null });
+        openTitleModal(slide.mediaType, slide.tmdbId, null);
       };
     }
 
     const infoBtn = heroBox.querySelector('#sebitv-nf-hero-info');
     if (infoBtn) {
-      infoBtn.onclick = () => {
-        openOverlay('detail', { mediaType: slide.mediaType, tmdbId: slide.tmdbId, selectedSeason: null });
-      };
+      infoBtn.onclick = () => openTitleModal(slide.mediaType, slide.tmdbId, null);
     }
 
     const pinBtn = heroBox.querySelector('#sebitv-nf-hero-pin');
@@ -5362,71 +5435,61 @@
           body: JSON.stringify({ targetType: 'item', id: slide.localItemId, pinned: nextPinned }),
         });
         slide.pinned = nextPinned;
-        renderNetflixHeroInDom(shell, heroList);
+        state.netflixHome.stale = true;
+        renderNetflixHeroInDom(heroBox, heroList);
       };
     }
 
     heroBox.querySelector('#sebitv-nf-hero-prev')?.addEventListener('click', () => {
       nf.heroIndex = (nf.heroIndex - 1 + heroList.length) % heroList.length;
-      renderNetflixHeroInDom(shell, heroList);
+      renderNetflixHeroInDom(heroBox, heroList);
     });
     heroBox.querySelector('#sebitv-nf-hero-next')?.addEventListener('click', () => {
       nf.heroIndex = (nf.heroIndex + 1) % heroList.length;
-      renderNetflixHeroInDom(shell, heroList);
+      renderNetflixHeroInDom(heroBox, heroList);
     });
     heroBox.querySelectorAll('[data-hero-idx]').forEach((bar) => {
       bar.onclick = () => {
         nf.heroIndex = Number(bar.getAttribute('data-hero-idx')) || 0;
-        renderNetflixHeroInDom(shell, heroList);
+        renderNetflixHeroInDom(heroBox, heroList);
       };
     });
   }
 
-  async function injectHomeDiscoverRows(force = false) {
-    const hash = window.location.hash || '';
-    const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
-    if (!isHome) {
+  function startHeroRotation(heroList) {
+    stopNetflixHeroRotation();
+    if (!Array.isArray(heroList) || heroList.length <= 1) return;
+    state.netflixHome.heroTimer = setInterval(() => {
+      if (state.netflixHome.heroPaused || state.overlayOpen || state.titleModalOpen || isVideoPlaybackActive()) return;
+      const heroBox = document.getElementById('sebitv-nf-hero');
+      if (!heroBox || !heroBox.isConnected) {
+        stopNetflixHeroRotation();
+        return;
+      }
+      state.netflixHome.heroIndex = (state.netflixHome.heroIndex + 1) % heroList.length;
+      renderNetflixHeroInDom(heroBox, heroList);
+    }, 9500);
+  }
+
+  async function renderNetflixAppView() {
+    const app = document.getElementById('sebitv-nf-app');
+    const data = state.netflixHome.data;
+    if (!app || !data) return;
+
+    dismissNetflixHoverPortal(true);
+    stopNetflixHeroRotation();
+    syncNetflixNavbarActiveState();
+
+    const nf = state.netflixHome;
+    const tab = nf.activeTab || 'home';
+
+    if (!data.configured) {
       document.documentElement?.classList?.remove('sebitv-has-nf-hero');
-      stopNetflixHeroRotation();
-      return;
-    }
-
-    const homeTab =
-      document.querySelector('.homeSectionsContainer') ||
-      document.querySelector('#indexPage .sections') ||
-      document.querySelector('.page:not(.hide) .sections');
-    if (!homeTab || !homeTab.parentNode) return;
-
-    let heroShell = document.getElementById('sebitv-nf-hero-shell');
-    let wrapper = document.getElementById('sebitv-home-discover');
-    if (wrapper && wrapper.dataset.loaded === '1' && heroShell && !force) {
-      document.documentElement?.classList?.toggle('sebitv-has-nf-hero', Boolean(heroShell.querySelector('#sebitv-nf-hero .sebitv-nf-hero-bg')));
-      return;
-    }
-
-    if (!heroShell) {
-      heroShell = document.createElement('div');
-      heroShell.id = 'sebitv-nf-hero-shell';
-      homeTab.parentNode.insertBefore(heroShell, homeTab);
-    }
-    if (!wrapper) {
-      wrapper = document.createElement('div');
-      wrapper.id = 'sebitv-home-discover';
-      wrapper.className = 'sebitv-home-wrapper';
-      homeTab.parentNode.insertBefore(wrapper, homeTab.nextSibling);
-    }
-
-    try {
-      const data = await api('/api/netflix-home').catch(() => api('/api/discover'));
-      state.netflixHome.data = data;
-
-      if (!data.configured) {
-        heroShell.innerHTML = '';
-        document.documentElement?.classList?.remove('sebitv-has-nf-hero');
-        wrapper.innerHTML = `
+      app.innerHTML = `
+        <div class="sebitv-nf-page-view">
           <div class="sebitv-native-banner">
             <div>
-              <strong>SebiTV listo:</strong> Añade tu <code>TMDB_API_KEY</code> gratuita para explorar todo el catálogo mundial estilo Netflix aquí mismo.
+              <strong>SebiTV listo:</strong> Añade tu <code>TMDB_API_KEY</code> gratuita para activar el catálogo mundial 1:1 Netflix.
             </div>
             ${
               state.isJellyfinAdmin === true
@@ -5434,125 +5497,322 @@
                 : ''
             }
           </div>
+        </div>
+      `;
+      const b = document.getElementById('sebitv-banner-cfg');
+      if (b) b.onclick = () => openOverlay('settings');
+      return;
+    }
+
+    // ── Vista Búsqueda en vivo (desde barra superior Netflix) ──
+    if (tab === 'search') {
+      document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      const items = nf.searchItems;
+      app.innerHTML = `
+        <div class="sebitv-nf-page-view">
+          <h1 class="sebitv-nf-page-title">Resultados para «${esc(nf.searchQuery)}»</h1>
+          ${
+            items === null
+              ? `<div class="sebitv-nf-skel-row" style="padding:0;">${'<div class="sebitv-nf-skel-card"></div>'.repeat(5)}</div>`
+              : items.length > 0
+                ? `<div class="sebitv-nf-grid">${items.map((c, idx) => renderNetflixCardHtml(c, { idx })).join('')}</div>`
+                : `<div class="sebitv-nf-empty-box">No se encontraron títulos que coincidan con «${esc(nf.searchQuery)}».</div>`
+          }
+        </div>
+      `;
+      bindCardClicks(app);
+      return;
+    }
+
+    // ── Vista Descargas (1:1 Netflix Downloads dedicada) ──
+    if (tab === 'downloads') {
+      document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      const readyItems = (data.downloads || []).filter((d) => d.localStatus === 'available' || d.localStatus === 'cached');
+      app.innerHTML = `
+        <div class="sebitv-nf-page-view">
+          <h1 class="sebitv-nf-page-title">${ico('download', 'lg')}<span>Descargas</span></h1>
+          <div id="sebitv-nf-downloads-active" style="margin-bottom:32px;">
+            <p style="color:var(--sebi-muted)">Comprobando descargas activas...</p>
+          </div>
+          ${
+            readyItems.length > 0
+              ? `
+                <div class="sebitv-nf-row-head" style="margin-bottom:14px;">
+                  <h2 class="sebitv-nf-row-title">Disponibles en tu perfil (${readyItems.length})</h2>
+                </div>
+                <div class="sebitv-nf-grid">${readyItems.map((c, idx) => renderNetflixCardHtml(c, { idx })).join('')}</div>
+              `
+              : `<div class="sebitv-nf-empty-box">Cuando descargues películas, series o anime aparecerán aquí listos para reproducir al instante.</div>`
+          }
+        </div>
+      `;
+      bindCardClicks(app);
+      await renderDownloadsInModal(document.getElementById('sebitv-nf-downloads-active'));
+      return;
+    }
+
+    // ── Vista Mi lista (Fijados y Favoritos) ──
+    if (tab === 'mylist') {
+      document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      const list = data.myList || [];
+      app.innerHTML = `
+        <div class="sebitv-nf-page-view">
+          <h1 class="sebitv-nf-page-title">Mi lista</h1>
+          ${
+            list.length > 0
+              ? `<div class="sebitv-nf-grid">${list.map((c, idx) => renderNetflixCardHtml(c, { idx })).join('')}</div>`
+              : `<div class="sebitv-nf-empty-box">Aún no has añadido títulos a tu lista. Pulsa <strong>+</strong> o <strong>Fijar</strong> en cualquier serie o película para guardarla aquí.</div>`
+          }
+        </div>
+      `;
+      bindCardClicks(app);
+      return;
+    }
+
+    // ── Vista Novedades populares ──
+    if (tab === 'new') {
+      document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      const trendingSec = (data.sections || []).find((s) => s.id === 'trending');
+      const newSec = (data.sections || []).find((s) => s.id === 'new');
+      app.innerHTML = `
+        <div class="sebitv-nf-page-view">
+          <h1 class="sebitv-nf-page-title">Novedades populares</h1>
+          ${renderNetflixRowHtml({ title: 'Top 10 hoy en SebiTV', items: data.top10 || [], variant: 'top10' })}
+          ${trendingSec ? renderNetflixRowHtml({ title: 'En tendencia ahora', items: trendingSec.items }) : ''}
+          ${newSec ? renderNetflixRowHtml({ title: 'Estrenos recientes', items: newSec.items }) : ''}
+          ${data.recommended?.length ? renderNetflixRowHtml({ title: 'Recomendados para ti', subtitle: 'Basado en tu actividad', items: data.recommended }) : ''}
+        </div>
+      `;
+      bindCardClicks(app);
+      return;
+    }
+
+    // ── Vistas Categoría Netflix: Series / Películas / Anime (con subcabecera + desplegable Géneros) ──
+    if (['series', 'movies', 'anime'].includes(tab)) {
+      const catTitles = { series: 'Series', movies: 'Películas', anime: 'Anime' };
+      const genres = data.genres || [];
+      const genreSelectHtml = `
+        <select class="sebitv-nf-genre-select" id="sebitv-nf-cat-genre" aria-label="Filtrar por género">
+          <option value="">Géneros</option>
+          ${genres
+            .map((g) => `<option value="${esc(g.id)}" ${String(nf.activeGenre) === String(g.id) ? 'selected' : ''}>${esc(g.name)}</option>`)
+            .join('')}
+        </select>
+      `;
+
+      if (nf.activeGenre) {
+        document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+        const gName = genres.find((g) => String(g.id) === String(nf.activeGenre))?.name || 'Género';
+        app.innerHTML = `
+          <div class="sebitv-nf-cat-bar">
+            <h1 class="sebitv-nf-cat-heading">${esc(catTitles[tab])} · ${esc(gName)}</h1>
+            ${genreSelectHtml}
+          </div>
+          <div style="padding:10px 3.3% 72px;" id="sebitv-nf-cat-grid-slot">
+            <div class="sebitv-nf-skel-row" style="padding:0;">${'<div class="sebitv-nf-skel-card"></div>'.repeat(5)}</div>
+          </div>
         `;
-        wrapper.dataset.loaded = '1';
-        const b = document.getElementById('sebitv-banner-cfg');
-        if (b) b.onclick = () => openOverlay('settings');
+        app.querySelector('#sebitv-nf-cat-genre').onchange = (ev) => {
+          nf.activeGenre = ev.target.value;
+          renderNetflixAppView();
+        };
+        try {
+          const resp = await api(`/api/discover?category=${encodeURIComponent(tab)}&genre=${encodeURIComponent(nf.activeGenre)}`);
+          const slot = document.getElementById('sebitv-nf-cat-grid-slot');
+          if (slot) {
+            const items = resp.items || [];
+            slot.innerHTML =
+              items.length > 0
+                ? `<div class="sebitv-nf-grid">${items.map((c, idx) => renderNetflixCardHtml(c, { idx })).join('')}</div>`
+                : `<div class="sebitv-nf-empty-box">Sin títulos disponibles para este género.</div>`;
+            bindCardClicks(slot);
+          }
+        } catch {}
         return;
       }
 
-      const heroList = Array.isArray(data.hero) ? data.hero : [];
-      const counts = {
-        watched: (data.continueWatching?.length || 0) + (data.recentlyWatched?.length || 0),
-        downloads: data.downloads?.length || 0,
-        myList: data.myList?.length || 0,
-      };
+      const catHero = data.categoryHeroes?.[tab] || null;
+      const mainSec = (data.sections || []).find((s) => s.id === tab);
+      const matchCat = (c) =>
+        tab === 'anime' ? Boolean(c.isAnime) : tab === 'movies' ? c.mediaType === 'movie' && !c.isAnime : c.mediaType === 'tv' && !c.isAnime;
+      const cwCat = (data.continueWatching || []).filter(matchCat);
+      const recCat = (data.recommended || []).filter(matchCat);
+      const dlCat = (data.downloads || []).filter(matchCat);
+      const trendCat = ((data.sections || []).find((s) => s.id === 'trending')?.items || []).filter(matchCat);
 
-      const renderHomeFilterState = async () => {
-        const nf = state.netflixHome;
-        const filterSlot = heroShell.querySelector('#sebitv-nf-home-filter-slot');
-        const filteredBox = heroShell.querySelector('#sebitv-nf-home-filtered');
-        if (filterSlot) {
-          filterSlot.innerHTML = renderNetflixFilterBarHtml({
-            activeFilter: nf.homeFilter,
-            activeGenre: nf.homeGenre,
-            genres: data.genres || [],
-            counts,
-            inModal: false,
-          });
-          filterSlot.querySelectorAll('[data-nf-filter]').forEach((btn) => {
-            btn.onclick = () => {
-              nf.homeFilter = btn.getAttribute('data-nf-filter') || 'home';
-              nf.homeGenre = '';
-              renderHomeFilterState();
-            };
-          });
-          const gSel = filterSlot.querySelector('[data-nf-genre-select="1"]');
-          if (gSel) {
-            gSel.onchange = () => {
-              nf.homeGenre = gSel.value;
-              renderHomeFilterState();
-            };
-          }
-        }
-
-        const isFiltered = nf.homeFilter !== 'home' || Boolean(nf.homeGenre);
-        if (!isFiltered) {
-          if (filteredBox) filteredBox.innerHTML = '';
-          homeTab.style.display = '';
-          wrapper.style.display = '';
-          return;
-        }
-
-        homeTab.style.display = 'none';
-        wrapper.style.display = 'none';
-        if (filteredBox) {
-          filteredBox.innerHTML = `<div class="sebitv-home-wrapper"><p style="color:var(--sebi-muted)">Cargando selección...</p></div>`;
-          const res = await resolveNetflixFilteredItems(data, nf.homeFilter, nf.homeGenre);
-          filteredBox.innerHTML = `
-            <div class="sebitv-home-wrapper">
-              <div class="sebitv-nf-row-head" style="margin-bottom:14px;">
-                <h2 class="sebitv-nf-row-title">${esc(res.title)}</h2>
-                <button type="button" class="sebitv-pill-btn secondary" id="sebitv-nf-clear-filter" style="height:32px;font-size:12px;">
-                  ${ico('close', 'sm')}<span>Volver a Inicio</span>
-                </button>
-              </div>
-              ${
-                res.items.length > 0
-                  ? `<div class="sebitv-nf-grid">${res.items.map(renderNetflixCardHtml).join('')}</div>`
-                  : `<div class="sebitv-nf-empty-box">Todavía no hay títulos en "${esc(res.title)}".</div>`
-              }
-            </div>
-          `;
-          bindCardClicks(filteredBox);
-          filteredBox.querySelector('#sebitv-nf-clear-filter')?.addEventListener('click', () => {
-            nf.homeFilter = 'home';
-            nf.homeGenre = '';
-            renderHomeFilterState();
-          });
-        }
-      };
-
-      heroShell.innerHTML = `
-        ${heroList.length > 0 ? '<section class="sebitv-nf-hero" id="sebitv-nf-hero" aria-label="Destacado"></section>' : ''}
-        <div id="sebitv-nf-home-filter-slot"></div>
-        <div id="sebitv-nf-home-filtered"></div>
+      document.documentElement?.classList?.toggle('sebitv-has-nf-hero', Boolean(catHero));
+      app.innerHTML = `
+        <div style="position:relative;">
+          <div class="sebitv-nf-cat-bar ${catHero ? 'over-hero' : ''}">
+            <h1 class="sebitv-nf-cat-heading">${esc(catTitles[tab])}</h1>
+            ${genreSelectHtml}
+          </div>
+          ${catHero ? '<section class="sebitv-nf-hero" id="sebitv-nf-hero" aria-label="Destacado"></section>' : ''}
+        </div>
+        <div class="${catHero ? 'sebitv-nf-rows-stack' : 'sebitv-nf-page-view'}">
+          ${cwCat.length ? renderNetflixRowHtml({ title: 'Seguir viendo', items: cwCat, variant: 'continue' }) : ''}
+          ${mainSec ? renderNetflixRowHtml({ title: `${catTitles[tab]} populares`, items: mainSec.items }) : ''}
+          ${trendCat.length ? renderNetflixRowHtml({ title: 'En tendencia ahora', items: trendCat }) : ''}
+          ${recCat.length ? renderNetflixRowHtml({ title: 'Recomendados para ti', items: recCat }) : ''}
+          ${dlCat.length ? renderNetflixRowHtml({ title: 'Descargados en tu perfil', items: dlCat }) : ''}
+        </div>
       `;
-
-      if (heroList.length > 0) {
-        document.documentElement?.classList?.add('sebitv-has-nf-hero');
-        renderNetflixHeroInDom(heroShell, heroList);
-        const heroEl = heroShell.querySelector('#sebitv-nf-hero');
-        heroEl?.addEventListener('mouseenter', () => {
-          state.netflixHome.heroPaused = true;
-        });
-        heroEl?.addEventListener('mouseleave', () => {
-          state.netflixHome.heroPaused = false;
-        });
-        stopNetflixHeroRotation();
-        if (heroList.length > 1) {
-          state.netflixHome.heroTimer = setInterval(() => {
-            if (state.netflixHome.heroPaused || state.overlayOpen || isVideoPlaybackActive()) return;
-            const activeShell = document.getElementById('sebitv-nf-hero-shell');
-            if (!activeShell || !activeShell.isConnected) {
-              stopNetflixHeroRotation();
-              return;
-            }
-            state.netflixHome.heroIndex = (state.netflixHome.heroIndex + 1) % heroList.length;
-            renderNetflixHeroInDom(activeShell, heroList);
-          }, 9500);
-        }
-      } else {
-        document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      if (catHero) {
+        renderNetflixHeroInDom(document.getElementById('sebitv-nf-hero'), [catHero]);
       }
-
-      wrapper.innerHTML = buildNetflixHomeRowsHtml(data, { includeContinueWatching: false });
-      if ((data.sections || []).length > 0 || heroList.length > 0) wrapper.dataset.loaded = '1';
-      bindCardClicks(wrapper);
-      await renderHomeFilterState();
-    } catch {
-      delete wrapper.dataset.loaded;
+      app.querySelector('#sebitv-nf-cat-genre').onchange = (ev) => {
+        nf.activeGenre = ev.target.value;
+        renderNetflixAppView();
+      };
+      bindCardClicks(app);
+      return;
     }
+
+    // ── Vista Inicio (100% 1:1 Netflix Home — cero "Mis contenidos", cero estructura Jellyfin) ──
+    const heroList = Array.isArray(data.hero) ? data.hero : [];
+    const secById = (id) => (data.sections || []).find((s) => s.id === id);
+    const trendingSec = secById('trending');
+    const newSec = secById('new');
+    const animeSec = secById('anime');
+    const seriesSec = secById('series');
+    const moviesSec = secById('movies');
+
+    document.documentElement?.classList?.toggle('sebitv-has-nf-hero', heroList.length > 0);
+    app.innerHTML = `
+      ${heroList.length > 0 ? '<section class="sebitv-nf-hero" id="sebitv-nf-hero" aria-label="Destacado"></section>' : ''}
+      <div class="${heroList.length > 0 ? 'sebitv-nf-rows-stack' : 'sebitv-nf-page-view'}">
+        ${
+          data.continueWatching?.length
+            ? renderNetflixRowHtml({
+                title: data.userName ? `Seguir viendo para ${data.userName}` : 'Seguir viendo',
+                items: data.continueWatching,
+                variant: 'continue',
+              })
+            : ''
+        }
+        ${trendingSec ? renderNetflixRowHtml({ title: 'En tendencia ahora', items: trendingSec.items, exploreTab: 'new' }) : ''}
+        ${data.top10?.length ? renderNetflixRowHtml({ title: 'Top 10 hoy en SebiTV', items: data.top10, variant: 'top10', exploreTab: 'new' }) : ''}
+        ${
+          data.recommended?.length
+            ? renderNetflixRowHtml({
+                title: 'Recomendados para ti',
+                subtitle: 'Basado en tu actividad',
+                items: data.recommended,
+              })
+            : ''
+        }
+        ${data.myList?.length ? renderNetflixRowHtml({ title: 'Mi lista', items: data.myList, exploreTab: 'mylist' }) : ''}
+        ${data.downloads?.length ? renderNetflixRowHtml({ title: 'Tus descargas', items: data.downloads, exploreTab: 'downloads' }) : ''}
+        ${newSec ? renderNetflixRowHtml({ title: 'Novedades populares', items: newSec.items, exploreTab: 'new' }) : ''}
+        ${data.recentlyWatched?.length ? renderNetflixRowHtml({ title: 'Volver a ver', items: data.recentlyWatched }) : ''}
+        ${animeSec ? renderNetflixRowHtml({ title: 'Anime popular', items: animeSec.items, exploreTab: 'anime' }) : ''}
+        ${seriesSec ? renderNetflixRowHtml({ title: 'Series populares', items: seriesSec.items, exploreTab: 'series' }) : ''}
+        ${moviesSec ? renderNetflixRowHtml({ title: 'Películas populares', items: moviesSec.items, exploreTab: 'movies' }) : ''}
+      </div>
+    `;
+
+    if (heroList.length > 0) {
+      const heroEl = document.getElementById('sebitv-nf-hero');
+      renderNetflixHeroInDom(heroEl, heroList);
+      heroEl?.addEventListener('mouseenter', () => {
+        state.netflixHome.heroPaused = true;
+      });
+      heroEl?.addEventListener('mouseleave', () => {
+        state.netflixHome.heroPaused = false;
+      });
+      startHeroRotation(heroList);
+    }
+    bindCardClicks(app);
+  }
+
+  async function injectHomeDiscoverRows(force = false) {
+    const hash = window.location.hash || '';
+    const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
+    document.documentElement?.classList?.toggle('sebitv-nf-home-active', isHome);
+
+    if (!isHome) {
+      document.documentElement?.classList?.remove('sebitv-has-nf-hero');
+      stopNetflixHeroRotation();
+      dismissNetflixHoverPortal(true);
+      return;
+    }
+
+    // Limpiar restos antiguos si existieran
+    document.getElementById('sebitv-nf-hero-shell')?.remove();
+    document.getElementById('sebitv-home-discover')?.remove();
+
+    const homeTab =
+      document.querySelector('.homeSectionsContainer') ||
+      document.querySelector('#indexPage .sections') ||
+      document.querySelector('.page:not(.hide) .sections');
+    if (!homeTab || !homeTab.parentNode) return;
+
+    let app = document.getElementById('sebitv-nf-app');
+    if (app && app.dataset.loaded === '1' && !force) {
+      if (state.netflixHome.data) {
+        document.documentElement?.classList?.toggle(
+          'sebitv-has-nf-hero',
+          Boolean(app.querySelector('#sebitv-nf-hero'))
+        );
+      }
+      return;
+    }
+    if (state.netflixHome.loading && !force) return;
+
+    if (!app) {
+      app = document.createElement('div');
+      app.id = 'sebitv-nf-app';
+      app.innerHTML = `
+        <div class="sebitv-nf-skel-hero"></div>
+        <div class="sebitv-nf-skel-row">${'<div class="sebitv-nf-skel-card"></div>'.repeat(5)}</div>
+        <div class="sebitv-nf-skel-row">${'<div class="sebitv-nf-skel-card"></div>'.repeat(5)}</div>
+      `;
+      homeTab.parentNode.insertBefore(app, homeTab);
+    }
+
+    state.netflixHome.loading = true;
+    try {
+      const data = await api('/api/netflix-home').catch(() => api('/api/discover'));
+      state.netflixHome.data = data;
+      app.dataset.loaded = '1';
+      await renderNetflixAppView();
+    } catch {
+      delete app.dataset.loaded;
+    } finally {
+      state.netflixHome.loading = false;
+    }
+  }
+
+  /* Inyectar Preferencias nativamente dentro de Ajustes (#/mypreferencesmenu) */
+  async function injectEmbeddedPreferencesPanel() {
+    const hash = window.location.hash || '';
+    if (!/^#!?\/mypreferencesmenu\b/i.test(hash)) return;
+    const host =
+      document.querySelector('#myPreferencesMenuPage:not(.hide) .readOnlyContent') ||
+      document.querySelector('#myPreferencesMenuPage:not(.hide) .padded-left');
+    if (!host || host.querySelector('#sebitv-embedded-preferences')) return;
+    const panel = document.createElement('section');
+    panel.id = 'sebitv-embedded-preferences';
+    panel.className = 'sebitv-embedded-panel';
+    panel.innerHTML = '<p style="color:var(--sebi-muted)">Cargando preferencias...</p>';
+    host.appendChild(panel);
+    await renderPreferencesInModal(panel);
+  }
+
+  /* Inyectar Vincular App nativamente dentro de Cuenta / Perfil (#/userprofile) */
+  async function injectEmbeddedPairAppPanel() {
+    const hash = window.location.hash || '';
+    if (!/^#!?\/userprofile\b/i.test(hash)) return;
+    const host =
+      document.querySelector('#userProfilePage:not(.hide) .padded-left.padded-right') ||
+      document.querySelector('#userProfilePage:not(.hide) .readOnlyContent');
+    if (!host || host.querySelector('#sebitv-embedded-pair')) return;
+    const panel = document.createElement('section');
+    panel.id = 'sebitv-embedded-pair';
+    panel.className = 'sebitv-embedded-panel';
+    panel.innerHTML = '<p style="color:var(--sebi-muted)">Cargando vinculación de aplicaciones...</p>';
+    host.appendChild(panel);
+    await renderPairAppInModal(panel);
   }
 
   function hookNativeJellyfinSearch() {
@@ -5585,8 +5845,8 @@
             return;
           }
           box.innerHTML = `
-            <div class="sebitv-nf-row-head"><h2 class="sebitv-nf-row-title">${ico('explore')}<span>Catálogo Global para Descargar ("${esc(q)}")</span></h2></div>
-            <div class="sebitv-nf-grid">${items.map(renderNetflixCardHtml).join('')}</div>
+            <div class="sebitv-nf-row-head"><h2 class="sebitv-nf-row-title">${ico('explore')}<span>Catálogo Global ("${esc(q)}")</span></h2></div>
+            <div class="sebitv-nf-grid">${items.map((c, idx) => renderNetflixCardHtml(c, { idx })).join('')}</div>
           `;
           bindCardClicks(box);
         } catch {
@@ -6315,25 +6575,28 @@
         if (badge.style.display !== nextDisp) badge.style.display = nextDisp;
         if (badge.textContent !== nextText) badge.textContent = nextText;
       });
+      syncNetflixNavbarActiveState();
 
       if (document.getElementById('sebitv-report-dialog')) return;
-      if (state.overlayOpen) {
-        if (state.currentView === 'downloads') {
-          await renderDownloadsInModal();
-        } else if (
-          state.currentView === 'detail' &&
-          state.detailKey &&
-          (count > 0 || prevCount > 0) &&
-          !document.getElementById('sebitv-close-lupa')
-        ) {
-          await renderItemDetailInModal(
-            state.detailKey.mediaType,
-            state.detailKey.tmdbId,
-            state.detailKey.selectedSeason,
-            true
-          );
-        }
+      if (state.titleModalOpen && state.detailKey && (count > 0 || prevCount > 0) && !document.getElementById('sebitv-close-lupa')) {
+        await renderItemDetailInModal(
+          state.detailKey.mediaType,
+          state.detailKey.tmdbId,
+          state.detailKey.selectedSeason,
+          true
+        );
       } else {
+        const dlActiveHost = document.getElementById('sebitv-nf-downloads-active');
+        if (dlActiveHost && dlActiveHost.isConnected && state.netflixHome.activeTab === 'downloads') {
+          await renderDownloadsInModal(dlActiveHost);
+        }
+        if (prevCount > 0 && count === 0) {
+          state.netflixHome.stale = true;
+          const hashNow = window.location.hash || '';
+          if (hashNow === '' || hashNow === '#' || hashNow === '#/' || hashNow.includes('/home') || hashNow.includes('home.html')) {
+            injectHomeDiscoverRows(true);
+          }
+        }
         const hash = window.location.hash || '';
         if (hash.includes('/details')) {
           if (prevCount > 0 && count === 0) {
@@ -6349,25 +6612,46 @@
   }
 
   function onRouteOrDomChange() {
+    syncNetflixNavbar();
     injectProfileMenuOption();
     syncDashboardAdminButtons();
     syncPlayerReport();
     syncSebiMejoraPlayer();
     syncHudVisibility();
     injectHomeDiscoverRows(false);
+    injectEmbeddedPreferencesPanel();
+    injectEmbeddedPairAppPanel();
     hookNativeJellyfinSearch();
     injectNativeDetailPageControls();
   }
 
   window.addEventListener('hashchange', () => {
+    dismissNetflixHoverPortal(true);
     syncHudVisibility();
     syncSebiMejoraPlayer();
-    setTimeout(onRouteOrDomChange, 250);
+    setTimeout(onRouteOrDomChange, 220);
   });
 
   window.addEventListener('popstate', syncHudVisibility);
-  window.addEventListener('resize', syncNavScrollHints);
-  window.addEventListener('scroll', syncNetflixScrollState, { passive: true });
+  window.addEventListener('resize', () => {
+    dismissNetflixHoverPortal(true);
+    syncNavScrollHints();
+  });
+  window.addEventListener(
+    'scroll',
+    () => {
+      syncNetflixScrollState();
+      dismissNetflixHoverPortal(true);
+    },
+    { passive: true }
+  );
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      dismissNetflixHoverPortal(true);
+      if (state.titleModalOpen) closeTitleModal();
+      else if (state.overlayOpen) closeOverlay();
+    }
+  });
   document.addEventListener('fullscreenchange', syncHudVisibility);
   document.addEventListener('webkitfullscreenchange', syncHudVisibility);
   document.addEventListener('play', syncHudVisibility, true);
@@ -6380,14 +6664,17 @@
     if (domSyncRaf) return;
     domSyncRaf = window.requestAnimationFrame(() => {
       domSyncRaf = 0;
+      syncNetflixNavbar();
       injectProfileMenuOption();
       syncDashboardAdminButtons();
       syncPlayerReport();
       syncSebiMejoraPlayer();
       syncHudVisibility();
+      injectEmbeddedPreferencesPanel();
+      injectEmbeddedPairAppPanel();
       if (window.location.hash !== state.lastHash) {
         state.lastHash = window.location.hash;
-        setTimeout(onRouteOrDomChange, 280);
+        setTimeout(onRouteOrDomChange, 250);
       }
       hookNativeJellyfinSearch();
     });
@@ -6396,6 +6683,7 @@
   async function boot() {
     ensureNetflixThemeAttached();
     syncNetflixScrollState();
+    syncNetflixNavbar();
     injectProfileMenuOption();
     state.pairClaimInProgress = true;
     try {
@@ -6404,7 +6692,7 @@
       state.pairClaimInProgress = false;
     }
     syncBrowserJellyfinToken();
-    setTimeout(onRouteOrDomChange, 800);
+    setTimeout(onRouteOrDomChange, 650);
     observer.observe(document.body, { childList: true, subtree: true });
     state.pollTimer = setInterval(backgroundPoll, 3500);
     backgroundPoll();
