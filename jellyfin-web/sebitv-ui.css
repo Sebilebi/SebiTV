@@ -4141,6 +4141,7 @@
 }
 
 .sebitv-nf-navbar.is-solid,
+.sebitv-nf-navbar.is-scrolled,
 html.sebitv-scrolled .sebitv-nf-navbar {
   background-color: #141414;
   background-image: none;
@@ -4361,6 +4362,13 @@ html.sebitv-scrolled .sebitv-nf-navbar {
   color: #8c8c8c;
 }
 
+.sebitv-nf-search-input::-webkit-search-cancel-button,
+.sebitv-nf-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .sebitv-nf-search-clear {
   appearance: none;
   border: none;
@@ -4563,6 +4571,102 @@ html.sebitv-scrolled .sebitv-nf-navbar {
   font-weight: 700;
   color: #fff;
   text-shadow: 0 2px 12px rgba(0, 0, 0, 0.75);
+}
+
+/* 1:1 Netflix 3-Column Dark Genres Popover */
+.sebitv-nf-genre-wrap {
+  position: relative;
+  display: inline-block;
+}
+
+.sebitv-nf-genre-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  height: 32px;
+  padding: 0 12px;
+  background: rgba(0, 0, 0, 0.88);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  border-radius: 2px;
+  font-family: var(--sebi-font);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease;
+}
+
+.sebitv-nf-genre-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.sebitv-nf-genre-caret {
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 5px 4.5px 0 4.5px;
+  border-color: #fff transparent transparent transparent;
+  transition: transform 200ms ease;
+}
+
+.sebitv-nf-genre-wrap.is-open .sebitv-nf-genre-caret {
+  transform: rotate(180deg);
+}
+
+.sebitv-nf-genre-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 410px;
+  padding: 10px 8px;
+  background: rgba(0, 0, 0, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 2px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.85);
+  display: none;
+  grid-template-columns: repeat(3, minmax(120px, 1fr));
+  gap: 2px 6px;
+  z-index: 60;
+  animation: nf-modal-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.sebitv-nf-genre-wrap.is-open .sebitv-nf-genre-menu {
+  display: grid;
+}
+
+.sebitv-nf-genre-opt {
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: #e5e5e5;
+  text-align: left;
+  padding: 6px 10px;
+  font-family: var(--sebi-font);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  border-radius: 2px;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.sebitv-nf-genre-opt:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  text-decoration: underline;
+}
+
+.sebitv-nf-genre-opt.is-active {
+  color: #fff;
+  font-weight: 700;
+}
+
+@media (max-width: 560px) {
+  .sebitv-nf-genre-menu {
+    min-width: 260px;
+    grid-template-columns: repeat(2, minmax(110px, 1fr));
+  }
 }
 
 /* ── 3. Row Header ("Explorar todo ›" + Pagination Dashes) & Pure Cards ──── */

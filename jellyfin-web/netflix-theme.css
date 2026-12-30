@@ -6738,6 +6738,10 @@ html.sebitv-nf-navbar-active:not(.sebitv-nf-home-active) #userProfilePage {
   padding-top: 26px !important;
 }
 
+#myPreferencesMenuPage .readOnlyContent:has(#sebitv-embedded-preferences) {
+  max-width: min(980px, 100%) !important;
+}
+
 /* Keep SebiTV overlays, title modals & report dialogs cleanly above Netflin's bottom fade */
 body:has(#sebitv-overlay[style*="display: flex"])::before,
 body:has(#sebitv-title-overlay[style*="display: flex"])::before,

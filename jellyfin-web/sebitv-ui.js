@@ -215,8 +215,26 @@
 
   function syncNetflixScrollState() {
     if (typeof document === 'undefined' || !document.documentElement) return;
-    const scrolled = (window.scrollY || document.documentElement.scrollTop || 0) > 18;
+    const activePage = document.querySelector('#indexPage:not(.hide), .page:not(.hide), .mainAnimatedPages');
+    const scrollTop = Math.max(
+      window.scrollY || 0,
+      document.documentElement.scrollTop || 0,
+      document.body?.scrollTop || 0,
+      activePage?.scrollTop || 0
+    );
+    const scrolled = scrollTop > 18;
     document.documentElement.classList.toggle('sebitv-scrolled', scrolled);
+    document.getElementById('sebitv-nf-navbar')?.classList.toggle('is-scrolled', scrolled);
+  }
+
+  function scrollNetflixToTop() {
+    window.scrollTo?.({ top: 0, behavior: 'instant' });
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+    document.querySelectorAll('#indexPage, .page:not(.hide), .mainAnimatedPages').forEach((el) => {
+      if (el.scrollTop) el.scrollTop = 0;
+    });
+    syncNetflixScrollState();
   }
 
   /* Diccionario de iconos vectoriales Material Design (estilo nativo Jellyfin, sin emojis) */
@@ -1041,9 +1059,10 @@
     const isHome = hash === '' || hash === '#' || hash === '#/' || hash.includes('/home') || hash.includes('home.html');
     if (!isHome) {
       window.location.hash = '#/home';
+      setTimeout(scrollNetflixToTop, 40);
     } else {
       renderNetflixAppView();
-      window.scrollTo?.({ top: 0, behavior: 'smooth' });
+      scrollNetflixToTop();
       if (state.netflixHome.stale || tabId === 'mylist' || tabId === 'downloads') {
         state.netflixHome.stale = false;
         injectHomeDiscoverRows(true);
@@ -1124,7 +1143,7 @@
         <div class="sebitv-nf-nav-right">
           <div class="sebitv-nf-search-box" id="sebitv-nf-search-box">
             <button type="button" class="sebitv-nf-search-trigger" id="sebitv-nf-search-trigger" title="Buscar" aria-label="Buscar">${ico('search')}</button>
-            <input type="search" class="sebitv-nf-search-input" id="sebitv-nf-search-input" placeholder="Títulos, series, anime..." autocomplete="off">
+            <input type="text" inputmode="search" class="sebitv-nf-search-input" id="sebitv-nf-search-input" placeholder="Títulos, series, anime..." autocomplete="off">
             <button type="button" class="sebitv-nf-search-clear" id="sebitv-nf-search-clear" aria-label="Limpiar búsqueda">${ico('close', 'sm')}</button>
           </div>
           <button type="button" class="sebitv-nf-nav-icon-btn" id="sebitv-nf-nav-bell" title="Descargas y actividad" aria-label="Descargas">
@@ -5587,35 +5606,75 @@
       return;
     }
 
-    // ── Vistas Categoría Netflix: Series / Películas / Anime (con subcabecera + desplegable Géneros) ──
+    // ── Vistas Categoría Netflix: Series / Películas / Anime (con subcabecera + desplegable 3 columnas Géneros) ──
     if (['series', 'movies', 'anime'].includes(tab)) {
       const catTitles = { series: 'Series', movies: 'Películas', anime: 'Anime' };
       const genres = data.genres || [];
-      const genreSelectHtml = `
-        <select class="sebitv-nf-genre-select" id="sebitv-nf-cat-genre" aria-label="Filtrar por género">
-          <option value="">Géneros</option>
-          ${genres
-            .map((g) => `<option value="${esc(g.id)}" ${String(nf.activeGenre) === String(g.id) ? 'selected' : ''}>${esc(g.name)}</option>`)
-            .join('')}
-        </select>
+      const activeGenreName = nf.activeGenre
+        ? genres.find((g) => String(g.id) === String(nf.activeGenre))?.name || 'Género'
+        : '';
+      const genreDropdownHtml = `
+        <div class="sebitv-nf-genre-wrap" id="sebitv-nf-genre-wrap">
+          <button type="button" class="sebitv-nf-genre-btn" id="sebitv-nf-cat-genre-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span>${esc(activeGenreName || 'Géneros')}</span>
+            <span class="sebitv-nf-genre-caret"></span>
+          </button>
+          <div class="sebitv-nf-genre-menu" id="sebitv-nf-cat-genre-menu" role="listbox">
+            <button type="button" class="sebitv-nf-genre-opt ${!nf.activeGenre ? 'is-active' : ''}" data-genre-id="">Todos los géneros</button>
+            ${genres
+              .map(
+                (g) =>
+                  `<button type="button" class="sebitv-nf-genre-opt ${String(nf.activeGenre) === String(g.id) ? 'is-active' : ''}" data-genre-id="${esc(g.id)}">${esc(g.name)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
       `;
+      const wireGenreDropdown = () => {
+        const wrap = document.getElementById('sebitv-nf-genre-wrap');
+        const btn = document.getElementById('sebitv-nf-cat-genre-btn');
+        const menu = document.getElementById('sebitv-nf-cat-genre-menu');
+        if (!wrap || !btn || !menu) return;
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          const open = !wrap.classList.contains('is-open');
+          wrap.classList.toggle('is-open', open);
+          btn.setAttribute('aria-expanded', String(open));
+        };
+        menu.querySelectorAll('[data-genre-id]').forEach((opt) => {
+          opt.onclick = (ev) => {
+            ev.stopPropagation();
+            nf.activeGenre = opt.getAttribute('data-genre-id') || '';
+            wrap.classList.remove('is-open');
+            renderNetflixAppView();
+            scrollNetflixToTop();
+          };
+        });
+        const onDocClick = (ev) => {
+          if (!wrap.isConnected) {
+            document.removeEventListener('click', onDocClick);
+            return;
+          }
+          if (!wrap.contains(ev.target)) {
+            wrap.classList.remove('is-open');
+            btn.setAttribute('aria-expanded', 'false');
+          }
+        };
+        document.addEventListener('click', onDocClick);
+      };
 
       if (nf.activeGenre) {
         document.documentElement?.classList?.remove('sebitv-has-nf-hero');
-        const gName = genres.find((g) => String(g.id) === String(nf.activeGenre))?.name || 'Género';
         app.innerHTML = `
           <div class="sebitv-nf-cat-bar">
-            <h1 class="sebitv-nf-cat-heading">${esc(catTitles[tab])} · ${esc(gName)}</h1>
-            ${genreSelectHtml}
+            <h1 class="sebitv-nf-cat-heading">${esc(catTitles[tab])} · ${esc(activeGenreName)}</h1>
+            ${genreDropdownHtml}
           </div>
           <div style="padding:10px 3.3% 72px;" id="sebitv-nf-cat-grid-slot">
             <div class="sebitv-nf-skel-row" style="padding:0;">${'<div class="sebitv-nf-skel-card"></div>'.repeat(5)}</div>
           </div>
         `;
-        app.querySelector('#sebitv-nf-cat-genre').onchange = (ev) => {
-          nf.activeGenre = ev.target.value;
-          renderNetflixAppView();
-        };
+        wireGenreDropdown();
         try {
           const resp = await api(`/api/discover?category=${encodeURIComponent(tab)}&genre=${encodeURIComponent(nf.activeGenre)}`);
           const slot = document.getElementById('sebitv-nf-cat-grid-slot');
@@ -5639,20 +5698,22 @@
       const recCat = (data.recommended || []).filter(matchCat);
       const dlCat = (data.downloads || []).filter(matchCat);
       const trendCat = ((data.sections || []).find((s) => s.id === 'trending')?.items || []).filter(matchCat);
+      const newCat = ((data.sections || []).find((s) => s.id === 'new')?.items || []).filter(matchCat);
 
       document.documentElement?.classList?.toggle('sebitv-has-nf-hero', Boolean(catHero));
       app.innerHTML = `
         <div style="position:relative;">
           <div class="sebitv-nf-cat-bar ${catHero ? 'over-hero' : ''}">
             <h1 class="sebitv-nf-cat-heading">${esc(catTitles[tab])}</h1>
-            ${genreSelectHtml}
+            ${genreDropdownHtml}
           </div>
           ${catHero ? '<section class="sebitv-nf-hero" id="sebitv-nf-hero" aria-label="Destacado"></section>' : ''}
         </div>
         <div class="${catHero ? 'sebitv-nf-rows-stack' : 'sebitv-nf-page-view'}">
           ${cwCat.length ? renderNetflixRowHtml({ title: 'Seguir viendo', items: cwCat, variant: 'continue' }) : ''}
           ${mainSec ? renderNetflixRowHtml({ title: `${catTitles[tab]} populares`, items: mainSec.items }) : ''}
-          ${trendCat.length ? renderNetflixRowHtml({ title: 'En tendencia ahora', items: trendCat }) : ''}
+          ${trendCat.length >= 2 ? renderNetflixRowHtml({ title: 'En tendencia ahora', items: trendCat }) : ''}
+          ${newCat.length >= 2 ? renderNetflixRowHtml({ title: 'Novedades recientes', items: newCat }) : ''}
           ${recCat.length ? renderNetflixRowHtml({ title: 'Recomendados para ti', items: recCat }) : ''}
           ${dlCat.length ? renderNetflixRowHtml({ title: 'Descargados en tu perfil', items: dlCat }) : ''}
         </div>
@@ -5660,10 +5721,7 @@
       if (catHero) {
         renderNetflixHeroInDom(document.getElementById('sebitv-nf-hero'), [catHero]);
       }
-      app.querySelector('#sebitv-nf-cat-genre').onchange = (ev) => {
-        nf.activeGenre = ev.target.value;
-        renderNetflixAppView();
-      };
+      wireGenreDropdown();
       bindCardClicks(app);
       return;
     }
@@ -6637,14 +6695,12 @@
     dismissNetflixHoverPortal(true);
     syncNavScrollHints();
   });
-  window.addEventListener(
-    'scroll',
-    () => {
-      syncNetflixScrollState();
-      dismissNetflixHoverPortal(true);
-    },
-    { passive: true }
-  );
+  const onAnyScroll = () => {
+    syncNetflixScrollState();
+    dismissNetflixHoverPortal(true);
+  };
+  window.addEventListener('scroll', onAnyScroll, { passive: true });
+  document.addEventListener('scroll', onAnyScroll, { passive: true, capture: true });
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
       dismissNetflixHoverPortal(true);
