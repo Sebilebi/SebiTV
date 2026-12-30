@@ -10,13 +10,16 @@ rm -rf "${DST_WEB}"
 cp -r "${SRC_WEB}" "${DST_WEB}"
 
 cp "${PLUGIN_DIR}/sebitv-config.js" "${DST_WEB}/sebitv-config.js"
+if [ -f "${PLUGIN_DIR}/crunchyroll-theme.css" ]; then
+  cp "${PLUGIN_DIR}/crunchyroll-theme.css" "${DST_WEB}/crunchyroll-theme.css"
+fi
 if [ -f "${PLUGIN_DIR}/netflix-theme.css" ]; then
   cp "${PLUGIN_DIR}/netflix-theme.css" "${DST_WEB}/netflix-theme.css"
 fi
 cp "${PLUGIN_DIR}/sebitv-ui.css" "${DST_WEB}/sebitv-ui.css"
 cp "${PLUGIN_DIR}/sebitv-ui.js" "${DST_WEB}/sebitv-ui.js"
 
-# Cargador dinámico sin caché: inserta netflix-theme.css + sebitv-ui.css tras #reactRoot para ganar la cascada MUI/Dashboard
+# Cargador dinámico sin caché: inyecta el tema visual activo (crunchyroll por defecto, netflix o ninguno en jellyfin) + sebitv-ui.css tras #reactRoot
 cat << 'EOF' > "${DST_WEB}/sebitv-loader.js"
 (function () {
   var cfg = window.SEBITV_CONFIG || {};
@@ -27,11 +30,19 @@ cat << 'EOF' > "${DST_WEB}/sebitv-loader.js"
       ? window.location.origin
       : (window.location.protocol + '//' + window.location.hostname + ':' + (cfg.port || '8099'));
   var ts = Date.now();
+  var theme = 'crunchyroll';
+  try {
+    var saved = localStorage.getItem('sebitv_ui_theme_last');
+    if (saved === 'crunchyroll' || saved === 'netflix' || saved === 'jellyfin') theme = saved;
+  } catch (e) {}
+  document.documentElement.setAttribute('data-sebitv-theme', theme);
+
   var anchor = document.getElementById('reactRoot');
-  var mountCss = function (remotePath, fallbackFile, attrName) {
+  var mountCss = function (remotePath, fallbackFile, id, attrName, attrVal) {
     var link = document.createElement('link');
     link.rel = 'stylesheet';
-    if (attrName) link.setAttribute(attrName, '1');
+    if (id) link.id = id;
+    if (attrName) link.setAttribute(attrName, attrVal || '1');
     link.href = base + remotePath + '?v=' + ts;
     link.onerror = function () { link.href = fallbackFile; };
     if (anchor && anchor.parentNode) {
@@ -42,8 +53,12 @@ cat << 'EOF' > "${DST_WEB}/sebitv-loader.js"
     }
     return link;
   };
-  mountCss('/ui/netflix-theme.css', 'netflix-theme.css', 'data-sebitv-netflix-theme');
-  mountCss('/ui/sebitv-ui.css', 'sebitv-ui.css', 'data-sebitv-ui-theme');
+  if (theme === 'crunchyroll') {
+    mountCss('/ui/crunchyroll-theme.css', 'crunchyroll-theme.css', 'sebitv-active-theme-css', 'data-sebitv-active-theme', 'crunchyroll');
+  } else if (theme === 'netflix') {
+    mountCss('/ui/netflix-theme.css', 'netflix-theme.css', 'sebitv-active-theme-css', 'data-sebitv-active-theme', 'netflix');
+  }
+  mountCss('/ui/sebitv-ui.css', 'sebitv-ui.css', 'sebitv-ui-css', 'data-sebitv-ui-theme', '1');
 
   var s = document.createElement('script');
   s.src = base + '/ui/sebitv-ui.js?v=' + ts;

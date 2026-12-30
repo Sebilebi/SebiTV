@@ -1,0 +1,438 @@
+/*! SebiTV Crunchyroll 1:1 Theme for Jellyfin 12.x (Modern Layout)
+ * Pure black (#000000), dark slate (#141519 / #23252B), Crunchyroll Orange (#F47521),
+ * Accent Teal (#2ABDBB), Gold (#FAB818), geometric sharp corners & Lato typography.
+ */
+@import url("https://fonts.googleapis.com/css2?family=Lato:wght@400;600;700;900&display=swap");
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 1. Crunchyroll Design Tokens & Jellyfin 12 MUI Palette Overrides
+ * ═══════════════════════════════════════════════════════════════════════ */
+:root {
+  --cr-orange: #f47521;
+  --cr-orange-hover: #ff8a3d;
+  --cr-orange-dark: #d96215;
+  --cr-teal: #2abdbb;
+  --cr-gold: #fab818;
+
+  --cr-bg: #000000;
+  --cr-bg-rgb: 0 0 0;
+  --cr-surface: #141519;
+  --cr-surface-2: #23252b;
+  --cr-surface-3: #2b2d32;
+  --cr-surface-4: #3b3e46;
+  --cr-line: rgba(255, 255, 255, 0.12);
+  --cr-line-strong: rgba(255, 255, 255, 0.24);
+
+  --cr-text: #ffffff;
+  --cr-text-2: #dadada;
+  --cr-muted: #a0a0a0;
+
+  --cr-font: "Lato", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --cr-radius: 0px;
+  --cr-radius-sm: 2px;
+  --cr-header-h: 60px;
+  --cr-gutter: 4%;
+  --cr-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --cr-avatar-fallback: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23f47521'/%3E%3Ccircle cx='50' cy='50' r='31' fill='%23000000'/%3E%3Ccircle cx='54' cy='50' r='22' fill='%23f47521'/%3E%3Ccircle cx='61' cy='43' r='8' fill='%23000000'/%3E%3C/svg%3E");
+}
+
+:root,
+:root[data-theme] {
+  --jf-palette-background-default: var(--cr-bg);
+  --jf-palette-background-defaultChannel: var(--cr-bg-rgb);
+  --jf-palette-background-paper: var(--cr-surface);
+  --jf-palette-background-paperChannel: 20 21 25;
+  --jf-palette-AppBar-defaultBg: var(--cr-surface-2);
+  --jf-palette-AppBar-transparentBg: var(--cr-surface-2);
+  --jf-palette-text-primary: var(--cr-text);
+  --jf-palette-text-primaryChannel: 255 255 255;
+  --jf-palette-text-secondary: var(--cr-muted);
+  --jf-palette-text-secondaryChannel: 160 160 160;
+  --jf-palette-primary-main: var(--cr-orange);
+  --jf-palette-primary-mainChannel: 244 117 33;
+  --jf-palette-primary-light: var(--cr-orange-hover);
+  --jf-palette-primary-dark: var(--cr-orange-dark);
+  --jf-palette-primary-contrastText: #000000;
+  --jf-palette-secondary-main: var(--cr-teal);
+  --jf-palette-secondary-mainChannel: 42 189 187;
+  --jf-palette-secondary-contrastText: #000000;
+  --jf-palette-error-main: #ef4323;
+  --jf-palette-warning-main: var(--cr-gold);
+  --jf-palette-success-main: var(--cr-teal);
+  --jf-palette-info-main: var(--cr-teal);
+  --jf-palette-divider: var(--cr-line);
+  --jf-palette-TableCell-border: var(--cr-line);
+  --jf-palette-Avatar-defaultBg: var(--cr-orange);
+  --jf-palette-action-hover: rgba(255, 255, 255, 0.07);
+  --jf-palette-action-focus: rgba(244, 117, 33, 0.16);
+  --jf-palette-FilledInput-bg: var(--cr-surface-2);
+  --jf-palette-FilledInput-hoverBg: var(--cr-surface-3);
+  --jf-palette-FilledInput-borderColor: var(--cr-line-strong);
+  --jf-palette-LinearProgress-primaryBg: rgba(255, 255, 255, 0.16);
+  --jf-palette-SnackbarContent-bg: var(--cr-surface-2);
+  --jf-palette-SnackbarContent-color: var(--cr-text);
+  --jf-card-borderRadius: 0px;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 2. Base Canvas, Typography & Selection
+ * ═══════════════════════════════════════════════════════════════════════ */
+html,
+body,
+.backgroundContainer,
+.mainAnimatedPages,
+.mainDrawer,
+.dialog {
+  background-color: var(--cr-bg) !important;
+  color: var(--cr-text);
+}
+
+html,
+body,
+h1, h2, h3, h4, h5, h6,
+button, input, select, textarea,
+.emby-button,
+[class*="Mui"]:not(.MuiIcon-root, .material-icons) {
+  font-family: var(--cr-font);
+}
+
+::selection {
+  background: var(--cr-orange);
+  color: #000000;
+}
+
+/* Subtle dark scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3b3e46 transparent;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #3b3e46;
+  border-radius: 0;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--cr-orange);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 3. Crunchyroll Active Header & Home Structural Replacement
+ * ═══════════════════════════════════════════════════════════════════════ */
+html.sebitv-cr-navbar-active .MuiAppBar-root:not(.osdHeader) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+html.sebitv-cr-home-active .MuiAppBar-root.MuiAppBar-positionFixed + div[aria-hidden="true"] {
+  height: var(--cr-header-h) !important;
+  min-height: var(--cr-header-h) !important;
+}
+
+html.sebitv-cr-home-active #indexPage .homeSectionsContainer,
+html.sebitv-cr-home-active .homePage .homeSectionsContainer {
+  display: none !important;
+}
+
+html.sebitv-cr-home-active #indexPage.page,
+html.sebitv-cr-home-active .homePage.page {
+  padding-top: 0 !important;
+  background: var(--cr-bg) !important;
+}
+
+/* Clean spacing under the 60px Crunchyroll header on Account, Settings & Details */
+html.sebitv-cr-navbar-active:not(.sebitv-cr-home-active) #myPreferencesMenuPage,
+html.sebitv-cr-navbar-active:not(.sebitv-cr-home-active) #userProfilePage {
+  padding-top: 28px !important;
+}
+
+#myPreferencesMenuPage .readOnlyContent:has(#sebitv-embedded-preferences) {
+  max-width: min(1020px, 100%) !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 4. Native Jellyfin AppBar (Dashboard / Fallback) & User Menu
+ * ═══════════════════════════════════════════════════════════════════════ */
+.MuiAppBar-root {
+  background-color: var(--cr-surface-2) !important;
+  background-image: none !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+#app-user-menu .MuiMenu-paper {
+  background: var(--cr-surface) !important;
+  color: var(--cr-text) !important;
+  border: 1px solid var(--cr-surface-3) !important;
+  border-top: 2px solid var(--cr-orange) !important;
+  border-radius: 0 !important;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.88) !important;
+  min-width: 15.5rem !important;
+}
+
+#app-user-menu .MuiMenuItem-root {
+  font-size: 0.9rem;
+  font-weight: 600;
+  padding: 10px 18px;
+  color: var(--cr-text-2);
+  border-left: 3px solid transparent;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+#app-user-menu .MuiMenuItem-root:hover {
+  background: var(--cr-surface-2) !important;
+  color: #ffffff !important;
+  border-left-color: var(--cr-orange);
+}
+
+#app-user-menu .MuiListItemIcon-root {
+  color: var(--cr-muted);
+}
+
+#app-user-menu .MuiMenuItem-root:hover .MuiListItemIcon-root {
+  color: var(--cr-orange);
+}
+
+#app-user-menu .MuiDivider-root {
+  border-color: var(--cr-surface-3);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 5. Buttons, Inputs, Settings, Account & Dashboard (Crunchyroll Sharp Look)
+ * ═══════════════════════════════════════════════════════════════════════ */
+.button-submit,
+.emby-button.raised.button-submit,
+.MuiButton-containedPrimary {
+  background-color: var(--cr-orange) !important;
+  color: #000000 !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.04em !important;
+  text-transform: uppercase !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  transition: background-color 150ms ease, transform 120ms ease !important;
+}
+
+.button-submit:hover,
+.emby-button.raised.button-submit:hover,
+.MuiButton-containedPrimary:hover {
+  background-color: var(--cr-orange-hover) !important;
+}
+
+.raised:not(.button-submit):not(.button-delete),
+.MuiButton-containedInherit {
+  background-color: var(--cr-surface-2) !important;
+  color: var(--cr-text) !important;
+  border: 1px solid var(--cr-surface-4) !important;
+  border-radius: 0 !important;
+  font-weight: 700 !important;
+}
+
+.raised:not(.button-submit):not(.button-delete):hover {
+  background-color: var(--cr-surface-3) !important;
+  border-color: var(--cr-orange) !important;
+}
+
+.emby-input,
+.emby-textarea,
+.emby-select-withcolor {
+  background: var(--cr-surface-2) !important;
+  color: var(--cr-text) !important;
+  border: 1px solid var(--cr-surface-4) !important;
+  border-bottom: 2px solid var(--cr-surface-4) !important;
+  border-radius: 0 !important;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.emby-input:focus,
+.emby-textarea:focus,
+.emby-select-withcolor:focus {
+  border-color: var(--cr-surface-4) !important;
+  border-bottom-color: var(--cr-orange) !important;
+  background: var(--cr-surface-3) !important;
+  outline: none !important;
+}
+
+.emby-checkbox:checked + span + .checkboxOutline,
+.checkboxOutline.checked {
+  background-color: var(--cr-orange) !important;
+  border-color: var(--cr-orange) !important;
+  color: #000 !important;
+}
+
+/* Native Settings list cards (#myPreferencesMenuPage) */
+#myPreferencesMenuPage .verticalSection,
+#myPreferencesMenuPage .paperList {
+  background: var(--cr-surface) !important;
+  border: 1px solid var(--cr-surface-3) !important;
+  border-radius: 0 !important;
+}
+
+#myPreferencesMenuPage .listItem,
+.paperList .listItem {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  transition: background-color 140ms ease;
+}
+
+#myPreferencesMenuPage .listItem:hover,
+.paperList .listItem:hover {
+  background: var(--cr-surface-2) !important;
+}
+
+#myPreferencesMenuPage .listItemIcon {
+  color: var(--cr-orange) !important;
+}
+
+/* User Profile Avatar (#userProfilePage) */
+#userProfilePage .userProfileImageContainer,
+#userProfilePage .cardImageContainer {
+  border-radius: 50% !important;
+  border: 3px solid var(--cr-orange) !important;
+  background-image: var(--cr-avatar-fallback);
+  background-size: cover;
+  background-position: center;
+}
+
+/* Dashboard Drawer & Cards */
+.MuiDrawer-paper {
+  background-color: var(--cr-surface) !important;
+  border-right: 1px solid var(--cr-surface-3) !important;
+}
+
+.MuiDrawer-paper .MuiListItemButton-root.Mui-selected {
+  background-color: rgba(244, 117, 33, 0.14) !important;
+  border-left: 3px solid var(--cr-orange);
+  color: #ffffff !important;
+}
+
+.MuiDrawer-paper .MuiListItemButton-root.Mui-selected .MuiListItemIcon-root {
+  color: var(--cr-orange) !important;
+}
+
+.MuiPaper-root.MuiCard-root,
+.paperList,
+.visualCardBox {
+  background-color: var(--cr-surface) !important;
+  border: 1px solid var(--cr-surface-3);
+  border-radius: 0 !important;
+}
+
+a,
+.button-link {
+  color: var(--cr-teal);
+}
+
+a:hover,
+.button-link:hover {
+  color: var(--cr-orange);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 6. Login Page (Crunchyroll Sign-in Aesthetic)
+ * ═══════════════════════════════════════════════════════════════════════ */
+#loginPage {
+  background: radial-gradient(64rem 34rem at 50% -8%, rgba(244, 117, 33, 0.22), transparent 68%), #000000 !important;
+  min-height: 100vh;
+}
+
+#loginPage > div:not(:has(.visualLoginForm:not(.hide))) {
+  background: var(--cr-surface) !important;
+  border: 1px solid var(--cr-surface-3);
+  border-top: 3px solid var(--cr-orange);
+  border-radius: 0;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.85);
+}
+
+#loginPage .visualLoginForm .cardScalable {
+  border-radius: 50% !important;
+  border: 3px solid transparent;
+  transition: border-color 160ms ease, transform 180ms var(--cr-ease);
+}
+
+#loginPage .visualLoginForm .card:hover .cardScalable {
+  border-color: var(--cr-orange);
+  transform: scale(1.06);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 7. Video Player OSD (Crunchyroll Orange Scrubber & Clean Scrims)
+ * ═══════════════════════════════════════════════════════════════════════ */
+.mdl-slider-background-lower,
+.itemProgressBarForeground {
+  background-color: var(--cr-orange) !important;
+}
+
+.mdl-slider::-webkit-slider-thumb {
+  background: var(--cr-orange) !important;
+  box-shadow: 0 0 0 3px rgba(244, 117, 33, 0.35);
+}
+
+.mdl-slider::-moz-range-thumb {
+  background: var(--cr-orange) !important;
+}
+
+.osdHeader {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.88) 0%, transparent 100%) !important;
+  box-shadow: none !important;
+  border: none !important;
+}
+
+.videoOsdBottom {
+  background: linear-gradient(0deg, rgba(0, 0, 0, 0.92) 0%, rgba(0, 0, 0, 0.45) 55%, transparent 100%) !important;
+}
+
+#videoOsdPage #sebitv-report-player {
+  background: transparent !important;
+  border: none !important;
+  color: #ffffff !important;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+#videoOsdPage #sebitv-report-player:hover {
+  background: rgba(244, 117, 33, 0.22) !important;
+  color: var(--cr-orange) !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * 8. Native Item Detail Page Fallback (#itemDetailPage)
+ * ═══════════════════════════════════════════════════════════════════════ */
+#itemDetailPage .detailRibbon {
+  background: rgba(20, 21, 25, 0.88) !important;
+  border-top: 1px solid var(--cr-surface-3);
+  border-bottom: 1px solid var(--cr-surface-3);
+}
+
+#itemDetailPage .btnPlay.detailButton {
+  background: var(--cr-orange) !important;
+  color: #000000 !important;
+  border-radius: 0 !important;
+  font-weight: 800;
+}
+
+#itemDetailPage .btnPlay.detailButton:hover {
+  background: var(--cr-orange-hover) !important;
+}
+
+/* Hide scrollbars cleanly inside horizontal carousels */
+.sebitv-cr-row-track,
+.sebitv-nf-row-track,
+.sebitv-carousel {
+  scrollbar-width: none !important;
+}
+
+.sebitv-cr-row-track::-webkit-scrollbar,
+.sebitv-nf-row-track::-webkit-scrollbar,
+.sebitv-carousel::-webkit-scrollbar {
+  display: none !important;
+}

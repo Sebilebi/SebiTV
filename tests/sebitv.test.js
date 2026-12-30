@@ -8143,33 +8143,51 @@ test('v1.9.10 (Jujutsu Kaisen completo): mapeo TMDB 1 temporada -> Cinemeta T1/T
   assert.equal(wrongPick, null, 'Un pack explícito de S01 jamás debe seleccionarse al pedir S03E05');
 });
 
-test('v1.9.13: arquitectura 1:1 Netflix pura (barra Netflix, hover preview, modal de ficha, integración en Ajustes/Cuenta y Ajustes SebiTV solo admin)', async () => {
-  // 1. Verificar archivos CSS/JS Netflix locales (cero cian Jellyfin #00a4dc residual, animaciones Netflix y distribución nativa)
+test('v1.9.15: sistema multi-tema extensible (Crunchyroll 1:1 por defecto, Netflix 1:1, Jellyfin original, selector en Ajustes y Ajustes SebiTV solo admin)', async () => {
+  // 1. Verificar archivos CSS/JS locales de Crunchyroll + Netflix + Jellyfin y selector multi-tema
+  const crThemeCss = fs.readFileSync(new URL('../jellyfin-web/crunchyroll-theme.css', import.meta.url), 'utf8');
   const nfThemeCss = fs.readFileSync(new URL('../jellyfin-web/netflix-theme.css', import.meta.url), 'utf8');
   const uiCss = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.css', import.meta.url), 'utf8');
   const uiJs = fs.readFileSync(new URL('../jellyfin-web/sebitv-ui.js', import.meta.url), 'utf8');
   const entrySh = fs.readFileSync(new URL('../docker/jellyfin-entrypoint.sh', import.meta.url), 'utf8');
 
+  assert.match(crThemeCss, /--cr-bg:\s*#000000;/);
+  assert.match(crThemeCss, /--cr-orange:\s*#f47521;/);
+  assert.match(crThemeCss, /--cr-surface-2:\s*#23252b;/);
+  assert.match(crThemeCss, /--cr-teal:\s*#2abdbb;/);
+  assert.match(crThemeCss, /sebitv-cr-home-active #indexPage \.homeSectionsContainer/);
   assert.match(nfThemeCss, /--nf-bg:\s*#141414;/);
   assert.match(nfThemeCss, /--nf-red:\s*#e50914;/);
   assert.match(nfThemeCss, /--sebitv-nf-wordmark:/);
   assert.match(nfThemeCss, /sebitv-nf-home-active #indexPage \.homeSectionsContainer/);
-  assert.equal(uiCss.includes('#00a4dc'), false, 'sebitv-ui.css no debe conservar acentos cian #00a4dc de Jellyfin');
-  assert.match(uiCss, /--sebi-accent:\s*#e50914;/);
+  assert.match(uiCss, /html\[data-sebitv-theme="crunchyroll"\]/);
+  assert.match(uiCss, /html\[data-sebitv-theme="jellyfin"\]/);
+  assert.match(uiCss, /\.sebitv-cr-navbar\s*\{/);
+  assert.match(uiCss, /\.sebitv-cr-hero\s*\{/);
+  assert.match(uiCss, /\.sebitv-cr-poster-card\s*\{/);
+  assert.match(uiCss, /\.sebitv-cr-hover-overlay\s*\{/);
+  assert.match(uiCss, /\.sebitv-cr-spotlight\s*\{/);
+  assert.match(uiCss, /\.sebitv-theme-grid\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-navbar\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-hero\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-top10-card\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-hover-portal\s*\{/);
   assert.match(uiCss, /\.sebitv-nf-cw-bar\s*\{/);
   assert.match(uiCss, /@keyframes nf-kenburns/);
+  assert.match(uiCss, /@keyframes cr-pill-fill/);
   assert.match(uiCss, /\.sebitv-title-overlay\s*\{/);
   assert.match(uiCss, /\.sebitv-embedded-panel\s*\{/);
+  assert.match(uiJs, /DEFAULT_UI_THEME\s*=\s*'crunchyroll'/);
+  assert.match(uiJs, /sebitv-cr-navbar/);
+  assert.match(uiJs, /sebitv-theme-switcher/);
   assert.match(uiJs, /sebitv-nf-navbar/);
   assert.match(uiJs, /sebitv-nf-hover-portal/);
   assert.match(uiJs, /sebitv-title-overlay/);
   assert.match(uiJs, /sebitv-embedded-preferences/);
   assert.match(uiJs, /sebitv-embedded-pair/);
+  assert.match(entrySh, /\/ui\/crunchyroll-theme\.css/);
   assert.match(entrySh, /\/ui\/netflix-theme\.css/);
+  assert.match(entrySh, /var theme = 'crunchyroll';/);
   assert.match(entrySh, /insertAdjacentElement\('afterend'/);
 
   // 2. Verificar renderizado condicional estricto en cliente: para usuarios NO admin jamás existen nodos admin en el DOM (ni display:none ni hidden)
@@ -8389,6 +8407,49 @@ test('v1.9.13: arquitectura 1:1 Netflix pura (barra Netflix, hover preview, moda
     assert.match(cssRes.headers.get('cache-control') || '', /no-store/);
     const cssBody = await cssRes.text();
     assert.match(cssBody, /--nf-red:\s*#e50914;/);
+
+    const crCssRes = await fetch(`${baseUrl}/ui/crunchyroll-theme.css`);
+    assert.equal(crCssRes.status, 200);
+    assert.match(crCssRes.headers.get('content-type') || '', /text\/css/);
+    assert.match(crCssRes.headers.get('cache-control') || '', /no-store/);
+    const crCssBody = await crCssRes.text();
+    assert.match(crCssBody, /--cr-orange:\s*#f47521;/);
+
+    // Verificar preferencias multi-tema: por defecto 'crunchyroll', persistencia en 'netflix' y 'jellyfin', rechazo de valores inválidos
+    const prefDefaultRes = await fetch(`${baseUrl}/api/preferences`, {
+      headers: { 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
+    });
+    assert.equal(prefDefaultRes.status, 200);
+    const prefDefault = await prefDefaultRes.json();
+    assert.equal(prefDefault.preferences.uiTheme, 'crunchyroll', 'El tema por defecto debe ser crunchyroll');
+    assert.deepEqual(
+      prefDefault.uiThemeOptions.themes.map((t) => t.id),
+      ['crunchyroll', 'netflix', 'jellyfin']
+    );
+
+    const saveNfRes = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
+      body: JSON.stringify({ uiTheme: 'netflix' }),
+    });
+    assert.equal(saveNfRes.status, 200);
+    assert.equal((await saveNfRes.json()).preferences.uiTheme, 'netflix');
+
+    const saveJfRes = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
+      body: JSON.stringify({ uiTheme: 'jellyfin' }),
+    });
+    assert.equal(saveJfRes.status, 200);
+    assert.equal((await saveJfRes.json()).preferences.uiTheme, 'jellyfin');
+
+    const saveInvalidRes = await fetch(`${baseUrl}/api/preferences`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },
+      body: JSON.stringify({ uiTheme: 'desconocido' }),
+    });
+    assert.equal(saveInvalidRes.status, 200);
+    assert.equal((await saveInvalidRes.json()).preferences.uiTheme, 'jellyfin', 'Un tema no válido debe mantener el actual');
 
     const nfRes = await fetch(`${baseUrl}/api/netflix-home`, {
       headers: { 'X-Jellyfin-Token': 'tok-eva', 'X-Jellyfin-User': uid },

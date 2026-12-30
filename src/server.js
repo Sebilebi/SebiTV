@@ -12,7 +12,7 @@ import { INVITE_API, INVITE_PATH, handleWebInviteAdmin, handleWebInviteGuest, pr
 import { REPORTS_API, handleReports } from './reports.js';
 import { SebiEngine } from './engine.js';
 import { logger } from './logger.js';
-import { getPreferences, savePreferences, SEBIMEJORA_OPTIONS, SUBTITLE_APPEARANCE_OPTIONS } from './preferences.js';
+import { getPreferences, savePreferences, SEBIMEJORA_OPTIONS, SUBTITLE_APPEARANCE_OPTIONS, UI_THEME_OPTIONS } from './preferences.js';
 import { animeSubtitleTrackEvents, isUniformSubtitle, styleAnimeAss } from './media.js';
 import {
   RemoteAuthGate,
@@ -416,6 +416,7 @@ export function createSebiApp() {
         (pathname === '/ui/sebitv-ui.js' ||
           pathname === '/ui/sebitv-ui.css' ||
           pathname === '/ui/netflix-theme.css' ||
+          pathname === '/ui/crunchyroll-theme.css' ||
           pathname === '/ui/sebimejora.js')
       ) {
         const fileName = pathname.slice('/ui/'.length);
@@ -699,12 +700,13 @@ export function createSebiApp() {
         return;
       }
 
-      // 2b. Perfiles de Preferencias de Idioma, Subtítulos y SebiMejora por Usuario
+      // 2b. Perfiles de Preferencias de Tema Visual, Idioma, Subtítulos y SebiMejora por Usuario
       if (req.method === 'GET' && pathname === '/api/preferences') {
         const callerUid = await resolveCallerUserId(req, url);
         sendJson(res, 200, {
           ok: true,
           preferences: getPreferences(db, callerUid),
+          uiThemeOptions: UI_THEME_OPTIONS,
           subtitleAppearanceOptions: SUBTITLE_APPEARANCE_OPTIONS,
           sebiMejoraOptions: SEBIMEJORA_OPTIONS,
         });
@@ -715,7 +717,11 @@ export function createSebiApp() {
         const body = await readJsonBody(req);
         const { authenticated, userId: callerUid } = await resolveCallerAuth(req, url, body);
         const savingAppearance = Object.hasOwn(body, 'subtitleAppearance');
-        const savingPersonal = savingAppearance || Object.hasOwn(body, 'subtitleMode') || Object.hasOwn(body, 'sebiMejora');
+        const savingPersonal =
+          savingAppearance ||
+          Object.hasOwn(body, 'subtitleMode') ||
+          Object.hasOwn(body, 'sebiMejora') ||
+          Object.hasOwn(body, 'uiTheme');
         if (savingPersonal && !authenticated) {
           sendJson(res, 401, { error: 'Inicia sesión en Jellyfin para guardar tus preferencias personales.' });
           return;

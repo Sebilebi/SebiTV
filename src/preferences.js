@@ -7,6 +7,51 @@
 const VALID_VIDEO_QUALITIES = new Set(['best', '4k', '1080p', '720p', 'sd']);
 const DEFAULT_SUBTITLE_SIZE = 23;
 
+export const UI_THEME_OPTIONS = {
+  defaultTheme: 'crunchyroll',
+  themes: [
+    {
+      id: 'crunchyroll',
+      label: 'Crunchyroll',
+      badge: 'Predeterminado',
+      accent: '#f47521',
+      accent2: '#2abdbb',
+      bg: '#000000',
+      surface: '#23252b',
+      description: 'Negro puro, cabecera #23252B, acento naranja #F47521 y pósteres verticales 2:3 con sinopsis en hover.',
+    },
+    {
+      id: 'netflix',
+      label: 'Netflix',
+      badge: '1:1',
+      accent: '#e50914',
+      accent2: '#46d369',
+      bg: '#141414',
+      surface: '#181818',
+      description: 'Hero inmersivo, Top 10 numerado, tarjetas 16:9 y mini-modal flotante en hover.',
+    },
+    {
+      id: 'jellyfin',
+      label: 'Jellyfin',
+      badge: 'Original',
+      accent: '#00a4dc',
+      accent2: '#aa5cc3',
+      bg: '#101010',
+      surface: '#202020',
+      description: 'Interfaz y estructura originales de Jellyfin 12 con el catálogo SebiTV integrado debajo.',
+    },
+  ],
+};
+
+const VALID_UI_THEMES = new Set(UI_THEME_OPTIONS.themes.map((t) => t.id));
+
+export function normalizeUiTheme(raw, fallback = UI_THEME_OPTIONS.defaultTheme) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (VALID_UI_THEMES.has(val)) return val;
+  const fb = String(fallback || UI_THEME_OPTIONS.defaultTheme).trim().toLowerCase();
+  return VALID_UI_THEMES.has(fb) ? fb : UI_THEME_OPTIONS.defaultTheme;
+}
+
 export const SEBIMEJORA_OPTIONS = {
   categories: [
     { key: 'movies', label: 'Películas' },
@@ -81,6 +126,7 @@ function normalizeSubtitleAppearance(raw, defaults = SUBTITLE_APPEARANCE_OPTIONS
 }
 
 export const DEFAULT_PREFERENCES = {
+  uiTheme: UI_THEME_OPTIONS.defaultTheme,
   subtitleMode: 'custom',
   subtitleAppearance: SUBTITLE_APPEARANCE_OPTIONS.defaults,
   sebiMejora: SEBIMEJORA_OPTIONS.defaults,
@@ -133,6 +179,7 @@ export function getPreferences(db, userId = null) {
   try {
     const parsed = JSON.parse(raw);
     return {
+      uiTheme: normalizeUiTheme(personal ? parsed.uiTheme : parsed.uiTheme, DEFAULT_PREFERENCES.uiTheme),
       anime: normalizeProfile(DEFAULT_PREFERENCES.anime, parsed.anime),
       regular: normalizeProfile(DEFAULT_PREFERENCES.regular, parsed.regular),
       subtitleMode: personal && parsed.subtitleMode === 'original' ? 'original' : DEFAULT_PREFERENCES.subtitleMode,
@@ -148,6 +195,7 @@ export function savePreferences(db, incoming = {}, userId = null) {
   const uid = normalizePrefUserId(userId);
   const current = getPreferences(db, uid);
   const next = {
+    uiTheme: Object.hasOwn(incoming, 'uiTheme') ? normalizeUiTheme(incoming.uiTheme, current.uiTheme) : current.uiTheme,
     anime: normalizeProfile(current.anime, incoming.anime),
     regular: normalizeProfile(current.regular, incoming.regular),
     subtitleMode: ['custom', 'original'].includes(incoming.subtitleMode) ? incoming.subtitleMode : current.subtitleMode,
