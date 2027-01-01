@@ -555,7 +555,12 @@ function extractExplicitLongEpisodeNumbers(releaseTitle = '') {
 }
 
 function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
-  const hasFinalSeason = /\b(final[\s._-]*season|the[\s._-]*final)\b/i.test(releaseTitle);
+  // Limpiar sufijos de metadatos añadidos por TorrentsDB/Torrentio ("| 📅 S01E06 👤 114...")
+  // para que "Season 3 | 📅 S01E06" se detecte como Season 3 y no como S01.
+  const cleanTitle = String(releaseTitle || '')
+    .replace(/\s*\|\s*(?:📅|👤|💾|⚙️|📺|🔊|💬)[\s\S]*$/u, '')
+    .trim();
+  const hasFinalSeason = /\b(final[\s._-]*season|the[\s._-]*final)\b/i.test(cleanTitle);
 
   const directPatterns = [
     /\bs0*(\d{1,2})(?:[\s._-]*e\d|\b)/i,
@@ -563,15 +568,15 @@ function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
     /\b0*(\d{1,2})x\d{1,3}\b/i,
   ];
   for (const re of directPatterns) {
-    const m = releaseTitle.match(re);
+    const m = cleanTitle.match(re);
     if (m) return { explicitSeason: Number(m[1]), hasFinalSeason, hasArcNamedSubSeason: false };
   }
 
   // Ordinales en inglés ("2nd Season", "Second Season", "3rd Season", "Third Season"...)
   const wordOrdMap = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6 };
   const ordMatch =
-    releaseTitle.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i) ||
-    releaseTitle.match(/\b(first|second|third|fourth|fifth|sixth)\s+season\b/i);
+    cleanTitle.match(/\b(\d{1,2})(?:st|nd|rd|th)\s+season\b/i) ||
+    cleanTitle.match(/\b(first|second|third|fourth|fifth|sixth)\s+season\b/i);
 
   if (ordMatch) {
     const rawVal = ordMatch[1].toLowerCase();
@@ -587,7 +592,7 @@ function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
           for (const w of toks) baseWords.add(w);
         }
       }
-      const prefixRaw = releaseTitle
+      const prefixRaw = cleanTitle
         .slice(0, ordMatch.index)
         .replace(/^(?:Torrentio|Peerflix|TorrentsDB|Meteor)[^—]*—\s*/i, '')
         .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ');
@@ -610,7 +615,7 @@ function extractExplicitSeasonInfo(releaseTitle = '', acceptedTitles = []) {
   const romanAllowedInBase = acceptedTitles.some((t) => /\b(ii|iii|iv|v)\b/i.test(t));
   if (!romanAllowedInBase) {
     const romanMap = { ii: 2, iii: 3, iv: 4, v: 5 };
-    const romMatch = releaseTitle.match(/(?:^|\s)(II|III|IV|V)(?=\s*-\s*\d|\s*\[|\s*\(|\s+(?:s\d|ep?\d|1080p|720p|2160p|bd|web))/);
+    const romMatch = cleanTitle.match(/(?:^|\s)(II|III|IV|V)(?=\s*-\s*\d|\s*\[|\s*\(|\s+(?:s\d|ep?\d|1080p|720p|2160p|bd|web))/);
     if (romMatch) {
       return {
         explicitSeason: romanMap[romMatch[1].toLowerCase()] || null,

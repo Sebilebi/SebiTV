@@ -8477,3 +8477,74 @@ test('v1.9.16: sistema multi-tema extensible (Netflix 1:1 por defecto, Crunchyro
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v1.9.17: bloquea releases franceses MULTi (Darki / FRiTCHi571 / 🇫🇷 sin 🇪🇸) como MultiSub y sufijos TorrentsDB "| 📅 S01E06" en Season 3', () => {
+  // 1. FRiTCHi571 y Darki MULTi (solo JP+FR) jamás deben marcarse como MultiSub/Sub Español
+  const fritchi = inspectReleaseLanguages(
+    'Meteor — Jujutsu.Kaisen.S01.MULTi.1080p.WEB.x264-FRiTCHi571 | Jujutsu.Kaisen.S01E13.MULTi.1080p.WEB.x264-FRiTCHi571.mkv | 📺 1080p webdl h264'
+  );
+  assert.equal(fritchi.hasMultiSub, false, 'FRiTCHi571 francés MULTi no es MultiSub español');
+  assert.equal(fritchi.hasSpanishSub, false);
+
+  const darki = inspectReleaseLanguages(
+    'Torrentio 1080p — Jujutsu Kaisen - S01 MULTi [BD 1080p Opus] (Darki) | Jujutsu Kaisen - S01E06 MULTi [BD 1080p Opus] (Darki).mkv | 👤 72 💾 2.36 GB ⚙️ NyaaSi | 🇫🇷 / 🇯🇵'
+  );
+  assert.equal(darki.hasMultiSub, false, 'Darki francés MULTi no es MultiSub español');
+  assert.equal(darki.hasSpanishSub, false);
+
+  // Pero DSNP Multi-Audio real con 🇪🇸 verificado por Meteor (Tsundere-Raws S02 DSNP) SÍ debe conservarse
+  const dsnpMulti = inspectReleaseLanguages(
+    'Torrentio 1080p — JUJUTSU KAISEN S02 MULTi 1080p DSNP WEB-DL AAC2.0 H.264-Tsundere-Raws | 🔊🌐 🇫🇷 🇬🇧 🇩🇪 🇲🇽 🇪🇸 🇮🇹 🇧🇷 🇯🇵 | 💬🌐 🇫🇷 🇬🇧 🇩🇪 🇲🇽 🇪🇸 🇮🇹 🇧🇷'
+  );
+  assert.equal(dsnpMulti.hasExplicitCastellano, true);
+  assert.equal(dsnpMulti.hasSpanishSub, true);
+
+  // 2. TorrentsDB "[Anime Time] Jujutsu Kaisen - Season 3 ... | 📅 S01E06" debe detectarse como Season 3 y rechazarse en S01E06
+  const scored = scoreAndFilterCandidates(
+    [
+      {
+        source: 'torrentsdb:nyaa',
+        matchedExactImdbEpisode: true,
+        title:
+          'TorrentsDB 1080p — [Anime Time] Jujutsu Kaisen - Season 3 [1080p][HEVC 10bit x265][AAC][Dual-Audio] [Multi Sub] [Batch] | 📅 S01E06 👤 114 💾 551.16 MB ⚙️ nyaa',
+        seeders: 114,
+        sizeBytes: 551e6,
+        infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+      {
+        source: 'meteor:FRiTCHi571',
+        matchedExactImdbEpisode: true,
+        title:
+          'Meteor — Jujutsu.Kaisen.S01.MULTi.1080p.WEB.x264-FRiTCHi571 | Jujutsu.Kaisen.S01E06.MULTi.1080p.WEB.x264-FRiTCHi571.mkv | 📺 1080p webdl h264',
+        seeders: 40,
+        sizeBytes: 1.4e9,
+        infoHash: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      },
+      {
+        source: 'imdb:NyaaSi',
+        matchedExactImdbEpisode: true,
+        title:
+          'Torrentio 4k — [Dubs-Empire] Jujutsu Kaisen (2020) S01 v3 [2160p][B-Global][H.264][Multi-Dub][Multi-Sub][Frixy-Subs] | Jujutsu Kaisen (2020) S01E06.4k.h264.mkv | 👤 67 💾 1.26 GB ⚙️ NyaaSi | 🔊🌐 🇯🇵 🇬🇧 🇫🇷 🇩🇪 🇮🇳 🇮🇹 🇧🇷 🇲🇽 🇪🇸 | 💬🌐 🇬🇧 🇫🇷 🇩🇪 🇮🇹 🇲🇽 🇪🇸',
+        seeders: 67,
+        sizeBytes: 1.26e9,
+        infoHash: 'cccccccccccccccccccccccccccccccccccccccc',
+      },
+    ],
+    {
+      isAnime: true,
+      mediaType: 'tv',
+      acceptedTitles: ['Jujutsu Kaisen', 'JUJUTSU KAISEN'],
+      year: 2020,
+      seasonNumber: 1,
+      episodeNumber: 6,
+      absNumber: 6,
+      totalRegularSeasons: 3,
+      episodeYear: 2020,
+    }
+  );
+  assert.deepEqual(
+    scored.map((c) => c.infoHash),
+    ['cccccccccccccccccccccccccccccccccccccccc'],
+    'En S01E06 deben descartarse tanto Season 3 (| 📅 S01E06) como FRiTCHi571 francés, dejando solo Dubs-Empire S01'
+  );
+});

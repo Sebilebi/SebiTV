@@ -446,9 +446,17 @@ export function inspectReleaseLanguages(rawTitle = '') {
           /\b(spanish|espa[ñn]ol|\besp\b|\bspa\b|dual[\s._-]*(?:esp|cast|spa))\b/i.test(tAudio)));
 
   const isFrenchOnlyMulti =
-    (/\b(truefrench|subfrench|vff|vfi|vfq|vf2|vostfr|multi[\s._-]*ca|tsundere[\s._-]*raws)\b/i.test(tAudio) ||
-      /-(?:kaf|amb3r|fw|serqph|ulysse|slay3r|franime)(?:\b|\.|\[|\s|\||$)/i.test(tAudio)) &&
+    (/\b(truefrench|subfrench|vff|vfi|vfq|vf2|vostfr|multi[\s._-]*ca|tsundere[\s._-]*raws|darki|yggtorrent|saison\s*\d)\b/i.test(
+      tAudio
+    ) ||
+      /-(?:kaf|amb3r|fw|serqph|ulysse|slay3r|franime|fritchi\w*)(?:\b|\.|\[|\s|\||$)/i.test(tAudio) ||
+      (hasFrFlag &&
+        !hasEsFlag &&
+        !hasMxFlag &&
+        /\bmulti\b/i.test(tAudio) &&
+        !/\b(multisub|multi-subs|multi[\s._-]*subs?|multiple[\s._-]*subtitle)\b/i.test(tAudio))) &&
     !hasEsFlag &&
+    !hasMxFlag &&
     !/\b(castellano|spanish|espa[ñn]ol|\bspa\b)\b/i.test(tAudio);
 
   const isOtherNonSpanishMulti =
